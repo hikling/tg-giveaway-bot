@@ -153,6 +153,7 @@ async def test_create_preview_retry_and_republish_use_same_giveaway(mini_app, se
     headers = admin_headers()
     draft = {
         "title": "同场抽奖",
+        "guarantee_codes": "private-bonus-01",
         "channels": "官方频道 | https://t.me/news",
         "groups": "交流群 | https://t.me/+invite | -100222",
         "condition": "2h或满100人",
@@ -187,6 +188,9 @@ async def test_create_preview_retry_and_republish_use_same_giveaway(mini_app, se
     assert [chat_id for chat_id, _, _ in bot.sent] == [-100111]
     async with sessionmaker() as session:
         assert [gw.id for gw in await session.scalars(select(Giveaway))] == [gid]
+        from bot.db.models import PointsAccount
+        assert list(await session.scalars(select(PointsAccount.code))) == ["private-bonus-01"]
+        assert "private-bonus-01" not in post_preview
         assert sorted(await session.scalars(select(PrizeCode.code))) == ["A", "B"]
         gw = await session.get(Giveaway, gid)
         assert gw.target_participants == 100

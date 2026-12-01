@@ -8,7 +8,7 @@ from sqlalchemy import case, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from bot.db.models import Giveaway, GiveawayStatus, PrizeClaim, PrizeCode, WinnerLog
+from bot.db.models import Giveaway, GiveawayStatus, PointsAccount, PrizeClaim, PrizeCode, WinnerLog
 from bot.db.repo import claim_giveaway, is_blacklisted
 from bot.prize_policy import CLAIM_WINDOW, SELF_SERVICE_MODES
 from bot.utils.prize_input import normalize_codes
@@ -85,6 +85,9 @@ async def new_unique_codes(
     stocked = set(
         await session.scalars(select(PrizeCode.code).where(PrizeCode.giveaway_id == giveaway_id))
     )
+    stocked.update(await session.scalars(
+        select(PointsAccount.code).where(PointsAccount.code.in_(normalized))
+    ))
     return [code for code in normalized if code not in stocked]
 
 

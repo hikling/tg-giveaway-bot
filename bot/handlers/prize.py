@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import logging
+from contextlib import suppress
 from datetime import UTC, datetime
-from html import unescape
+from html import escape, unescape
 
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatType
@@ -11,24 +12,19 @@ from aiogram.filters import Command, CommandObject, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import BufferedInputFile, CallbackQuery, Message
+from sqlalchemy import select
 
-from bot.callbacks.factories import ClaimCb, PrizeDraftCb
+from bot.callbacks.factories import ClaimCb, DeliveryCb, PrizeDraftCb
 from bot.db.base import get_sessionmaker
-from bot.db.models import Giveaway, GiveawayStatus
-from bot.db.prize_repo import (
-    CLAIM_ALREADY,
-    CLAIM_EMPTY,
-    CLAIM_EXPIRED,
-    CLAIM_INELIGIBLE,
-    CLAIM_OK,
-    WinnerClaim,
-    current_winner_claims,
-)
-from bot.db.repo import get_giveaway, is_blacklisted
+from bot.db.models import Giveaway, GiveawayStatus, PointsAccount
+from bot.db.prize_repo import WinnerClaim, current_winner_claims
+from bot.db.repo import get_giveaway
 from bot.filters.admin import IsAdmin
 from bot.handlers.common import answer_notice, lang_of
 from bot.i18n import t
-from bot.prize_policy import CLAIM_WINDOW_HOURS, SELF_SERVICE_MODES
+from bot.keyboards.delivery import delivery_keyboard
+from bot.prize_policy import SELF_SERVICE_MODES
+from bot.services import delivery, points
 from bot.services import prize as prize_service
 from bot.services.scheduler import GiveawayScheduler
 from bot.utils.esc import telegram_text_length
@@ -43,14 +39,6 @@ from bot.utils.prize_input import (
 )
 
 log = logging.getLogger("bot.handlers.prize")
-
-_DELIVERY_FAILED = "delivery_failed"
-_CLAIM_FEEDBACK = {
-    CLAIM_ALREADY: "prize.already",
-    CLAIM_EXPIRED: "prize.expired",
-    CLAIM_INELIGIBLE: "prize.not_winner",
-    _DELIVERY_FAILED: "prize.dm_failed",
-}
 
 
 class AddCodesDraft(StatesGroup):
@@ -89,25 +77,18 @@ async def _send_prize_text(bot: Bot, user_id: int, text: str) -> None:
     await bot.send_message(user_id, text, link_preview_options={"is_disabled": True})
 
 
-async def _claim_one(
-    bot: Bot, lang: str, *, giveaway_id: int, user_id: int, tier: str, creator_id: int
-) -> str:
-    """Attempt one claim and message the user; returns the outcome status."""
-    outcome = await prize_service.claim(giveaway_id, user_id, tier)
-    if outcome.status == CLAIM_OK and outcome.code:
-        try:
-            await _send_prize_text(bot, user_id, t("prize.claimed", lang, code=outcome.code))
-        except (TelegramAPIError, TimeoutError):
-            # The committed claim remains available in the winner's private history.
-            log.warning("奖品私信发送失败，抽奖 %s，用户 %s", giveaway_id, user_id)
-            return _DELIVERY_FAILED
-    elif outcome.status == CLAIM_EMPTY:
-        try:
-            await bot.send_message(user_id, t("prize.empty", lang))
-        except TelegramAPIError:
-            log.warning("无法向用户 %s 发送奖池缺货提醒", user_id)
-        await _warn_creator(bot, giveaway_id, creator_id, tier)
-    return outcome.status
+async def _send_claim_offer(bot: Bot, gid: int, uid: int, tier_index: int | None) -> None:
+    async with get_sessionmaker()() as session:
+        offer = await delivery.claim_offer(session, gid, uid, tier_index)
+    lines = [t("delivery.claim_title", id=gid), t("delivery.terms")]
+    if offer.has_guarantee:
+        lines.append(t("delivery.decline_refund"))
+    try:
+        await bot.send_message(
+            uid, "\n\n".join(lines), reply_markup=delivery_keyboard(uid, gid, tier_index)
+        )
+    except (TelegramAPIError, TimeoutError) as exc:
+        raise points.RuleError(t("delivery.prompt_failed", id=gid)) from exc
 
 
 def _giveaway_id(args: str | None, *, first: bool = False) -> int | None:
@@ -150,44 +131,59 @@ def build_prize_router() -> Router:
     @router.callback_query(ClaimCb.filter())
     async def on_claim_button(cq: CallbackQuery, callback_data: ClaimCb, bot: Bot) -> None:
         uid = cq.from_user.id
-        lang = await lang_of(uid)
+        try:
+            await _send_claim_offer(bot, callback_data.giveaway_id, uid, callback_data.tier_index)
+        except points.RuleError as exc:
+            await cq.answer(str(exc), show_alert=True)
+            return
+        await cq.answer()
+
+    @router.callback_query(DeliveryCb.filter())
+    async def on_delivery_choice(cq: CallbackQuery, callback_data: DeliveryCb, bot: Bot) -> None:
+        uid = cq.from_user.id
+        message = cq.message
+        if (
+            not isinstance(message, Message) or message.chat.type != ChatType.PRIVATE
+            or message.chat.id != uid or callback_data.owner != uid
+        ):
+            await cq.answer(t("delivery.private"), show_alert=True)
+            return
+        # Telegram supplies the message and its keyboard. Only a choice actually
+        # offered by this bot on this disclosure can authorize a delivery.
+        if (
+            not message.from_user or message.from_user.id != bot.id
+            or t("delivery.terms") not in (message.text or "")
+            or not message.reply_markup
+            or not any(
+                b.callback_data == callback_data.pack()
+                for row in message.reply_markup.inline_keyboard for b in row
+            )
+        ):
+            await cq.answer(t("delivery.stale"), show_alert=True)
+            return
         gid = callback_data.giveaway_id
-
-        sm = get_sessionmaker()
-        async with sm() as session:
-            gw = await get_giveaway(session, gid)
-            banned = await is_blacklisted(session, uid)
-        if gw is None:
-            await cq.answer(t("prize.unknown", lang), show_alert=True)
-            return
-        if gw.status != GiveawayStatus.finished or gw.publishing:
-            await cq.answer(t("prize.not_drawn", lang), show_alert=True)
-            return
-        if banned:
-            await cq.answer(t("join.banned", lang), show_alert=True)
-            return
-        if gw.prize_mode == "none":
-            await cq.answer(t("prize.none_mode", lang), show_alert=True)
+        try:
+            result = await delivery.decide(
+                uid, message.message_id, accepted=callback_data.accepted,
+                gid=gid, tier_index=callback_data.tier_index,
+            )
+        except points.RuleError as exc:
+            await cq.answer(str(exc), show_alert=True)
             return
 
-        tier = prize_service.tier_at(gw.prize_tiers or [], callback_data.tier_index)
-        if tier is None:
-            await cq.answer(t("prize.unknown", lang), show_alert=True)
+        if result.missing_stock:
+            creator_id, tier = result.missing_stock
+            await _warn_creator(bot, gid, creator_id, tier)
+        try:
+            await _send_prize_text(bot, uid, result.text)
+        except (TelegramAPIError, TimeoutError):
+            key = "prize.dm_failed" if callback_data.accepted and not result.missing_stock else None
+            await cq.answer(t(key) if key else result.text.strip(), show_alert=True)
             return
-        tier_name = str(tier.get("name"))
-
-        status = await _claim_one(
-            bot,
-            lang,
-            giveaway_id=gid,
-            user_id=uid,
-            tier=tier_name,
-            creator_id=gw.creator_id,
-        )
-        if key := _CLAIM_FEEDBACK.get(status):
-            await cq.answer(t(key, lang, hours=CLAIM_WINDOW_HOURS), show_alert=True)
-        else:
-            await cq.answer()
+        await cq.answer()
+        if not result.missing_stock:
+            with suppress(TelegramAPIError, TimeoutError):
+                await bot.edit_message_reply_markup(chat_id=uid, message_id=message.message_id)
 
     @router.message(Command("result"))
     async def on_result(
@@ -211,7 +207,18 @@ def build_prize_router() -> Router:
                 response = t("result.pending", id=gid, title=giveaway.title)
             else:
                 awards = await current_winner_claims(session, gid, uid)
-                response = _winner_result(giveaway, awards)
+                item = await points.reservation(session, gid, uid)
+                if item and item.deadline:
+                    if item.claimed_at:
+                        info = "🎁 保底账户已领取，可用 /myprizes 查看。"
+                    elif item.deadline <= datetime.now(UTC):
+                        info = "保底领取期限已过，系统将退回 20 积分。"
+                    else:
+                        info = (f"🎁 已获得保底资格。私聊发送 /claim {gid} 领取。\n"
+                                + prize_service.claim_deadline_notice(item.deadline))
+                    response = (_winner_result(giveaway, awards) + "\n" if awards else "") + info
+                else:
+                    response = _winner_result(giveaway, awards)
         await message.answer(response)
 
     @router.message(Command("claim"))
@@ -225,48 +232,10 @@ def build_prize_router() -> Router:
             await answer_notice(message, t("prize.claim_usage", lang), scheduler)
             return
 
-        sm = get_sessionmaker()
-        async with sm() as session:
-            gw = await get_giveaway(session, gid)
-            banned = await is_blacklisted(session, uid)
-        if gw is None:
-            await answer_notice(message, t("prize.unknown", lang), scheduler)
-            return
-        if gw.status != GiveawayStatus.finished or gw.publishing:
-            await answer_notice(message, t("prize.not_drawn", lang), scheduler)
-            return
-        if banned:
-            await answer_notice(message, t("join.banned", lang), scheduler)
-            return
-        if gw.prize_mode == "none":
-            await answer_notice(message, t("prize.none_mode", lang), scheduler)
-            return
-
-        held = await prize_service.won_tiers(gid, uid, gw.prize_tiers or [])
-        if not held:
-            await answer_notice(message, t("prize.not_winner", lang), scheduler)
-            return
-
-        statuses = set()
-        for tier_name in held:
-            status = await _claim_one(
-                bot,
-                lang,
-                giveaway_id=gid,
-                user_id=uid,
-                tier=tier_name,
-                creator_id=gw.creator_id,
-            )
-            statuses.add(status)
-        if _DELIVERY_FAILED in statuses:
-            await answer_notice(message, t("prize.dm_failed", lang), scheduler)
-        elif CLAIM_EXPIRED in statuses:
-            await answer_notice(
-                message, t("prize.expired", lang, hours=CLAIM_WINDOW_HOURS), scheduler
-            )
-        elif statuses.isdisjoint({CLAIM_OK, CLAIM_EMPTY}):
-            key = "prize.already" if CLAIM_ALREADY in statuses else "prize.not_winner"
-            await answer_notice(message, t(key, lang), scheduler)
+        try:
+            await _send_claim_offer(bot, gid, uid, None)
+        except points.RuleError as exc:
+            await answer_notice(message, str(exc), scheduler)
 
     @router.message(Command("myprizes"))
     async def on_myprizes(message: Message, bot: Bot, scheduler: GiveawayScheduler) -> None:
@@ -276,10 +245,17 @@ def build_prize_router() -> Router:
             await answer_notice(message, t("prize.private_history", lang), scheduler)
             return
         rows = await prize_service.claimed_by(uid)
-        if not rows:
+        async with get_sessionmaker()() as session:
+            accounts = list(await session.scalars(select(PointsAccount).where(
+                PointsAccount.user_id == uid, PointsAccount.claimed_at.is_not(None)
+            ).order_by(PointsAccount.claimed_at.desc())))
+        if not rows and not accounts:
             await message.answer(t("prize.myprizes_empty", lang))
             return
-        lines = [t("prize.myprizes_header", lang, count=len(rows))]
+        lines = [t("prize.myprizes_header", lang, count=len(rows) + len(accounts))]
+        for account in accounts:
+            label = f"抽奖 #{account.giveaway_id} 保底" if account.giveaway_id else "积分兑换"
+            lines.append(f"{label}\n{escape(account.code)}")
         for row in rows:
             lines.append(
                 t(

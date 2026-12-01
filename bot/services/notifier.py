@@ -3,17 +3,17 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from weakref import WeakValueDictionary
 
 from aiogram import Bot
-from aiogram.exceptions import TelegramRetryAfter
+from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from sqlalchemy import select
 
 from bot.callbacks.factories import ClaimCb
 from bot.db.base import get_sessionmaker
-from bot.db.models import GiveawayStatus, User, WinnerLog
+from bot.db.models import GiveawayStatus, PointsAccount, User, WinnerLog
 from bot.db.repo import (
     GiveawayView,
     TierShortfall,
@@ -24,6 +24,7 @@ from bot.db.repo import (
 )
 from bot.i18n import t
 from bot.prize_policy import CLAIM_WINDOW, SELF_SERVICE_MODES
+from bot.services.points import write
 from bot.services.prize import claim_deadline_notice, claim_window_notice
 from bot.settings import get_settings
 from bot.utils.esc import user_mention
@@ -77,6 +78,8 @@ def _build_announcement(
         t("giveaway.result_check", lang, id=giveaway.id),
         claim_window_notice(giveaway.prize_mode, lang),
     ])
+    if giveaway.prize_mode == "unique":
+        lines.append("🎁 保底报名者也请在开奖后 48 小时内私聊领取。")
     if giveaway.draw_commit:
         proof = t(
             "giveaway.reveal_line",
@@ -264,3 +267,36 @@ async def _retry_pending(bot: Bot, giveaway_id: int) -> int:
         sent += await _notify_winner(bot, giveaway, row, winner_lang, creator_username)
     log.info("retry_pending: re-sent %d/%d winner DMs", sent, len(rows))
     return sent
+
+
+async def notify_guarantees(bot: Bot):
+    # Lease a small batch. A restart resumes pending DMs; failed sends never
+    # affect entitlements. /result and /claim work as soon as the draw commits.
+    now = datetime.now(UTC)
+    due = select(PointsAccount).where(
+        PointsAccount.notify_after <= now, PointsAccount.deadline > now,
+        PointsAccount.claimed_at.is_(None)
+    ).order_by(PointsAccount.notify_after).limit(20)
+    async with get_sessionmaker()() as session:
+        if not await session.scalar(due):
+            return
+    async with write() as session:
+        items = list(await session.scalars(due))
+        for item in items:
+            item.notify_after = now + timedelta(minutes=15)
+    for item in items:
+        gid, uid = item.giveaway_id, item.user_id
+        try:
+            await _send_with_retry(bot, uid,
+                f"🎁 抽奖 #{gid} 已开奖，你的保底账户可以领取了。\n"
+                + claim_deadline_notice(item.deadline) + f"\n也可以发送 /claim {gid} 一次领取本场奖品。",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+                    text="🎁 领取本场奖品", callback_data=ClaimCb(giveaway_id=gid, tier_index=-1).pack()
+                )]]))
+        except (TelegramAPIError, TimeoutError):
+            log.info("保底通知待重试，抽奖 %s 用户 %s", gid, uid)
+            continue
+        async with write() as session:
+            row = await session.get(PointsAccount, item.id)
+            if row.receipt == item.receipt:
+                row.notify_after = None

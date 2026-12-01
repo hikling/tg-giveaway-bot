@@ -13,12 +13,13 @@ from aiogram.exceptions import (
 )
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup
 
-from bot.callbacks.factories import JoinCb, PoetryCb
+from bot.callbacks.factories import GuaranteeCb, JoinCb, PoetryCb
 from bot.db.base import get_sessionmaker
 from bot.db.models import GiveawayStatus
 from bot.db.repo import claim_giveaway, ensure_user, get_giveaway, has_participated, is_blacklisted
 from bot.i18n import t
 from bot.poetry import POEMS
+from bot.services import points
 from bot.services.channels import display_requirement, linked_requirements, missing_channels
 from bot.services.giveaway import draw_if_full, publish_draw
 from bot.services.notifier import winner_delivery_lock
@@ -162,8 +163,9 @@ async def _report_answer(cq: CallbackQuery, result: str, challenge: Challenge | 
 def build_participate_router() -> Router:
     router = Router(name="participate")
 
+    @router.callback_query(GuaranteeCb.filter())
     @router.callback_query(JoinCb.filter())
-    async def on_join(cq: CallbackQuery, callback_data: JoinCb) -> None:
+    async def on_join(cq: CallbackQuery, callback_data: JoinCb | GuaranteeCb) -> None:
         gid, uid = callback_data.giveaway_id, cq.from_user.id
         if not await _eligible(cq, gid):
             return
@@ -174,11 +176,20 @@ def build_participate_router() -> Router:
                 return
             await ensure_user(session, uid, cq.from_user.username)
             challenge = await get_challenge(session, gid, uid)
+            if challenge and isinstance(callback_data, GuaranteeCb):
+                try:
+                    await points.reserve(session, gid, uid)
+                except points.RuleError as exc:
+                    await cq.answer(str(exc), show_alert=True)
+                    return
+            if challenge is None:
+                await points.refund_failed(session, gid, uid)
+            paid = await points.reservation(session, gid, uid) is not None
             await session.commit()
         if challenge is None:
             await cq.answer(t("poetry.locked"), show_alert=True)
         elif await _send_question(cq, challenge):
-            await cq.answer(t("poetry.sent"), show_alert=False)
+            await cq.answer("已预留保底账户，扣 20 分。请在私聊答题。" if paid else t("poetry.sent"), show_alert=False)
 
     @router.callback_query(PoetryCb.filter())
     async def on_poetry(cq: CallbackQuery, callback_data: PoetryCb) -> None:
@@ -194,6 +205,8 @@ def build_participate_router() -> Router:
                 result, challenge = await answer(
                     session, gid, uid, cq.from_user.username, callback_data.nonce, callback_data.choice
                 )
+                if result == "locked":
+                    await points.refund_failed(session, gid, uid)
                 draw = await draw_if_full(session, gid) if result == "ok" else None
                 await session.commit()
             if draw is not None:

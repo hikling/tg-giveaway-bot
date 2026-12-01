@@ -29,6 +29,7 @@ from bot.db.repo import (
     set_giveaway_message,
 )
 from bot.services.notifier import publish_winners, winner_delivery_lock
+from bot.services.points import close_pool, load_stock
 from bot.utils.antiabuse import draw_indices, make_commit
 from bot.utils.prize_input import normalize_codes
 from bot.utils.rng import sample_winners
@@ -59,6 +60,7 @@ async def create(
     destinations: list[tuple[int, str]] | None = None,
     initial_codes: list[tuple[str, list[str]]] | None = None,
     request_id: str | None = None,
+    guarantee_codes: list[str] | None = None,
 ) -> Giveaway:
     if prize_mode not in {"none", "unique"}:
         raise ValueError("新抽奖仅支持一人一码或由主办方联系发奖。")
@@ -102,6 +104,10 @@ async def create(
             )
             if prize_mode == "unique" and added < len(normalize_codes(codes)):
                 raise ValueError("同一场抽奖的多个奖项不能录入同一个独立码。")
+        if guarantee_codes:
+            codes = normalize_codes(guarantee_codes)
+            if await load_stock(session, gw.id, codes) != len(codes):
+                raise ValueError("保底账户与已有库存重复，请核对。")
         if request_id is not None:
             session.add(
                 GiveawayCreationRequest(
@@ -132,6 +138,7 @@ async def cancel(giveaway_id: int) -> bool:
         )
         if gw is None:
             return False
+        await close_pool(session, giveaway_id, set())
         await session.commit()
     cancel_post_count_sync(giveaway_id)
     return True
@@ -305,6 +312,7 @@ async def _draw_locked(session: AsyncSession, gw: Giveaway) -> DrawResult:
         already_awarded.update(p.user_id for p in picked)
         if shortfall is not None:
             shortfalls.append(shortfall)
+    await close_pool(session, gw.id, {p.user_id for p in participants} - banned)
     await log_winners(session, gw.id, picks)
     return DrawResult(GiveawayView.of(gw), picks, shortfalls, _pool_digest(participants))
 

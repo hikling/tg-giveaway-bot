@@ -1,0 +1,224 @@
+from __future__ import annotations
+
+import re
+from datetime import UTC, datetime
+
+from aiogram import F, Router
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.filters import Command, CommandObject, StateFilter
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from sqlalchemy import func, select, update
+
+from bot.db.base import get_sessionmaker
+from bot.db.models import Giveaway, GiveawayStatus, PointsAccount, PointsGroup, PointsStockRelease
+from bot.filters.admin import IsAdmin
+from bot.i18n import t
+from bot.keyboards.delivery import delivery_keyboard
+from bot.services import cards, points
+from bot.utils.ids import parse_id
+
+GROUP = F.chat.type.in_({"group", "supergroup"})
+PRIVATE = F.chat.type == "private"
+GAME = re.compile(r"^(牛牛|花花)\s+([12])$")
+
+
+def button(label, data):
+    return InlineKeyboardButton(text=label, callback_data=data)
+
+
+def points_menu():
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [button("💰 我的积分", "pts:wallet"), button("🎁 兑换咕咕嘎嘎号 · 20积分", "pts:shop")],
+        ]
+    )
+
+
+async def shop(message, uid):
+    async with get_sessionmaker()() as s:
+        available = await s.scalar(
+            select(func.count()).select_from(points.available(None).subquery())
+        )
+        remaining = points.DAILY_LIMIT - await points.daily_used(s, uid, datetime.now(UTC))
+        balance = await points.balance(s, uid)
+    info = (
+        f"🎁 咕咕嘎嘎账户 · 20 积分/个\n可用积分：{points.fmt(balance)} 分\n"
+        f"剩余库存：{available} 个　今日可兑：{remaining} 个"
+    )
+    if available and remaining > 0 and balance >= points.PRICE:
+        await message.answer(
+            info + "\n\n" + t("delivery.redeem_price") + "\n" + t("delivery.terms"),
+            reply_markup=delivery_keyboard(uid),
+        )
+    else:
+        await message.answer(info)
+
+
+def build_points_router():
+    router = Router(name="points")
+
+    @router.message(Command("pointsgroup"), IsAdmin())
+    async def group_config(m: Message, command: CommandObject):
+        args = (command.args or "").split()
+        if len(args) == 2 and re.fullmatch(r"-[1-9][0-9]{0,16}", args[1]):
+            chat = int(args[1])
+        elif len(args) == 1 and m.chat.type in {"group", "supergroup"}:
+            chat = m.chat.id
+        else:
+            await m.answer("使用 /pointsgroup on 或 off，私聊时在末尾加群的数字 ID。")
+            return
+        if args[0] not in {"on", "off"}:
+            await m.answer("请选择 on 或 off。")
+            return
+        async with points.write() as s:
+            row = await s.get(PointsGroup, chat)
+            if args[0] == "on" and row is None:
+                s.add(PointsGroup(chat_id=chat))
+            elif args[0] == "off" and row is not None:
+                await s.delete(row)
+        await m.answer(f"群 {chat} 积分功能已" + ("开启。" if args[0] == "on" else "关闭。"))
+
+    @router.message(PRIVATE, Command("baodi"), IsAdmin())
+    async def report(m: Message):
+        async with get_sessionmaker()() as s:
+            n = await points.eligible_count(s)
+        await m.answer(f"🎁 当前积分够保底的玩家有 {n} 人，本场保底需准备 {n} 个账户。")
+
+    @router.message(PRIVATE, Command("pointsstock"), IsAdmin())
+    async def stock(m: Message, command: CommandObject):
+        lines = (command.args or "").strip().splitlines()
+        target = lines[0].strip() if lines else ""
+        gid = parse_id(target)
+        if (target != "shop" and not gid) or len(lines) < 2:
+            await m.answer(
+                "首行 /pointsstock shop（兑换）或 /pointsstock 抽奖编号（本场保底），随后每行一个账户。"
+            )
+            return
+        try:
+            async with points.write() as s:
+                n = await points.load_stock(s, gid, lines[1:])
+        except points.RuleError as e:
+            await m.answer(str(e))
+            return
+        await m.answer(f"成功录入 {n} 个新账户。")
+
+    @router.message(PRIVATE, Command("pointsrelease"), IsAdmin())
+    async def release(m: Message, command: CommandObject):
+        args = (command.args or "").split()
+        if len(args) != 2 or not all(parse_id(arg) for arg in args):
+            await m.answer(
+                "使用 /pointsrelease 抽奖编号 数量，将已结束场次的空闲保底账户转入兑换库存。"
+            )
+            return
+        gid, count = map(int, args)
+        async with points.write() as s:
+            receipt = await s.get(PointsStockRelease, (m.from_user.id, m.message_id))
+            gw = await s.get(Giveaway, gid)
+            if receipt:
+                response = f"本次已转入兑换库存 {receipt.quantity} 个账户。"
+            elif not gw or gw.status == GiveawayStatus.running:
+                response = "请选择已结束的抽奖。"
+            else:
+                ids = (
+                    points.available(gid)
+                    .with_only_columns(PointsAccount.id)
+                    .order_by(PointsAccount.id)
+                    .limit(count)
+                )
+                moved = await s.execute(
+                    update(PointsAccount)
+                    .where(PointsAccount.id.in_(ids))
+                    .values(giveaway_id=None)
+                    .execution_options(synchronize_session=False)
+                )
+                s.add(
+                    PointsStockRelease(
+                        admin_id=m.from_user.id, message_id=m.message_id, quantity=moved.rowcount
+                    )
+                )
+                response = f"已转入兑换库存 {moved.rowcount} 个账户。"
+        await m.answer(response)
+
+    @router.message(PRIVATE, Command("redeem"))
+    async def redeem_menu(m: Message):
+        await shop(m, m.from_user.id)
+
+    @router.message(Command("points"))
+    @router.message(F.text == "积分")
+    async def wallet(m: Message):
+        if not m.from_user or m.from_user.is_bot or m.sender_chat:
+            return
+        private = m.chat.type == "private"
+        async with get_sessionmaker()() as s:
+            response = await points.wallet_text(s, m.from_user.id, private)
+        await m.reply(response, reply_markup=points_menu() if private else None)
+
+    @router.callback_query(F.data.in_({"pts:wallet", "pts:shop", "pts:buy"}))
+    async def menu(cq: CallbackQuery):
+        uid = cq.from_user.id
+        if not cq.message or cq.message.chat.type != "private" or cq.message.chat.id != uid:
+            await cq.answer("请在自己的私聊中操作。", show_alert=True)
+            return
+        if cq.data == "pts:buy":
+            # An old shop message may already have a receipt keyed by its ID.
+            # Upgrade it in place so it can never debit a second time.
+            try:
+                await cq.message.edit_text(
+                    t("delivery.redeem_price") + "\n\n" + t("delivery.terms"),
+                    reply_markup=delivery_keyboard(uid),
+                )
+            except TelegramBadRequest as exc:
+                if "message is not modified" not in str(exc).lower():
+                    await cq.answer("请在私聊发送 /redeem 打开新的兑换提示。", show_alert=True)
+                    return
+        elif cq.data == "pts:shop":
+            await shop(cq.message, uid)
+        else:
+            async with get_sessionmaker()() as s:
+                response = await points.wallet_text(s, uid, True)
+            await cq.message.answer(response, reply_markup=points_menu())
+        await cq.answer()
+
+    @router.callback_query(F.data.regexp(r"^cards:[1-9][0-9]{0,17}$"))
+    async def join(cq: CallbackQuery):
+        if not cq.message or cq.message.chat.type not in {"group", "supergroup"}:
+            await cq.answer("请在开桌群参加。", show_alert=True)
+            return
+        tid = int(cq.data.split(":")[1])
+        try:
+            await cards.join_table(cq.message.chat.id, tid, cq.from_user.id, cq.from_user.full_name)
+        except points.RuleError as e:
+            await cq.answer(str(e), show_alert=True)
+            return
+        await cq.answer("已参加本局。")
+        await cards.publish(cq.bot, tid)
+
+    @router.message(GROUP, StateFilter(None), F.text, ~F.text.startswith("/"))
+    async def speech(m: Message):
+        if not m.from_user or m.from_user.is_bot or m.sender_chat or m.forward_origin or m.via_bot:
+            return
+        body = m.text.strip()
+        if re.match(r"^(牛牛|花花)(?:\s|$)", body):
+            match = GAME.fullmatch(body)
+            if not match:
+                await m.reply("开桌请发「牛牛 1」「牛牛 2」「花花 1」或「花花 2」。")
+                return
+            try:
+                tid = await cards.open_table(
+                    m.chat.id,
+                    m.message_id,
+                    match[1],
+                    int(match[2]),
+                    m.from_user.id,
+                    m.from_user.full_name,
+                )
+            except points.RuleError as e:
+                await m.reply(str(e))
+                return
+            await cards.publish(m.bot, tid)
+        elif (
+            body and not body.startswith("/") and body != "积分" and any(c.isalnum() for c in body)
+        ):
+            await points.credit_speech(m.chat.id, m.from_user.id, m.date)
+
+    return router

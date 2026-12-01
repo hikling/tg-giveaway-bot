@@ -128,35 +128,20 @@ def test_claim_keyboard_only_exists_for_self_service_giveaways() -> None:
 
 
 @pytest.mark.asyncio
-async def test_claim_one_sends_the_code_and_warns_the_host_once(
-    bot, winning_giveaway
+async def test_accepted_claim_sends_the_code_and_warns_the_host_once(
+    bot, winning_giveaway, press_delivery
 ) -> None:
     prize_handlers._warned.clear()
     gid = await winning_giveaway("unique", 1001, 1002, 1003)
     await prize_service.add_codes(gid, TIER, ["CODE-9"])
 
-    status = await prize_handlers._claim_one(
-        bot, "en", giveaway_id=gid, user_id=1001, tier=TIER, creator_id=ADMIN_ID
-    )
-    assert status == CLAIM_OK
-    assert bot.sent[0][0] == 1001
-    assert "CODE-9" in bot.sent[0][1]
+    for uid in (1001, 1002, 1003):
+        await prize_handlers._send_claim_offer(bot, gid, uid, 0)
+        prompt = bot.sent.pop()
+        assert "CODE-9" not in prompt[1]
+        await press_delivery(prompt)
 
-    # Stock is gone: the next winner is told, and the host is warned once.
-    bot.sent.clear()
-    assert (
-        await prize_handlers._claim_one(
-            bot, "en", giveaway_id=gid, user_id=1002, tier=TIER, creator_id=ADMIN_ID
-        )
-        == CLAIM_EMPTY
-    )
-    assert bot.sent[0][0] == 1002
-
-    assert (
-        await prize_handlers._claim_one(
-            bot, "en", giveaway_id=gid, user_id=1003, tier=TIER, creator_id=ADMIN_ID
-        )
-        == CLAIM_EMPTY
-    )
-    host_warnings = [text for chat, text, _kw in bot.sent if chat == ADMIN_ID]
-    assert len(host_warnings) == 1
+    assert "CODE-9" in next(body for uid, body, _ in bot.sent if uid == 1001)
+    for uid in (1002, 1003):
+        assert any(chat == uid and "暂时发完" in body for chat, body, _ in bot.sent)
+    assert sum(chat == ADMIN_ID for chat, _, _ in bot.sent) == 1

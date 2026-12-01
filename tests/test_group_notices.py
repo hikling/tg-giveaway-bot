@@ -104,7 +104,7 @@ async def test_group_ignores_messages_that_match_no_handler(sessionmaker, monkey
         bot.session.make_request.assert_not_awaited()
 
 
-async def test_group_claim_only_deletes_command_when_prize_is_sent_privately(
+async def test_group_claim_only_deletes_command_and_sends_private_terms(
     sessionmaker, due_giveaway
 ):
     gid = await due_giveaway(prize_mode="unique")
@@ -128,7 +128,12 @@ async def test_group_claim_only_deletes_command_when_prize_is_sent_privately(
         requests.assert_awaited_once()
         sent = requests.await_args.args[1]
         assert isinstance(sent, SendMessage)
-        assert sent.chat_id == private.id and "WINNER-CODE" in sent.text
+        assert sent.chat_id == private.id and "WINNER-CODE" not in sent.text
+        assert "无售后也无保证首登" in sent.text
+        assert [row[0].text for row in sent.reply_markup.inline_keyboard] == [
+            "我已了解并知晓", "我不能接受"
+        ]
+        assert (await prize_service.stock(gid))["Steam card"].remaining == 1
         (job,) = scheduler._scheduler.get_jobs()
         assert job.kwargs == {"chat_id": _GROUP.id, "message_id": 8}
 

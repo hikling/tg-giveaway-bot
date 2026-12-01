@@ -303,7 +303,7 @@ async def test_early_legacy_award_and_claim_stay_invalid_after_actual_draw(
 
 
 async def test_concurrent_command_and_buttons_award_once_even_with_legacy_extra_win(
-    sessionmaker, due_giveaway, bot
+    sessionmaker, due_giveaway, bot, press_delivery
 ):
     gid = await due_giveaway(
         prize_mode="unique",
@@ -325,6 +325,10 @@ async def test_concurrent_command_and_buttons_award_once_even_with_legacy_extra_
             for index in range(10)
         ),
     )
+    prompts = bot.sent.copy()
+    assert len(prompts) == 11 and not await prize_service.claimed_by(WINNER)
+    bot.sent.clear()
+    await asyncio.gather(*(press_delivery(p, message_id=i + 1) for i, p in enumerate(prompts)))
     assert len(bot.sent) == 1 and bot.sent[0][0] == WINNER
     assert len(await prize_service.claimed_by(WINNER)) == 1
     assert sum(tier.remaining for tier in (await prize_service.stock(gid)).values()) == 1
@@ -384,7 +388,9 @@ async def test_shared_text_is_still_reusable(sessionmaker, due_giveaway):
     assert first.code == second.code == shared
 
 
-async def test_unsent_prize_can_be_recovered_from_private_history(bot, sessionmaker, due_giveaway):
+async def test_unsent_prize_can_be_recovered_from_private_history(
+    bot, sessionmaker, due_giveaway, press_delivery
+):
     gid = await due_giveaway(prize_mode="unique")
     await _record_winners(sessionmaker, gid, [(WINNER, TIER)])
     secret = "RECOVERABLE-PRIZE"
@@ -395,8 +401,18 @@ async def test_unsent_prize_can_be_recovered_from_private_history(bot, sessionma
     await _handler("on_claim_button", event="callback_query")(
         callback, ClaimCb(giveaway_id=gid, tier_index=0), bot
     )
-    callback.answer.assert_awaited_once_with(t("prize.dm_failed"), show_alert=True)
+    callback.answer.assert_awaited_once_with(t("delivery.prompt_failed", id=gid), show_alert=True)
+    assert not await prize_service.claimed_by(WINNER)
+    assert (await prize_service.stock(gid))[TIER].remaining == 2
     assert bot.sent == []
+    bot.fail_for.clear()
+    await _handler("on_claim_button", event="callback_query")(
+        callback, ClaimCb(giveaway_id=gid, tier_index=0), bot
+    )
+    prompt = bot.sent.pop()
+    bot.fail_for.add(WINNER)
+    choice = await press_delivery(prompt)
+    choice.answer.assert_awaited_once_with(t("prize.dm_failed"), show_alert=True)
     assert (await prize_service.claim(gid, WINNER, TIER)).status == CLAIM_ALREADY
     assert (await prize_service.stock(gid))[TIER].remaining == 1
 

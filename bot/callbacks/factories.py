@@ -9,6 +9,10 @@ class JoinCb(CallbackData, prefix="join"):
     giveaway_id: DatabaseId
 
 
+class GuaranteeCb(CallbackData, prefix="baodi"):
+    giveaway_id: DatabaseId
+
+
 class AdminGwCb(CallbackData, prefix="agw"):
     action: str
     giveaway_id: DatabaseId
@@ -23,6 +27,13 @@ class ClaimCb(CallbackData, prefix="claim"):
 
     giveaway_id: DatabaseId
     tier_index: int
+
+
+class DeliveryCb(CallbackData, prefix="terms"):
+    accepted: bool
+    owner: DatabaseId
+    giveaway_id: DatabaseId | None = None  # None for a points redemption.
+    tier_index: int | None = None
 
 
 class PoetryCb(CallbackData, prefix="poem"):

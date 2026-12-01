@@ -124,7 +124,7 @@ async def publish_all(bot: Bot, gid: int) -> PublicationResult:
                 sent = await bot.send_message(
                     chat_id,
                     text,
-                    reply_markup=participate_keyboard(gid, "zh"),
+                    reply_markup=participate_keyboard(gid, "zh", guarantee=gw.prize_mode == "unique"),
                     link_preview_options={"is_disabled": True},
                 )
             except (TelegramAPIError, TimeoutError) as exc:
@@ -253,7 +253,7 @@ async def refresh_giveaway_post_count(
     if not targets:
         return 0
 
-    markup = None if finished else participate_keyboard(gid, "zh")
+    markup = None if finished else participate_keyboard(gid, "zh", guarantee=gw.prize_mode == "unique")
     updated = 0
     for chat_id, message_id in targets:
         if await _edit_post_count(

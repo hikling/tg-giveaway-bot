@@ -1405,6 +1405,7 @@ function renderCreate() {
     function updateTiers() {
         const mode = fields.prize_mode.value;
         const tiers = [...tierList.children];
+        form.querySelector("#guarantee-field").hidden = mode !== "unique";
         resetCodes.hidden = mode === "none";
 
         const seenNames = new Map();
@@ -1566,6 +1567,7 @@ function renderCreate() {
             groups: scope === "channels" ? "" : fields.groups.value,
             condition,
             prize_mode: fields.prize_mode.value,
+            guarantee_codes: fields.prize_mode.value === "unique" ? fields.guarantee_codes.value : "",
             tiers: Array.from(tierList.children, tier => ({
                 name: tier.querySelector("[name=tier_name]").value.trim(),
                 count: Number(tier.querySelector("[name=tier_count]").value),
@@ -1596,6 +1598,7 @@ function renderCreate() {
         if (!await confirmAction(
             "清空全部奖品内容？", "各奖项名称和中奖人数会保留。", "清空奖品内容", true,
         )) return;
+        fields.guarantee_codes.value = "";
         for (const field of tierList.querySelectorAll("[name=tier_codes]")) field.value = "";
         updateTiers();
         markDirty();
@@ -1637,6 +1640,9 @@ function showPreview(draft, preview, returnToForm) {
 
     const fakeJoin = element("div", "✅ 参加", "tg-inline-btn");
     mockup.append(bubble, fakeJoin);
+    if (request.prize_mode === "unique") {
+        mockup.append(element("div", "🎁 扣20积分 · 保底1个账户", "tg-inline-btn"));
+    }
 
     if (preview.char_count !== undefined) {
         const charLimit = preview.char_limit || 4096;
@@ -1667,6 +1673,9 @@ function showPreview(draft, preview, returnToForm) {
     }
 
     const list = panel("奖项与发奖方式", element("p", "发奖方式：" + modeLabels[request.prize_mode], "hint"), tierLines);
+    if (request.guarantee_codes) {
+        list.append(element("p", "🎁 本场保底名额：" + countUniqueLines(request.guarantee_codes).length));
+    }
     if (request.prize_mode === "unique" && preview.tiers.some(tier => tier.inventory !== tier.count)) {
         list.append(element("p", "部分奖项的奖品库存与中奖名额不一致，发布后仍可随时补货。", "inventory-warning"));
     }

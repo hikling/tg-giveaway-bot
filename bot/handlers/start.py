@@ -8,6 +8,7 @@ from bot.db.base import get_sessionmaker
 from bot.db.repo import ensure_user, me_participations
 from bot.filters.admin import is_admin
 from bot.handlers.common import answer_notice, lang_of
+from bot.handlers.points import points_menu
 from bot.i18n import t
 from bot.services.admin_menu import set_admin_menu
 from bot.services.scheduler import GiveawayScheduler
@@ -24,7 +25,10 @@ def build_start_router() -> Router:
             await ensure_user(session, message.from_user.id, message.from_user.username)
             await session.commit()
         lang = await lang_of(message.from_user.id)
-        await answer_notice(message, t("start.welcome", lang), scheduler)
+        if message.chat.type == "private":
+            await message.answer(t("start.welcome", lang), reply_markup=points_menu())
+        else:
+            await answer_notice(message, t("start.welcome", lang), scheduler)
         settings = get_settings()
         if (
             settings.mini_app_base_url

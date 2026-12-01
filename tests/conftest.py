@@ -5,6 +5,7 @@ import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -44,6 +45,8 @@ class FakeBot:
     explicit table so channel enforcement is exercised without a network.
     """
 
+    id = BOT_ID
+
     def __init__(self) -> None:
         self.sent: list[tuple[int, str, dict]] = []
         self.fail_for: set[int] = set()
@@ -73,6 +76,34 @@ class FakeBot:
 @pytest.fixture
 def bot() -> FakeBot:
     return FakeBot()
+
+
+@pytest.fixture
+def press_delivery(bot):
+    from aiogram.types import Chat, Message, User
+
+    from bot.callbacks.factories import DeliveryCb
+    from bot.handlers.prize import build_prize_router
+
+    handler = next(h.callback for h in build_prize_router().callback_query.handlers
+                   if h.callback.__name__ == "on_delivery_choice")
+    bot.edit_message_reply_markup = AsyncMock()
+
+    async def press(sent, *, accepted=True, message_id=25, actor=None):
+        uid, text, kwargs = sent
+        keyboard = kwargs["reply_markup"]
+        data = keyboard.inline_keyboard[0 if accepted else 1][0].callback_data
+        message = Message(
+            message_id=message_id, date=datetime.now(UTC), chat=Chat(id=uid, type="private"),
+            from_user=User(id=BOT_ID, is_bot=True, first_name="Bot"),
+            text=text, reply_markup=keyboard,
+        )
+        cq = SimpleNamespace(message=message, from_user=SimpleNamespace(id=actor or uid),
+                             answer=AsyncMock())
+        await handler(cq, DeliveryCb.unpack(data), bot)
+        return cq
+
+    return press
 
 
 @pytest_asyncio.fixture

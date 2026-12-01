@@ -249,3 +249,70 @@ class HiddenLocation(Base):
     admin_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     kind: Mapped[str] = mapped_column(String(8), primary_key=True)
     reference: Mapped[str] = mapped_column(String(33), primary_key=True)
+
+
+class PointsWallet(Base):
+    __tablename__ = "points_wallets"
+    user_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    units: Mapped[int] = mapped_column(Integer, default=0)
+
+
+class PointsEntry(Base):
+    __tablename__ = "points_entries"
+    key: Mapped[str] = mapped_column(String(100), primary_key=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    units: Mapped[int] = mapped_column(Integer)
+    reason: Mapped[str] = mapped_column(String(40))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utcnow)
+
+
+class PointsGroup(Base):
+    __tablename__ = "points_groups"
+    chat_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+
+
+class PointsAccount(Base):
+    __tablename__ = "points_accounts"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    code: Mapped[str] = mapped_column(Text, unique=True)
+    giveaway_id: Mapped[int | None] = mapped_column(ForeignKey("giveaways.id"), index=True)
+    user_id: Mapped[int | None] = mapped_column(BigInteger, index=True)
+    deadline: Mapped[datetime | None] = mapped_column(UTCDateTime, index=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    notify_after: Mapped[datetime | None] = mapped_column(UTCDateTime, index=True)
+    receipt: Mapped[str | None] = mapped_column(String(80), unique=True)
+    __table_args__ = (UniqueConstraint("giveaway_id", "user_id"),)
+
+
+class CardTable(Base):
+    __tablename__ = "card_tables"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    active: Mapped[int | None] = mapped_column(Integer, unique=True)
+    chat_id: Mapped[int] = mapped_column(BigInteger)
+    command_id: Mapped[int] = mapped_column(BigInteger)
+    message_id: Mapped[int | None] = mapped_column(BigInteger)
+    kind: Mapped[str] = mapped_column(String(8))
+    stake: Mapped[int] = mapped_column(Integer)
+    closes_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    players: Mapped[list] = mapped_column(JSON)
+    result: Mapped[str | None] = mapped_column(Text)
+    announced: Mapped[bool] = mapped_column(Boolean, default=False)
+    retry_at: Mapped[datetime | None] = mapped_column(UTCDateTime, index=True)
+    __table_args__ = (UniqueConstraint("chat_id", "command_id"),)
+
+
+
+class PointsStockRelease(Base):
+    __tablename__ = "points_stock_releases"
+    admin_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    message_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    quantity: Mapped[int] = mapped_column(Integer)
+
+
+class DeliveryDecision(Base):
+    """First choice on a private Telegram confirmation message."""
+
+    __tablename__ = "delivery_decisions"
+    user_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    message_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    accepted: Mapped[bool] = mapped_column(Boolean)

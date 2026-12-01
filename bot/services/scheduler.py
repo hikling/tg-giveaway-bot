@@ -78,6 +78,15 @@ class GiveawayScheduler:
             coalesce=True,
             max_instances=1,
         )
+        from bot.services.cards import tick
+        from bot.services.notifier import notify_guarantees
+        from bot.services.points import expire_reservations
+        self._scheduler.add_job(notify_guarantees, "interval", seconds=5, kwargs={"bot": self._bot},
+                                max_instances=1, coalesce=True, id="points-notices")
+        self._scheduler.add_job(tick, "interval", seconds=1, kwargs={"bot": self._bot},
+                                max_instances=1, coalesce=True, id="card-tables")
+        self._scheduler.add_job(expire_reservations, "interval", seconds=30,
+                                max_instances=1, coalesce=True, id="points-expiry")
         self._shutdown_requested = False
         self._scheduler.start()
         log.info("scheduler started (tz=%s)", self._tz)
@@ -96,10 +105,13 @@ class GiveawayScheduler:
         async with sm() as session:
             running = await list_running_giveaways(session)
         log.info("restoring %d running giveaway(s)", len(running))
+        from bot.services.cards import tick
         from bot.services.giveaway import restore_count_draw
         from bot.services.poetry import expire_due_questions
+        from bot.services.points import expire_reservations
         from bot.services.publication import refresh_running_post_counts
-
+        await tick(self._bot, restart=True)
+        await expire_reservations()
         for gw in running:
             if gw.publishing:
                 from bot.services.publication import publish_all

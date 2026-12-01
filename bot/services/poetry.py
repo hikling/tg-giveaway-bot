@@ -19,6 +19,7 @@ from bot.db.models import Giveaway, GiveawayStatus, PoetryAttempt, PoetryRotatio
 from bot.db.repo import add_participant, claim_giveaway, has_participated
 from bot.i18n import t
 from bot.poetry import POEMS
+from bot.services.points import refund_failed
 
 MAX_WRONG = 5
 QUESTION_TTL = timedelta(seconds=60)
@@ -151,6 +152,8 @@ async def record_delivery(challenge: Challenge, uid: int, *, delivered: bool) ->
         if row is None or row.nonce != challenge.nonce:
             return False
         if delivered and expire_question(row):
+            if row.wrong_count >= MAX_WRONG:
+                await refund_failed(session, challenge.giveaway_id, uid)
             await session.commit()
             return False
         if row.sent_at is None:
@@ -160,6 +163,8 @@ async def record_delivery(challenge: Challenge, uid: int, *, delivered: bool) ->
             else:
                 # 明确未送达时暂停本题计时，用户重新点参加后继续同一题。
                 row.expires_at = None
+                if await refund_failed(session, challenge.giveaway_id, uid):
+                    row.nonce = None
         await session.commit()
         return True
 
@@ -193,6 +198,8 @@ async def expire_due_questions(bot: Bot, *, limit: int = 100) -> int:
                 continue
             if not await has_participated(session, gid, uid):
                 notices.append((gid, uid, row.wrong_count))
+            if row.wrong_count >= MAX_WRONG:
+                await refund_failed(session, gid, uid)
             await session.commit()
             expired += 1
     # 先完成数据库计错，通知失败也不会恢复已失效的机会。

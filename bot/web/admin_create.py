@@ -47,6 +47,7 @@ class GiveawayDraftInput(BaseModel):
     groups: str = Field(default="", max_length=4096)
     condition: str = Field(min_length=1, max_length=120)
     prize_mode: Literal["none", "unique"]
+    guarantee_codes: str = Field(default="", max_length=65_536)
     tiers: list[TierInput] = Field(min_length=1, max_length=40)
 
 
@@ -107,6 +108,11 @@ async def _prepare(request: web.Request, draft: GiveawayDraftInput) -> PreparedD
                 raise AdminError(f"「{tier.name}」与其他奖项有重复的独立码，请核对。")
             unique_codes.update(codes)
         inventory.append((tier.name, codes))
+    guarantee = parse_input(draft.guarantee_codes, "unique")
+    if guarantee and (draft.prize_mode != "unique" or unique_codes.intersection(guarantee)):
+        raise AdminError("保底账户需单独录入一人一码抽奖，不能与普通奖品重复。")
+    if any(len(code) > 2000 for code in guarantee):
+        raise AdminError("每个保底账户最多 2000 字。")
     try:
         channels = parse_requirements(draft.channels)
         groups = parse_requirements(draft.groups)
@@ -208,8 +214,11 @@ async def create(request: web.Request) -> web.Response:
                         (target.chat_id, target.name) for target in prepared.destinations
                     ],
                     initial_codes=prepared.inventory,
+                    guarantee_codes=parse_input(draft.guarantee_codes, "unique"),
                     request_id=request_id,
                 )
+            except ValueError as exc:
+                raise AdminError(str(exc)) from exc
             except IntegrityError:
                 gw = await giveaway.get_creation(creator_id, request_id)
                 if gw is None:
