@@ -10,12 +10,14 @@ from aiogram import Bot, Dispatcher
 from aiogram.methods import EditMessageText, SendMessage
 from aiogram.types import CallbackQuery, Chat, Message, Update, User
 
-from bot.db.models import PointsAccount, ShopAccount, WinnerLog
+from bot.db.models import ShopAccount, WinnerLog
 from bot.handlers import build_router
+from bot.handlers import prize as prize_handler
 from bot.handlers.points import shop
 from bot.handlers.prize import _send_claim_offer
 from bot.prize_policy import CLAIM_WINDOW
 from bot.services import points, prize
+from tests.conftest import ADMIN_ID
 from tests.test_poetry import choose
 from tests.test_points import fund, start_paid
 
@@ -129,6 +131,54 @@ async def test_claim_deadline_is_rechecked_after_prompt(
     cq = await press_delivery(prompt)
     assert "48" in cq.answer.await_args.args[0]
     assert not bot.sent and not await prize.claimed_by(UID)
+
+
+async def test_guarantee_delivery_alerts_creator_if_regular_stock_needs_restock(
+    sessionmaker, new_giveaway, bot, press_delivery, monkeypatch
+):
+    monkeypatch.setattr(prize_handler, "_warned", set())
+    gid = await new_giveaway(prize_mode="unique", draw_mode="count", target_participants=1)
+    async with points.write() as s:
+        await fund(s, UID)
+        await points.load_stock(s, gid, ["guarantee-sample"])
+    challenge = await start_paid(sessionmaker, bot, gid)
+    await choose(bot, challenge, correct=True)
+    bot.sent.clear()
+    await _send_claim_offer(bot, gid, UID, -1)
+    prompt = bot.sent.pop()
+    await press_delivery(prompt)
+    sent = {recipient: content for recipient, content, _ in bot.sent}
+    assert len(bot.sent) == 2 and set(sent) == {ADMIN_ID, UID}
+    assert "已经发完" in sent[ADMIN_ID] and "guarantee-sample" not in sent[ADMIN_ID]
+    assert "guarantee-sample" in sent[UID] and f"/claim {gid}" in sent[UID]
+    assert not await prize.claimed_by(UID)
+
+    await prize.add_codes(gid, "Steam card", ["regular-after-restock"])
+    bot.sent.clear()
+    await press_delivery(prompt)
+    assert not bot.sent
+    await _send_claim_offer(bot, gid, UID, None)
+    await press_delivery(bot.sent.pop(), message_id=26)
+    assert len(bot.sent) == 1 and "regular-after-restock" in bot.sent[0][1]
+    assert "guarantee-sample" not in bot.sent[0][1]
+    async with sessionmaker() as s:
+        assert await points.balance(s, UID) == 0
+        assert (await points.reservation(s, gid, UID)).claimed_at is not None
+
+
+async def test_legacy_checkout_with_existing_debit_but_missing_receipt_cannot_reassign_stock(
+    sessionmaker, bot, press_delivery
+):
+    prompt = await checkout()
+    async with points.write() as s:
+        await points.change(s, UID, -points.PRICE, f"shop:{UID}:25", "历史兑换扣款")
+
+    cq = await press_delivery(prompt)
+    assert "记录不完整" in cq.answer.await_args.args[0]
+    assert not bot.sent
+    async with sessionmaker() as s:
+        assert await points.balance(s, UID) == 400
+        assert (await s.get(ShopAccount, 1)).user_id is None
 
 
 async def test_legacy_buy_button_upgrades_in_place_and_reuses_existing_receipt(sessionmaker):

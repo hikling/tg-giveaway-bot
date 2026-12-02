@@ -308,7 +308,7 @@ async def giveaway_action(request: web.Request) -> web.Response:
     action = payload.action
     bot = request.app["bot"]
     if action == "cancel":
-        if not await giveaway_service.cancel(gid):
+        if not await giveaway_service.cancel(gid, bot=bot):
             raise AdminError("这场抽奖已结束或取消。", status=409)
         request.app["scheduler"].cancel(gid)
         return web.json_response({"message": f"抽奖 #{gid} 已取消。"})
@@ -321,7 +321,7 @@ async def giveaway_action(request: web.Request) -> web.Response:
         except ValueError as exc:
             raise AdminError(str(exc), status=409) from exc
         if result.canceled:
-            message = "所有位置都发布失败，这场抽奖已取消。"
+            message = "这场抽奖已取消。" if result.sent else "所有位置都发布失败，这场抽奖已取消。"
         else:
             message = f"当前有 {result.sent} 处已发布。"
             if result.failed:

@@ -143,16 +143,10 @@ def _due_announcements():
 
 
 async def _publish_announcements(bot: Bot, gid: int) -> None:
-    from bot.services.publication import refresh_giveaway_post_count
-
     async with get_sessionmaker()() as session:
         rows = (await session.scalars(_due_announcements().where(
             GiveawayAnnouncement.giveaway_id == gid,
         ).order_by(GiveawayAnnouncement.id))).all()
-    try:
-        await refresh_giveaway_post_count(bot, gid, allow_finished=True)
-    except Exception:
-        log.exception("抽奖 %s 原帖更新失败", gid)
 
     for row in rows:
         try:
@@ -174,6 +168,15 @@ async def _publish_announcements(bot: Bot, gid: int) -> None:
             await record_channel_post(bot, gid, row.chat_id, sent.message_id)
 
 
+async def _refresh_finished_post(bot: Bot, gid: int) -> None:
+    from bot.services.publication import refresh_giveaway_post_count
+
+    try:
+        await refresh_giveaway_post_count(bot, gid, status=GiveawayStatus.finished)
+    except Exception:
+        log.exception("抽奖 %s 原帖更新失败", gid)
+
+
 async def retry_announcements(bot: Bot) -> None:
     async with get_sessionmaker()() as session:
         gid = GiveawayAnnouncement.giveaway_id
@@ -186,6 +189,7 @@ async def retry_announcements(bot: Bot) -> None:
         async with lock:
             try:
                 await _publish_announcements(bot, gid)
+                await _refresh_finished_post(bot, gid)
             except Exception:
                 log.exception("恢复抽奖 %s 公告失败", gid)
 
@@ -298,7 +302,10 @@ async def publish_winners(
 
     # 2. private winner notifications, each with a persisted outcome
     for row in rows:
-        await _notify_winner(bot, giveaway, row, default_lang, creator_username)
+        await _notify_winner(bot, giveaway, row, default_lang, creator_username, only_unattempted=True)
+    # Telegram may throttle edits of the old registration post. Deliver the
+    # official result and the winner DMs before waiting to update that post.
+    await _refresh_finished_post(bot, giveaway.id)
 
 
 async def retry_pending(bot: Bot, giveaway_id: int, *, only_unattempted: bool = False) -> int:

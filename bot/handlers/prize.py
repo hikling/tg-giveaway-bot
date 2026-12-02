@@ -60,8 +60,10 @@ async def _warn_creator(bot: Bot, giveaway_id: int, creator_id: int, tier: str) 
         await bot.send_message(
             creator_id,
             t("prize.stock_alert", lang, id=giveaway_id, tier=tier),
+            request_timeout=5,
         )
-    except Exception:
+    except (TelegramAPIError, TimeoutError):
+        _warned.discard(key)
         log.warning("could not warn creator %s about empty stock", creator_id)
 
 
@@ -177,11 +179,11 @@ def build_prize_router() -> Router:
         try:
             await _send_prize_text(bot, uid, result.text)
         except (TelegramAPIError, TimeoutError):
-            key = "prize.dm_failed" if callback_data.accepted and not result.missing_stock else None
+            key = "prize.dm_failed" if callback_data.accepted and not result.retry_after_restock else None
             await cq.answer(t(key) if key else result.text.strip(), show_alert=True)
             return
         await cq.answer()
-        if not result.missing_stock:
+        if not result.retry_after_restock:
             with suppress(TelegramAPIError, TimeoutError):
                 await bot.edit_message_reply_markup(chat_id=uid, message_id=message.message_id)
 

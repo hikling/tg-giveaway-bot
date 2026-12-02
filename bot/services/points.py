@@ -5,6 +5,7 @@ from __future__ import annotations
 import secrets
 from collections import OrderedDict
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 from functools import lru_cache
 
@@ -26,12 +27,12 @@ from bot.db.models import (
     ShopAccount,
 )
 from bot.db.prize_repo import code_delivered_as_regular_prize, new_unique_codes
-from bot.db.repo import claim_giveaway, is_blacklisted
+from bot.db.repo import blacklist_ids, claim_giveaway, is_blacklisted
 from bot.prize_policy import CLAIM_WINDOW
 from bot.utils.prize_input import normalize_codes
 
 PRICE = 200
-DAILY_LIMIT = 3
+DAILY_LIMIT = 5
 BEIJING = timezone(timedelta(hours=8))
 SPEECH_CACHE_SIZE = 32768
 SPEECH_RECORD_COOLDOWN = timedelta(minutes=30)
@@ -80,6 +81,20 @@ async def change(s, uid, units, key, reason):
         wallet.units = total
     s.add(PointsEntry(key=key, user_id=uid, units=units, reason=reason))
     await s.flush()
+    return True
+
+
+async def transfer(chat_id: int, message_id: int, sender_id: int, recipient_id: int, units: int) -> bool:
+    if units <= 0 or sender_id == recipient_id:
+        raise RuleError("请向其他用户转入正数积分。")
+    key = f"transfer:{chat_id}:{message_id}"
+    async with write() as s:
+        if await s.get(PointsEntry, f"{key}:out") is not None:
+            return False
+        if await blacklist_ids(s, (sender_id, recipient_id)):
+            raise RuleError("转账双方均须符合积分系统的使用条件。")
+        await change(s, sender_id, -units, f"{key}:out", "积分转出")
+        await change(s, recipient_id, units, f"{key}:in", "积分转入")
     return True
 
 
@@ -327,14 +342,17 @@ async def redeem_account(s, uid, receipt):
     key = f"shop:{uid}:{receipt}"
     prior = await s.scalar(select(ShopAccount).where(ShopAccount.receipt == key))
     if prior:
-        return prior.code
+        if prior.user_id == uid and prior.claimed_at is not None:
+            return prior.code
+        raise RuleError("本次兑换记录不完整，请联系管理员核对。")
     now = datetime.now(UTC)
     if await daily_used(s, uid, now) >= DAILY_LIMIT:
         raise RuleError("今天的兑换名额已用完，北京时间零点刷新。")
     item = await s.scalar(available_shop().order_by(ShopAccount.id).limit(1))
     if not item:
         raise RuleError("兑换库存已用完。")
-    await change(s, uid, -PRICE, key, "兑换咕咕嘎嘎号")
+    if not await change(s, uid, -PRICE, key, "兑换咕咕嘎嘎号"):
+        raise RuleError("本次兑换记录不完整，请联系管理员核对。")
     item.user_id, item.claimed_at, item.receipt = uid, now, key
     return item.code
 
@@ -452,10 +470,17 @@ async def _collect_guarantee(s, gid, uid):
 
 async def claim_bundle(gid, uid):
     async with write() as s:
-        return await collect_bundle(s, gid, uid)
+        bundle = await collect_bundle(s, gid, uid)
+        return bundle.text if bundle is not None else None
 
 
-async def collect_bundle(s, gid, uid):
+@dataclass(frozen=True)
+class ClaimedBundle:
+    text: str
+    missing_regular_tier: str | None = None
+
+
+async def collect_bundle(s, gid, uid) -> ClaimedBundle | None:
     """Return the private receipt for a guarantee and any current regular win."""
     from bot.db import prize_repo
 
@@ -467,6 +492,7 @@ async def collect_bundle(s, gid, uid):
         return None
     awards = await prize_repo.current_winner_claims(s, gid, uid)
     tier = next(iter(awards), None)
+    missing_regular_tier = None
     if tier is not None:
         outcome = await prize_repo.claim_code(s, giveaway_id=gid, user_id=uid, tier_name=tier)
         if outcome.code:
@@ -476,7 +502,8 @@ async def collect_bundle(s, gid, uid):
             lines.append("🏆 普通中奖账户")
             lines.extend(row.code for row in history if row.giveaway_id == gid)
         elif outcome.status == prize_repo.CLAIM_EMPTY:
-            lines.append("普通奖品待主办方补货，请稍后再次领取。")
+            lines.append(f"普通奖品待主办方补货，请稍后重新发送 /claim {gid} 领取。")
+            missing_regular_tier = tier
         elif outcome.status == prize_repo.CLAIM_EXPIRED:
             lines.append("普通奖品领取期限已过。")
-    return "\n".join(lines)
+    return ClaimedBundle("\n".join(lines), missing_regular_tier)

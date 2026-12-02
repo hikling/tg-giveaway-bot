@@ -22,7 +22,7 @@ from bot.services.channels import (
     parse_requirements,
     resolve_destinations,
 )
-from bot.services.giveaway import create, finalize_and_publish
+from bot.services.giveaway import cancel, create, finalize_and_publish
 from bot.services.publication import post_locations, publish_all, render_running_post
 from bot.services.scheduler import GiveawayScheduler
 from tests.conftest import FakeBot
@@ -179,6 +179,43 @@ async def test_legacy_shared_prize_post_explains_how_to_claim(sessionmaker, new_
     async with sessionmaker() as session:
         post = render_running_post(await session.get(Giveaway, gid), count=0)
     assert "共同领取" in post and "同一份内容" in post
+
+
+@pytest.mark.parametrize("send_in_flight", [False, True])
+async def test_cancel_removes_signup_buttons_from_all_published_posts(
+    sessionmaker, monkeypatch, send_in_flight,
+):
+    bot = PostingBot()
+    bot.edit_message_text = AsyncMock()
+    gw = await new_multi_game()
+    if send_in_flight:
+        sending = asyncio.Event()
+        release = asyncio.Event()
+        send = bot.send_message
+
+        async def delayed_send(*args, **kwargs):
+            sending.set()
+            await release.wait()
+            return await send(*args, **kwargs)
+
+        monkeypatch.setattr(bot, "send_message", delayed_send)
+        async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+            publication = tasks.create_task(publish_all(bot, gw.id))
+            await sending.wait()
+            assert await cancel(gw.id, bot=bot)
+            release.set()
+        assert publication.result().canceled and publication.result().sent == 1
+    else:
+        await publish_all(bot, gw.id)
+        assert await cancel(gw.id, bot=bot)
+
+    async with sessionmaker() as session:
+        latest = await session.get(Giveaway, gw.id)
+        assert latest.status == GiveawayStatus.canceled and not latest.publishing
+    edits = bot.edit_message_text.await_args_list
+    assert len(edits) == (1 if send_in_flight else 2)
+    assert all("已取消" in edit.args[0] and "报名已关闭" in edit.args[0] for edit in edits)
+    assert all(edit.kwargs["reply_markup"] is None for edit in edits)
 
 
 async def test_partial_failure_can_retry_without_duplicate_posts(sessionmaker):

@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import logging
 import re
 from datetime import UTC, datetime
 
 from aiogram import F, Router
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandObject, StateFilter
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from sqlalchemy import delete, func, select
@@ -17,8 +18,10 @@ from bot.i18n import t
 from bot.keyboards.delivery import delivery_keyboard
 from bot.services import cards, points
 from bot.services.scheduler import GiveawayScheduler
+from bot.utils.esc import user_mention
 from bot.utils.ids import parse_id
 
+log = logging.getLogger(__name__)
 GROUP = F.chat.type.in_({"group", "supergroup"})
 PRIVATE = F.chat.type == "private"
 GAME = re.compile(r"斗牛\s*([12])\s*(?:积分|分)?")
@@ -148,7 +151,8 @@ def build_points_router():
                 m,
                 "单人加分：/points7d 123456789 5\n"
                 "全局加分：/points7d [分值]，默认每人 1 分\n"
-                "指定群加分：/points7d 5 -1001234567890",
+                "指定群加分：/points7d 5 -1001234567890\n"
+                "群内转账：群管理员回复群友的消息，发送「转账 5」，从自己的余额扣分。",
                 scheduler,
             )
             return
@@ -174,6 +178,58 @@ def build_points_router():
                 else:
                     response = f"{scope}在开启积分后近 7 天内暂无可加分的发言记录。"
         await answer_notice(m, response, scheduler)
+
+    @router.message(
+        GROUP, F.reply_to_message, F.text.strip().regexp(r"^转账(?:\s|$)"), ~F.forward_origin, ~F.via_bot,
+    )
+    async def transfer_points(m: Message) -> None:
+        sender = m.from_user
+        if m.sender_chat or sender is None or sender.is_bot:
+            return
+        try:
+            member = await m.bot.get_chat_member(m.chat.id, sender.id, request_timeout=5)
+        except (TelegramAPIError, TimeoutError):
+            await m.reply("暂时无法核对群管理员身份，请稍后重试。")
+            return
+        if member.status not in {"administrator", "creator"}:
+            return
+
+        original = m.reply_to_message
+        recipient = original.from_user if original is not None else None
+        if (
+            original is None or original.chat.id != m.chat.id or original.sender_chat
+            or recipient is None or recipient.is_bot
+        ):
+            await m.reply("请回复本群一位用户的消息，发送「转账 20」。")
+            return
+        parts = m.text.strip().split(maxsplit=1)
+        amount = re.sub(r"\s*(?:积分|分)$", "", parts[1]) if len(parts) == 2 else ""
+        units = _parse_points_units(amount)
+        if units is None:
+            await m.reply("请输入 0.1 至 10000 的分值，最多一位小数。例如「转账 20」或「转账 2.5」。")
+            return
+        try:
+            transferred = await points.transfer(m.chat.id, m.message_id, sender.id, recipient.id, units)
+        except points.RuleError as exc:
+            await m.reply(str(exc))
+            return
+        if not transferred:
+            return
+
+        sender_name = user_mention(sender.id, sender.full_name)
+        recipient_name = user_mention(recipient.id, recipient.full_name)
+        amount = points.fmt(units)
+        redeem_hint = "可以私聊机器人输入 /redeem 获取谷歌账户。"
+        group_notice = f"💸 {sender_name} 给 {recipient_name} 转账 {amount} 积分。\n{redeem_hint}"
+        try:
+            await m.bot.send_message(
+                recipient.id, f"💸 {sender_name} 给你转账 {amount} 积分。\n{redeem_hint}",
+                request_timeout=5,
+            )
+        except (TelegramAPIError, TimeoutError) as exc:
+            log.info("积分转账私信未送达，群组 %s（%s）", m.chat.id, type(exc).__name__)
+            group_notice += "\n私聊通知暂未送达，可直接打开机器人私聊。"
+        await m.answer(group_notice, reply_parameters=m.as_reply_parameters(allow_sending_without_reply=True))
 
     @router.message(PRIVATE, Command("baodi"), IsAdmin())
     async def report(m: Message):

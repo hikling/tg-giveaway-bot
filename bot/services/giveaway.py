@@ -131,8 +131,8 @@ async def attach_message(giveaway_id: int, chat_id: int, message_id: int) -> Non
         await session.commit()
 
 
-async def cancel(giveaway_id: int) -> bool:
-    from bot.services.publication import cancel_post_count_sync
+async def cancel(giveaway_id: int, *, bot: Bot | None = None) -> bool:
+    from bot.services.publication import cancel_post_count_sync, refresh_canceled_posts
 
     sm = get_sessionmaker()
     async with sm() as session:
@@ -144,9 +144,12 @@ async def cancel(giveaway_id: int) -> bool:
         )
         if gw is None:
             return False
+        gw.publishing = False
         await close_pool(session, giveaway_id, set())
         await session.commit()
     cancel_post_count_sync(giveaway_id)
+    if bot is not None:
+        await refresh_canceled_posts(bot, giveaway_id)
     return True
 
 

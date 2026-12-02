@@ -12,12 +12,16 @@ venv/
 # Runtime data (SQLite database holds participant and prize data)
 data/
 *.db
-*.db-journal
+*.db-*
+*.sqlite
+*.sqlite-*
 *.sqlite3
+*.sqlite3-*
 
 # Secrets
 .env
-.env.local
+.env.*
+!.env.example
 
 # Test / tooling caches
 .pytest_cache/

@@ -69,8 +69,9 @@ async def claim_offer(s: AsyncSession, gid: int, uid: int, tier_index: int | Non
 @dataclass(frozen=True)
 class Delivery:
     text: str
-    # Empty regular stock can be retried on the same prompt after a top-up.
     missing_stock: tuple[int, str] | None = None
+    # A prompt stays usable only when it did not deliver any part of the award.
+    retry_after_restock: bool = False
 
 
 async def _accept_claim(s: AsyncSession, gid: int, uid: int, tier_index: int | None) -> Delivery:
@@ -78,7 +79,8 @@ async def _accept_claim(s: AsyncSession, gid: int, uid: int, tier_index: int | N
     if offer.has_guarantee:
         bundle = await points.collect_bundle(s, gid, uid)
         if bundle:
-            return Delivery(escape(bundle))
+            missing = (offer.creator_id, bundle.missing_regular_tier) if bundle.missing_regular_tier else None
+            return Delivery(escape(bundle.text), missing_stock=missing)
 
     missing = None
     for tier in offer.tiers:
@@ -90,7 +92,7 @@ async def _accept_claim(s: AsyncSession, gid: int, uid: int, tier_index: int | N
         if result.status == prize_repo.CLAIM_EMPTY:
             missing = (offer.creator_id, tier)
     if missing:
-        return Delivery(t("prize.empty"), missing)
+        return Delivery(t("prize.empty"), missing_stock=missing, retry_after_restock=True)
     raise points.RuleError(t("prize.expired", hours=CLAIM_WINDOW_HOURS))
 
 
@@ -115,6 +117,6 @@ async def decide(
         else:
             result = await _accept_claim(s, gid, uid, tier_index)
 
-        if not result.missing_stock:
+        if not result.retry_after_restock:
             s.add(DeliveryDecision(user_id=uid, message_id=message_id, accepted=accepted))
         return result

@@ -31,8 +31,9 @@ from bot.utils.timeparse import format_draw_condition
 log = logging.getLogger(__name__)
 # 项目按单实例部署；串行发布/补发避免重复发送同一处待发消息。
 _publish_locks: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
-# 记录已展示的报名人数和开奖状态，避免重复编辑帖子。
-_last_displayed_states: dict[tuple[str, int, int, int], tuple[int, bool]] = {}
+_post_edit_locks: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictionary()
+# 记录已展示的报名人数和抽奖状态，避免重复编辑帖子。
+_last_displayed_states: dict[tuple[str, int, int, int], tuple[int, GiveawayStatus]] = {}
 _SYNC_MIN_INTERVAL = 2.0
 _last_sync_at: dict[int, float] = {}
 _pending_sync_tasks: dict[int, asyncio.Task[None]] = {}
@@ -64,6 +65,7 @@ def render_running_post(gw: Giveaway, count: int) -> str:
         prize_mode=gw.prize_mode,
         claim_hours=CLAIM_WINDOW_HOURS,
         finished=gw.status == GiveawayStatus.finished,
+        canceled=gw.status == GiveawayStatus.canceled,
         channels=[linked_requirement(x) for x in gw.required_channels or ()],
         groups=[linked_requirement(x) for x in gw.required_groups or ()],
         ends_at=format_draw_condition(
@@ -159,7 +161,7 @@ async def publish_all(bot: Bot, gid: int) -> PublicationResult:
                     gw.chat_id, gw.message_id = chat_id, sent.message_id
                 commit_key = gw.draw_commit or ""
                 await session.commit()
-            _last_displayed_states[(commit_key, gid, chat_id, sent.message_id)] = (count, False)
+            _last_displayed_states[(commit_key, gid, chat_id, sent.message_id)] = (count, GiveawayStatus.running)
             if getattr(sent.chat, "type", None) == "channel":
                 await record_channel_post(bot, gid, chat_id, sent.message_id)
         await _pin_group_posts(bot, gid)
@@ -175,18 +177,24 @@ async def publish_all(bot: Bot, gid: int) -> PublicationResult:
             pin_pending = tuple(p.label for p in rows if p.pin_pending)
             unpins = await pending_unpin_groups(session, gid)
             if gw is None:
-                return PublicationResult(gid, count, failed)
-            gw.publishing = False
-            if count == 0:
-                gw.status = GiveawayStatus.canceled
-            overdue = _expired(gw)
-            await session.commit()
-        if count and overdue:
+                status = await session.scalar(select(Giveaway.status).where(Giveaway.id == gid))
+                canceled = status == GiveawayStatus.canceled
+                overdue = False
+            else:
+                gw.publishing = False
+                canceled = count == 0
+                if canceled:
+                    gw.status = GiveawayStatus.canceled
+                overdue = _expired(gw)
+                await session.commit()
+        if count and canceled:
+            await refresh_canceled_posts(bot, gid)
+        elif count and overdue:
             from bot.services.giveaway import finalize_and_publish
 
             await finalize_and_publish(gid, bot)
         return PublicationResult(
-            gid, count, failed, canceled=count == 0, pin_pending=pin_pending,
+            gid, count, failed, canceled=canceled, pin_pending=pin_pending,
             discussion_pending=tuple(p.label for p in rows if p.chat_id in unpins),
         )
 
@@ -234,7 +242,7 @@ async def _edit_post_count(
     text: str,
     markup,
     cache_key: tuple[str, int, int, int],
-    state: tuple[int, bool],
+    state: tuple[int, GiveawayStatus],
 ) -> bool:
     for attempt in range(2):
         try:
@@ -264,28 +272,37 @@ async def _edit_post_count(
     return False
 
 
+async def refresh_canceled_posts(bot: Bot, gid: int) -> None:
+    try:
+        await refresh_giveaway_post_count(bot, gid, status=GiveawayStatus.canceled)
+    except Exception:
+        log.exception("抽奖 %s 的取消状态未能同步到原帖", gid)
+
+
 async def refresh_giveaway_post_count(
-    bot: Bot, gid: int, *, allow_finished: bool = False
+    bot: Bot, gid: int, *, status: GiveawayStatus = GiveawayStatus.running,
 ) -> int:
-    """刷新单场抽奖全部已发帖子的报名人数。"""
+    """刷新已发帖子的报名人数或结束状态。"""
     if not hasattr(bot, "edit_message_text"):
         return 0
+    # A pending count edit must not overwrite the final canceled/finished card.
+    async with _post_edit_locks.setdefault(gid, asyncio.Lock()):
+        return await _refresh_posts(bot, gid, status)
+
+
+async def _refresh_posts(bot: Bot, gid: int, status: GiveawayStatus) -> int:
     async with get_sessionmaker()() as session:
         gw = await session.get(Giveaway, gid)
-        if gw is None or gw.publishing:
+        if gw is None or gw.publishing or gw.status != status:
             return 0
-        if allow_finished:
-            if gw.status != GiveawayStatus.finished:
-                return 0
-        elif gw.status != GiveawayStatus.running or _expired(gw):
+        if status == GiveawayStatus.running and _expired(gw):
             return 0
         count = await count_participants(session, gid, exclude_blacklisted=True)
-        finished = gw.status == GiveawayStatus.finished
         text = render_running_post(gw, count)
         legacy_chat, legacy_msg = gw.chat_id, gw.message_id
         commit_key = gw.draw_commit or ""
 
-    state = (count, finished)
+    state = (count, status)
     locations = await post_locations(gid, legacy_chat, legacy_msg)
     targets = [
         (chat_id, message_id)
@@ -295,7 +312,10 @@ async def refresh_giveaway_post_count(
     if not targets:
         return 0
 
-    markup = None if finished else participate_keyboard(gid, "zh", guarantee=gw.prize_mode == "unique")
+    markup = (
+        participate_keyboard(gid, "zh", guarantee=gw.prize_mode == "unique")
+        if status == GiveawayStatus.running else None
+    )
     updated = 0
     for chat_id, message_id in targets:
         if await _edit_post_count(

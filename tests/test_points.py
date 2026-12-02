@@ -34,17 +34,31 @@ async def test_cross_group_daily_credit(sessionmaker):
         assert await points.balance(s, 33) == 20
 
 
-async def test_shop_receipt_concurrency_and_daily_cap(sessionmaker):
+async def test_shop_receipt_concurrency_and_daily_cap(sessionmaker, monkeypatch):
+    now = datetime(2026, 12, 1, 15, 59, tzinfo=UTC)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz is not None else now.replace(tzinfo=None)
+
+    monkeypatch.setattr(points, "datetime", Clock)
     async with points.write() as s:
-        await points.load_stock(s, None, ["a", "b", "c", "d"])
-        await fund(s, 1, 1000)
+        await points.load_stock(s, None, ["a", "b", "c", "d", "e", "f"])
+        await fund(s, 1, 1400)
     assert await asyncio.gather(points.redeem(1, 9), points.redeem(1, 9)) == ["a", "a"]
-    assert await points.redeem(1, 10) == "b"
-    assert await points.redeem(1, 11) == "c"
+    for receipt, expected in enumerate(("b", "c", "d", "e"), start=10):
+        assert await points.redeem(1, receipt) == expected
     with pytest.raises(points.RuleError, match="名额"):
-        await points.redeem(1, 12)
+        await points.redeem(1, 14)
     async with sessionmaker() as s:
         assert await points.balance(s, 1) == 400
+        assert await points.daily_used(s, 1, now) == 5
+    now += timedelta(minutes=1)
+    assert await points.redeem(1, 14) == "f"
+    async with sessionmaker() as s:
+        assert await points.balance(s, 1) == 200
+        assert await points.daily_used(s, 1, now) == 1
 
 
 async def test_race_for_last_shop_account(sessionmaker):

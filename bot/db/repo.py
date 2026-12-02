@@ -362,19 +362,16 @@ async def list_participants(
 
 
 async def delete_participations(session: AsyncSession, user_id: int) -> int:
-    """Drop every entry of a user across all giveaways.
-
-    Called when an account is banned: without it a blacklisted user keeps a
-    seat in the pool and can still be drawn, because the ban was only ever
-    checked at join time.
-    """
+    """Remove active entries without rewriting finalized draw records."""
+    running = select(Giveaway.id).where(Giveaway.status == GiveawayStatus.running)
     result = await session.execute(
-        Participant.__table__.delete().where(Participant.user_id == user_id)
+        Participant.__table__.delete().where(
+            Participant.user_id == user_id, Participant.giveaway_id.in_(running),
+        )
     )
     # The paid seat may have been reserved even before the first correct answer.
     from bot.services.points import refund
 
-    running = select(Giveaway.id).where(Giveaway.status == GiveawayStatus.running)
     reservations = await session.scalars(
         select(PointsAccount).where(
             PointsAccount.user_id == user_id, PointsAccount.giveaway_id.in_(running),
@@ -460,6 +457,12 @@ def _pending_notifications(*, only_unattempted: bool):
             Giveaway.status == GiveawayStatus.finished,
             Giveaway.publishing.is_(False),
             WinnerLog.replaced_at.is_(None),
+            WinnerLog.notified_ok.is_not(True),
+            WinnerLog.user_id.not_in(select(Blacklist.user_id)),
+            ~select(PrizeClaim.id).where(
+                PrizeClaim.giveaway_id == WinnerLog.giveaway_id,
+                PrizeClaim.user_id == WinnerLog.user_id,
+            ).exists(),
             or_(
                 Giveaway.prize_mode.not_in(SELF_SERVICE_MODES),
                 WinnerLog.drawn_at > _now() - CLAIM_WINDOW,
@@ -468,13 +471,7 @@ def _pending_notifications(*, only_unattempted: bool):
     )
     if only_unattempted:
         return stmt.where(
-            WinnerLog.notified_at.is_(None), WinnerLog.notified_ok.is_not(True),
-            WinnerLog.notify_error.is_(None),
-            WinnerLog.user_id.not_in(select(Blacklist.user_id)),
-            ~select(PrizeClaim.id).where(
-                PrizeClaim.giveaway_id == WinnerLog.giveaway_id,
-                PrizeClaim.user_id == WinnerLog.user_id,
-            ).exists(),
+            WinnerLog.notified_at.is_(None), WinnerLog.notify_error.is_(None),
         )
     return stmt.where(or_(WinnerLog.notified_at.is_(None), WinnerLog.notified_ok.is_(False)))
 
@@ -499,10 +496,8 @@ async def begin_winner_notification(
 ) -> bool:
     # A crash after Telegram accepts the DM leaves an ambiguous result. Only
     # an explicit admin retry may send that particular notification again.
-    stmt = update(WinnerLog).where(WinnerLog.id == winner_id)
-    if only_unattempted:
-        eligible = _pending_notifications(only_unattempted=True).where(WinnerLog.id == winner_id)
-        stmt = stmt.where(WinnerLog.id.in_(eligible.with_only_columns(WinnerLog.id)))
+    eligible = _pending_notifications(only_unattempted=only_unattempted).where(WinnerLog.id == winner_id)
+    stmt = update(WinnerLog).where(WinnerLog.id.in_(eligible.with_only_columns(WinnerLog.id)))
     result = await session.execute(stmt.values(
         notified_at=_now(), notified_ok=False, notify_error="发送结果待确认",
     ).execution_options(synchronize_session=False))

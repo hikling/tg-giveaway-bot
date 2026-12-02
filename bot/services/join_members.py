@@ -70,11 +70,20 @@ async def clear_restriction(bot: Bot, record: JoinGateRestriction) -> bool | Non
     """Report whether our mute was lifted. None indicates a Telegram failure."""
     member = await bot.get_chat_member(record.chat_id, record.user_id, request_timeout=4)
     owned = owns_restriction(member, record.until_timestamp)
-    if owned and not await bot.restrict_chat_member(
-        record.chat_id, record.user_id, _UNRESTRICTED,
-        use_independent_chat_permissions=True, request_timeout=4,
-    ):
-        return None
+    if owned:
+        try:
+            lifted = await bot.restrict_chat_member(
+                record.chat_id, record.user_id, _UNRESTRICTED,
+                use_independent_chat_permissions=True, request_timeout=4,
+            )
+        except (TelegramNetworkError, TimeoutError):
+            # Telegram may already have restored the member while its response was lost.
+            current = await bot.get_chat_member(record.chat_id, record.user_id, request_timeout=4)
+            if current.status != "member":
+                raise
+            lifted = True
+        if not lifted:
+            return None
     async with get_sessionmaker().begin() as session:
         row = await session.get(JoinGateRestriction, (record.chat_id, record.user_id))
         if row is not None and row.until_timestamp == record.until_timestamp:

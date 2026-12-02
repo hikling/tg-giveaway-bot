@@ -1800,7 +1800,7 @@ function showPreview(draft, preview, returnToForm) {
             tg?.disableClosingConfirmation?.();
             await openPage("detail", result.id);
             if (result.canceled) {
-                announce("所有位置发布失败，抽奖已取消。", true);
+                announce(result.sent ? "抽奖已取消。" : "所有位置发布失败，抽奖已取消。", true);
             } else {
                 const status = [`抽奖已发布到 ${result.sent} 处。`];
                 if (result.failed.length) status.push("待补发：" + result.failed.join("、"));
@@ -2091,11 +2091,11 @@ function renderAccess(data) {
 
     const blacklistForm = makeAccessForm(
         "黑名单操作",
-        "拉黑会立即清除该用户在所有抽奖中的报名记录，且禁止再次参与。",
+        "拉黑会清除该用户在进行中的抽奖报名，并阻止再次参与。",
         [{
             action: "ban",
             label: "拉黑用户",
-            description: "将清除该用户已有的报名记录，并阻止继续报名。",
+            description: "将清除该用户在进行中的抽奖报名，并阻止继续报名。",
             danger: true,
         }, {
             action: "unban",

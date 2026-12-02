@@ -1,4 +1,4 @@
-"""P1-3: banning an account must also clear its seats in every pool.
+"""Bans clear active seats while preserving completed draw history.
 
 The ban was only ever consulted at join time, so a blacklisted account kept
 every entry it had already made and could still be drawn.
@@ -6,12 +6,14 @@ every entry it had already made and could still be drawn.
 
 from __future__ import annotations
 
+from bot.db.models import GiveawayStatus
 from bot.db.repo import (
     add_participant,
     ban_user,
     blacklist_ids,
     count_participants,
     delete_participations,
+    get_giveaway,
     is_blacklisted,
     unban_user,
 )
@@ -22,11 +24,15 @@ async def test_delete_participations_spans_all_giveaways(
 ):
     first = await new_giveaway()
     second = await new_giveaway()
+    finished = await new_giveaway()
 
     async with sessionmaker() as session:
         await add_participant(session, giveaway_id=first, user_id=1, username="a")
         await add_participant(session, giveaway_id=second, user_id=1, username="a")
         await add_participant(session, giveaway_id=first, user_id=2, username="b")
+        await add_participant(session, giveaway_id=finished, user_id=1, username="a")
+        completed_draw = await get_giveaway(session, finished)
+        completed_draw.status = GiveawayStatus.finished
         await session.commit()
 
         removed = await delete_participations(session, 1)
@@ -35,6 +41,7 @@ async def test_delete_participations_spans_all_giveaways(
         assert removed == 2
         assert await count_participants(session, first) == 1
         assert await count_participants(session, second) == 0
+        assert await count_participants(session, finished) == 1
 
 
 async def test_delete_participations_is_idempotent(sessionmaker, new_giveaway):

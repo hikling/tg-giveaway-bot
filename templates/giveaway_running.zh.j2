@@ -1,5 +1,9 @@
 <b>🎁 {{ title }}</b>
-<i>抽奖 #{{ id }}{{ " · 已开奖" if finished else "" }}</i>
+<i>抽奖 #{{ id }}{{ " · 已取消" if canceled else " · 已开奖" if finished else "" }}</i>
+{% if canceled %}
+
+本场抽奖已取消，报名已关闭。
+{% else %}
 
 {% if description %}
 {{ description }}
@@ -56,4 +60,5 @@
 
 <i>🔒 开奖承诺</i>
 <code>{{ commit }}</code>
+{% endif %}
 {% endif %}

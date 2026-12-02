@@ -1,0 +1,115 @@
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+import pytest_asyncio
+from aiogram import Bot, Dispatcher
+from aiogram.exceptions import TelegramForbiddenError
+from aiogram.methods import GetChatMember, SendMessage
+from aiogram.types import Chat, Message, Update, User
+from sqlalchemy import select
+
+from bot.db.models import PointsEntry
+from bot.db.repo import add_admin
+from bot.handlers import build_router
+from bot.services import points
+from bot.services.scheduler import GiveawayScheduler
+
+_GROUP = Chat(id=-100284001, type="supergroup")
+_ADMIN = User(id=72801, is_bot=False, first_name="值班管理员")
+_RECIPIENT = User(id=72802, is_bot=False, first_name="群友小河")
+
+
+@pytest_asyncio.fixture
+async def transfer_bot(sessionmaker):
+    async with points.write() as session:
+        await points.change(session, _ADMIN.id, 100, "opening-balance", "初始积分")
+
+    async with Bot("777000:fake-token") as bot:
+        scheduler = GiveawayScheduler(bot)
+        dispatcher = Dispatcher(scheduler=scheduler)
+        dispatcher.include_router(build_router())
+
+        async def send(*, role="administrator", text="转账 2.5", message_id=8, update_id=1, fail_dm=False):
+            now = datetime.now(UTC)
+            target = Message(message_id=7, date=now, chat=_GROUP, from_user=_RECIPIENT, text="消息")
+            message = Message(
+                message_id=message_id, date=now, chat=_GROUP, from_user=_ADMIN,
+                text=text, reply_to_message=target,
+            )
+
+            async def telegram(_bot, method, timeout=None):
+                if isinstance(method, GetChatMember):
+                    assert method.chat_id == _GROUP.id
+                    return SimpleNamespace(status=role if method.user_id == _ADMIN.id else "member")
+                assert isinstance(method, SendMessage)
+                if method.chat_id == _RECIPIENT.id:
+                    if fail_dm:
+                        raise TelegramForbiddenError(method, "Forbidden: bot was blocked by the user")
+                    chat = Chat(id=_RECIPIENT.id, type="private")
+                else:
+                    assert method.chat_id == _GROUP.id
+                    chat = _GROUP
+                return Message(message_id=9, date=now, chat=chat)
+
+            bot.session.make_request = requests = AsyncMock(side_effect=telegram)
+            await dispatcher.feed_update(bot, Update(update_id=update_id, message=message))
+            assert scheduler._scheduler.get_jobs() == []
+            return [call.args[1] for call in requests.await_args_list]
+
+        yield send
+
+
+@pytest.mark.parametrize("role", ["administrator", "creator"])
+async def test_group_admin_transfer_only_once_and_sends_persistent_notices(sessionmaker, transfer_bot, role):
+    calls = await transfer_bot(role=role)
+    assert any(isinstance(call, GetChatMember) and call.user_id == _ADMIN.id for call in calls)
+    notices = {call.chat_id: call for call in calls if isinstance(call, SendMessage)}
+    assert sum(isinstance(call, SendMessage) for call in calls) == len(notices) == 2
+    assert notices.keys() == {_GROUP.id, _RECIPIENT.id}
+    for notice in notices.values():
+        assert all(part in notice.text for part in (_ADMIN.first_name, "转账", "2.5", "/redeem", "谷歌账户"))
+    assert notices[_GROUP.id].reply_parameters.message_id == 8
+    assert notices[_GROUP.id].reply_parameters.allow_sending_without_reply is True
+
+    duplicate = await transfer_bot(role=role, update_id=2)
+    assert not any(isinstance(call, SendMessage) for call in duplicate)
+    async with sessionmaker() as session:
+        assert await points.balance(session, _ADMIN.id) == 75
+        assert await points.balance(session, _RECIPIENT.id) == 25
+        entries = (await session.scalars(select(PointsEntry).order_by(PointsEntry.units))).all()
+        assert [(entry.user_id, entry.units) for entry in entries] == [
+            (_ADMIN.id, -25), (_RECIPIENT.id, 25), (_ADMIN.id, 100),
+        ]
+
+
+async def test_bot_admin_without_telegram_group_permission_cannot_transfer(sessionmaker, transfer_bot):
+    async with sessionmaker.begin() as session:
+        await add_admin(session, _ADMIN.id)
+
+    calls = await transfer_bot(role="member")
+    assert not any(isinstance(call, SendMessage) and call.chat_id == _RECIPIENT.id for call in calls)
+    async with sessionmaker() as session:
+        assert await points.balance(session, _ADMIN.id) == 100
+        assert await points.balance(session, _RECIPIENT.id) == 0
+        assert len((await session.scalars(select(PointsEntry))).all()) == 1
+
+
+async def test_transfer_rejects_amount_exceeding_balance_without_partial_posting(sessionmaker, transfer_bot):
+    calls = await transfer_bot(text="转账 10.1")
+    assert not any(isinstance(call, SendMessage) and call.chat_id == _RECIPIENT.id for call in calls)
+    async with sessionmaker() as session:
+        assert await points.balance(session, _ADMIN.id) == 100
+        assert await points.balance(session, _RECIPIENT.id) == 0
+        assert len((await session.scalars(select(PointsEntry))).all()) == 1
+
+
+async def test_transfer_still_posts_to_group_if_private_notice_is_blocked(sessionmaker, transfer_bot):
+    calls = await transfer_bot(fail_dm=True)
+    notices = [call for call in calls if isinstance(call, SendMessage)]
+    assert [notice.chat_id for notice in notices] == [_RECIPIENT.id, _GROUP.id]
+    assert "转账" in notices[-1].text and "/redeem" in notices[-1].text
+    async with sessionmaker() as session:
+        assert await points.balance(session, _ADMIN.id) == 75
+        assert await points.balance(session, _RECIPIENT.id) == 25

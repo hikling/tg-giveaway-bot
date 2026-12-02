@@ -106,7 +106,10 @@ def build_join_members_router() -> Router:
             log.warning("群组 %s 的进群后验证未完成（%s）", chat_id, type(exc).__name__)
 
     @router.callback_query(JoinMemberCb.filter())
-    async def on_verify_member(query: CallbackQuery, callback_data: JoinMemberCb, bot: Bot) -> None:
+    async def on_verify_member(
+        query: CallbackQuery, callback_data: JoinMemberCb, bot: Bot,
+        scheduler: GiveawayScheduler | None = None,
+    ) -> None:
         message = query.message
         uid = query.from_user.id
         if (
@@ -156,11 +159,14 @@ def build_join_members_router() -> Router:
             await query.answer("暂时无法恢复发言，请稍后重试。", show_alert=True)
             return
         reply = "验证通过，已恢复发言。" if lifted else "本次验证的禁言已失效，请联系群管理员核对发言权限。"
-        await query.answer(reply, show_alert=not lifted)
+        with suppress(TelegramAPIError, TimeoutError):
+            await query.answer(reply, show_alert=not lifted)
         with suppress(TelegramAPIError, TimeoutError):
             await bot.edit_message_text(
                 text=f"{user_mention(uid, query.from_user.full_name)} {reply}",
                 chat_id=chat_id, message_id=message.message_id, request_timeout=4,
             )
+        if lifted and scheduler is not None:
+            scheduler.schedule_group_message_deletion(chat_id, message.message_id)
 
     return router

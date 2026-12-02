@@ -64,7 +64,7 @@ def build_admin_manage_router() -> Router:
             return
         lang = await lang_of(cq.from_user.id)
         gid = callback_data.giveaway_id
-        if await gw_service.cancel(gid):
+        if await gw_service.cancel(gid, bot=bot):
             scheduler.cancel(gid)
             await cq.answer(t("admin.cancel_ok", lang, id=gid))
         else:
@@ -111,7 +111,7 @@ def build_admin_manage_router() -> Router:
         if gid is None:
             await answer_notice(message, t("admin.usage_cancel", lang), scheduler)
             return
-        ok = await gw_service.cancel(gid)
+        ok = await gw_service.cancel(gid, bot=message.bot)
         if ok:
             scheduler.cancel(gid)
             await answer_notice(message, t("admin.cancel_ok", lang, id=gid), scheduler)

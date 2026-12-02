@@ -2,9 +2,16 @@ import asyncio
 from datetime import UTC, datetime
 
 from bot.db.models import Giveaway, GiveawayStatus, PrizeClaim, PrizeCode, WinnerLog
-from bot.db.repo import log_winners, mark_winner_notified
+from bot.db.repo import (
+    add_participant,
+    ban_user,
+    get_giveaway_view,
+    log_winners,
+    mark_winner_notified,
+)
 from bot.prize_policy import CLAIM_WINDOW
-from bot.services.notifier import retry_pending
+from bot.services.giveaway import finalize_and_publish
+from bot.services.notifier import publish_winners, retry_pending
 from bot.services.scheduler import GiveawayScheduler
 
 
@@ -64,3 +71,56 @@ async def test_restart_after_interrupted_dm_leaves_uncertain_delivery_for_manual
     assert [chat for chat, _, _ in bot.sent] == [11]
     assert await retry_pending(bot, gid) == 1
     assert [chat for chat, _, _ in bot.sent] == [11, 10]
+
+
+async def test_winner_notices_recheck_blacklist_and_claims_after_queueing(
+    sessionmaker, new_giveaway, bot, monkeypatch,
+):
+    gid = await new_giveaway(prize_mode="unique")
+    tiers = [(uid, "Steam card") for uid in (1001, 1002, 1003)]
+    async with sessionmaker.begin() as session:
+        (await session.get(Giveaway, gid)).status = GiveawayStatus.finished
+        await log_winners(session, gid, tiers)
+        view = await get_giveaway_view(session, gid)
+
+    send = bot.send_message
+
+    async def send_and_update_eligibility(chat_id, text, **kwargs):
+        await send(chat_id, text, **kwargs)
+        if chat_id == 1001:
+            async with sessionmaker.begin() as session:
+                await ban_user(session, 1002)
+                code = PrizeCode(giveaway_id=gid, tier_name="Steam card", code="claimed-code")
+                session.add(code)
+                await session.flush()
+                session.add(PrizeClaim(giveaway_id=gid, tier_name=code.tier_name, user_id=1003, code_id=code.id))
+
+    monkeypatch.setattr(bot, "send_message", send_and_update_eligibility)
+    await publish_winners(bot, view, tiers)
+    assert await retry_pending(bot, gid) == 0
+    assert [chat for chat, _, _ in bot.sent] == [1001]
+
+
+async def test_original_post_edits_do_not_precede_result_announcements_or_winner_dms(
+    sessionmaker, due_giveaway, bot, monkeypatch,
+):
+    gid = await due_giveaway()
+    async with sessionmaker.begin() as session:
+        giveaway = await session.get(Giveaway, gid)
+        giveaway.chat_id, giveaway.message_id = -100, 33
+        await add_participant(session, giveaway_id=gid, user_id=1001, username=None)
+
+    delivered = []
+    send = bot.send_message
+
+    async def send_message(chat_id, text, **kwargs):
+        delivered.append(chat_id)
+        await send(chat_id, text, **kwargs)
+
+    async def edit_message_text(text, **kwargs):
+        delivered.append("edit")
+
+    monkeypatch.setattr(bot, "send_message", send_message)
+    monkeypatch.setattr(bot, "edit_message_text", edit_message_text, raising=False)
+    await finalize_and_publish(gid, bot)
+    assert delivered == [-100, 1001, "edit"]

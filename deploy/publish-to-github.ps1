@@ -14,10 +14,11 @@
         powershell -ExecutionPolicy Bypass -File deploy/publish-to-github.ps1
 
 .PARAMETER User
-    GitHub account name. Defaults to canucome.
+    GitHub account name. Defaults to the owner of the configured GitHub origin.
+    Required if this checkout has no GitHub origin.
 
 .PARAMETER Repo
-    Repository name. Defaults to tg-giveaway-bot.
+    Repository name. Uses the configured GitHub origin for its owner, or tg-giveaway-bot.
 
 .PARAMETER RepoPath
     The working copy to publish. Auto-detected when omitted.
@@ -30,8 +31,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$User = 'canucome',
-    [string]$Repo = 'tg-giveaway-bot',
+    [string]$User = '',
+    [string]$Repo = '',
     [string]$RepoPath = '',
     [switch]$Private,
     [switch]$CheckOnly
@@ -69,6 +70,17 @@ if ($RepoPath) {
 }
 if (-not $root) { Fail "could not find a git checkout" "Pass -RepoPath <path to the working copy>." }
 
+if (-not $User -or -not $Repo) {
+    $originUrl = & git -C $root remote get-url origin 2>$null
+    if ($LASTEXITCODE -eq 0 -and $originUrl -match '^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)(?<owner>[a-zA-Z0-9-]+)/(?<repo>[a-zA-Z0-9_.-]+?)(?:\.git)?/?$') {
+        if (-not $User) { $User = $Matches['owner'] }
+        if (-not $Repo -and $User -eq $Matches['owner']) { $Repo = $Matches['repo'] }
+    } elseif (-not $User) {
+        Fail "could not determine the GitHub owner" "Pass -User <your GitHub account name>."
+    }
+}
+if (-not $Repo) { $Repo = 'tg-giveaway-bot' }
+
 $branch = (& git -C $root branch --show-current).Trim()
 if (-not $branch) { Fail "no branch checked out (detached HEAD?)" }
 
@@ -100,12 +112,10 @@ if ($gh) {
 if ($exists) {
     Write-Host "-> $User/$Repo exists on GitHub; pushing into it." -ForegroundColor Cyan
     if (-not $CheckOnly) {
-        & git -C $root remote remove origin *> $null
-        & git -C $root remote add origin "$url.git"
         Write-Host "-> pushing (a browser window may open for GitHub sign-in)..." -ForegroundColor Cyan
-        & git -C $root push -u origin $branch
+        & git -C $root push "$url.git" $branch
         if ($LASTEXITCODE -ne 0) {
-            Fail "push failed" "If the repository already has commits, run: git -C \"$root\" pull origin $branch --rebase"
+            Fail "push failed" ('If the repository already has commits, run: git -C "{0}" pull "{1}.git" {2} --rebase' -f $root, $url, $branch)
         }
         Write-Host "-> done: $url" -ForegroundColor Green
     }

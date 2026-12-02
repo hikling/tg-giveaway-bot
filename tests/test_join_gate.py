@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -8,6 +8,7 @@ from aiogram.exceptions import TelegramForbiddenError
 from aiogram.methods import (
     AnswerCallbackQuery,
     ApproveChatJoinRequest,
+    DeleteMessage,
     EditMessageText,
     GetChatMember,
     RestrictChatMember,
@@ -27,7 +28,8 @@ from aiogram.types import (
 
 from bot.db.models import JoinGate, JoinGateRestriction
 from bot.handlers import build_router
-from bot.services.join_members import release_group_restrictions
+from bot.services.join_members import clear_restriction, get_restriction, release_group_restrictions
+from bot.services.scheduler import GiveawayScheduler
 
 GROUP = Chat(id=-1006001, type="supergroup", title="交流群")
 APPLICANT = User(id=73001, is_bot=False, first_name="小禾")
@@ -48,8 +50,8 @@ async def _add_gate(sessionmaker):
         ))
 
 
-def _dispatcher():
-    dispatcher = Dispatcher()
+def _dispatcher(**workflow_data):
+    dispatcher = Dispatcher(**workflow_data)
     dispatcher.include_router(build_router())
     return dispatcher
 
@@ -90,7 +92,8 @@ async def test_direct_join_mutes_unverified_user_and_only_they_can_restore_posti
             SimpleNamespace(status="member"), True, True,
         ])
         bot.session.make_request = calls
-        dispatcher = _dispatcher()
+        scheduler = GiveawayScheduler(bot)
+        dispatcher = _dispatcher(scheduler=scheduler)
         await dispatcher.feed_update(bot, _direct_join())
         actions = [call.args[1] for call in calls.await_args_list]
         assert [type(action) for action in actions] == [
@@ -101,6 +104,7 @@ async def test_direct_join_mutes_unverified_user_and_only_they_can_restore_posti
         assert (mute.chat_id, mute.user_id) == (GROUP.id, APPLICANT.id)
         assert mute.permissions.can_send_messages is False
         assert prompt.chat_id == GROUP.id and "https://t.me/+join_secret" in prompt.text
+        assert scheduler._scheduler.get_jobs() == []
         async with sessionmaker() as session:
             record = await session.get(JoinGateRestriction, (GROUP.id, APPLICANT.id))
             assert record.until_timestamp == mute.until_date
@@ -111,6 +115,7 @@ async def test_direct_join_mutes_unverified_user_and_only_they_can_restore_posti
         await dispatcher.feed_update(bot, _recheck_update(bot, prompt, user=other, chat=GROUP))
         calls.assert_awaited_once()
         assert isinstance(calls.await_args.args[1], AnswerCallbackQuery)
+        assert scheduler._scheduler.get_jobs() == []
 
         calls.reset_mock()
         calls.side_effect = [
@@ -119,15 +124,23 @@ async def test_direct_join_mutes_unverified_user_and_only_they_can_restore_posti
                 status="restricted", is_member=True,
                 until_date=datetime.fromtimestamp(mute.until_date, UTC),
             ),
-            True, True, True,
+            True, True, True, True,
         ]
-        await dispatcher.feed_update(bot, _recheck_update(bot, prompt, chat=GROUP, update_id=11))
+        check = _recheck_update(bot, prompt, chat=GROUP, update_id=11)
+        before = datetime.now(UTC) + timedelta(seconds=15)
+        await dispatcher.feed_update(bot, check)
+        after = datetime.now(UTC) + timedelta(seconds=15)
         actions = [call.args[1] for call in calls.await_args_list]
         assert [type(action) for action in actions] == [
             GetChatMember, GetChatMember, GetChatMember, RestrictChatMember, AnswerCallbackQuery, EditMessageText,
         ]
         assert actions[3].permissions.can_send_messages is True
         assert "已恢复发言" in actions[4].text
+        assert "已恢复发言" in actions[-1].text
+        (job,) = scheduler._scheduler.get_jobs()
+        assert before <= job.trigger.run_date <= after
+        await job.func(**job.kwargs)
+        assert calls.await_args.args[1] == DeleteMessage(chat_id=GROUP.id, message_id=actions[-1].message_id)
         async with sessionmaker() as session:
             assert await session.get(JoinGateRestriction, (GROUP.id, APPLICANT.id)) is None
 
@@ -205,6 +218,29 @@ async def test_disabling_direct_join_only_lifts_the_bot_own_restrictions(session
     async with sessionmaker() as session:
         assert await session.get(JoinGateRestriction, (GROUP.id, APPLICANT.id)) is None
         assert await session.get(JoinGateRestriction, (GROUP.id, manually_restricted_id)) is None
+
+
+@pytest.mark.parametrize("applied", [True, False])
+async def test_lift_restriction_reconciles_ambiguous_telegram_timeout(sessionmaker, applied):
+    until = int((datetime.now(UTC) + timedelta(days=1)).timestamp())
+    async with sessionmaker.begin() as session:
+        session.add(JoinGateRestriction(chat_id=GROUP.id, user_id=APPLICANT.id, until_timestamp=until))
+    restricted = SimpleNamespace(
+        status="restricted", is_member=True, until_date=datetime.fromtimestamp(until, UTC),
+    )
+    state = SimpleNamespace(status="member") if applied else restricted
+    async with Bot("777000:fake-token") as bot:
+        bot.get_chat_member = AsyncMock(side_effect=[restricted, state])
+        bot.restrict_chat_member = AsyncMock(side_effect=TimeoutError("Telegram response timed out"))
+        record = await get_restriction(GROUP.id, APPLICANT.id)
+        assert record is not None
+        if applied:
+            assert await clear_restriction(bot, record) is True
+            assert await get_restriction(GROUP.id, APPLICANT.id) is None
+        else:
+            with pytest.raises(TimeoutError):
+                await clear_restriction(bot, record)
+            assert await get_restriction(GROUP.id, APPLICANT.id) is not None
 
 
 async def test_join_request_requires_config_and_approves_members_of_all_channels(sessionmaker):

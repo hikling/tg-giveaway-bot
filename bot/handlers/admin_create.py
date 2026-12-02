@@ -566,7 +566,8 @@ def build_admin_create_router() -> Router:
             scheduler.schedule(gw.id, gw.end_at, gw.draw_mode)
         await state.clear()
         if result.canceled:
-            await message.answer(t("fsm.publish_all_failed", lang))
+            key = "admin.cancel_ok" if result.sent else "fsm.publish_all_failed"
+            await message.answer(t(key, lang, id=gw.id))
             return
         if result.failed:
             await message.answer(
