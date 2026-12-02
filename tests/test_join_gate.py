@@ -64,7 +64,7 @@ def _recheck_update(bot, prompt, *, user=APPLICANT, update_id=2):
 
 async def test_join_request_requires_config_and_approves_members_of_all_channels(sessionmaker):
     async with Bot("777000:fake-token") as bot:
-        calls = AsyncMock(side_effect=[SimpleNamespace(status="member"), SimpleNamespace(status="creator"), True])
+        calls = AsyncMock(side_effect=[SimpleNamespace(status="member"), SimpleNamespace(status="creator"), True, True])
         bot.session.make_request = calls
         dispatcher = _dispatcher()
 
@@ -73,11 +73,35 @@ async def test_join_request_requires_config_and_approves_members_of_all_channels
 
         await _add_gate(sessionmaker)
         await dispatcher.feed_update(bot, _request_update())
-        check_first, check_second, approval = [call.args[1] for call in calls.await_args_list]
+        check_first, check_second, notice, approval = [call.args[1] for call in calls.await_args_list]
         assert isinstance(check_first, GetChatMember) and check_first.chat_id == -1006011
         assert isinstance(check_second, GetChatMember) and check_second.chat_id == -1006012
+        assert isinstance(notice, SendMessage) and notice.chat_id == INBOX.id
+        assert "频道验证通过" in notice.text and notice.reply_markup is None
         assert isinstance(approval, ApproveChatJoinRequest)
         assert (approval.chat_id, approval.user_id) == (GROUP.id, APPLICANT.id)
+
+
+@pytest.mark.parametrize("already_in_channels", [False, True])
+async def test_join_notice_falls_back_to_applicant_inbox(sessionmaker, already_in_channels):
+    await _add_gate(sessionmaker)
+    async with Bot("777000:fake-token") as bot:
+        unreachable = TelegramForbiddenError(SendMessage(chat_id=INBOX.id, text="通知"), "Forbidden")
+        status = "member" if already_in_channels else "left"
+        calls = AsyncMock(side_effect=[
+            SimpleNamespace(status="member"), SimpleNamespace(status=status), unreachable,
+            # Even if the user cannot receive any DM, approve a verified applicant.
+            unreachable if already_in_channels else True, True,
+        ])
+        bot.session.make_request = calls
+        await _dispatcher().feed_update(bot, _request_update())
+        actions = [call.args[1] for call in calls.await_args_list]
+        assert [action.chat_id for action in actions[2:4]] == [INBOX.id, APPLICANT.id]
+        assert all(isinstance(action, SendMessage) for action in actions[2:4])
+        if already_in_channels:
+            assert isinstance(actions[4], ApproveChatJoinRequest)
+        else:
+            assert len(actions) == 4 and actions[3].reply_markup is not None
 
 
 async def test_pending_request_sends_channel_links_and_only_applicant_can_recheck(sessionmaker):

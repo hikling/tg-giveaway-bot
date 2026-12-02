@@ -136,6 +136,7 @@ async def test_join_gate_admin_creates_one_link_resolves_channels_and_removes_ru
     headers = admin_headers()
     results = await asyncio.gather(*(client.post(path, headers=headers, json=payload) for _ in range(2)))
     assert all(response.status == 200 for response in results)
+    assert "直接加入入口尚未开启审批" in (await results[0].json())["warning"]
     bot.create_chat_invite_link.assert_awaited_once_with(
         -100200, name="入群验证", creates_join_request=True, request_timeout=5,
     )
@@ -157,6 +158,17 @@ async def test_join_gate_admin_creates_one_link_resolves_channels_and_removes_ru
         assert response.status == 200
     bot.revoke_chat_invite_link.assert_awaited_once_with(-100200, "https://t.me/+requestlink", request_timeout=5)
     assert await (await client.get(path, headers=headers)).json() == {"items": []}
+
+
+async def test_join_gate_skips_public_entry_warning_when_approval_is_enabled(mini_app):
+    client, bot, _ = mini_app
+    _mock_join_gate_chats(bot)
+    (await bot.get_chat(-100200)).join_by_request = True
+    response = await client.post(
+        "/admin/api/join-gates", headers=admin_headers(),
+        json={"action": "save", "group": "@club", "channels": "@news"},
+    )
+    assert response.status == 200 and (await response.json())["warning"] is None
 
 
 async def test_join_gate_checks_permissions_and_public_channel_link_binding(mini_app):

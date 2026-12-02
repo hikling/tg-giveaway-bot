@@ -1982,6 +1982,7 @@ function renderJoinGates(initialRules) {
                 element("span", rule.chat_id, "hint"),
                 element("span", "必加频道", "hint"),
                 requirements,
+                element("span", "入群审批链接", "hint"),
                 element("code", rule.invite_link, "join-gate-invite"),
                 actions,
             );
@@ -2011,7 +2012,7 @@ function renderJoinGates(initialRules) {
         rules = [result.item, ...rules.filter(rule => rule.chat_id !== result.item.chat_id)];
         setEdit();
         renderRules();
-        announce(result.message);
+        announce([result.message, result.warning].filter(Boolean).join(" "), Boolean(result.warning));
         const savedCard = list.firstElementChild;
         savedCard.querySelector("button").focus({preventScroll: true});
         savedCard.scrollIntoView({block: "nearest"});
@@ -2020,9 +2021,10 @@ function renderJoinGates(initialRules) {
     renderRules();
     content.replaceChildren(
         sectionHeading("入群验证", "权限与风控"),
-        panel(null,
-            element("p", "申请人加入所有必加频道后，机器人会自动批准入群。"),
-            element("p", "请将机器人设为群组和必加频道的管理员，并在群组授予邀请用户权限。分享生成的审批链接。若要覆盖所有入口，请停用可直接入群的邀请链接，并在公开群设置中开启入群审批。", "hint"),
+        panel("如何测试入群验证",
+            element("p", "用已退群的账号打开下方审批链接，点击 Telegram 的「申请加入」，然后查看机器人私聊。已加入全部必加频道会收到通过提示，缺少频道会收到加入指引。"),
+            element("p", "看到「加入」并直接进群，表示这个入口跳过了审批。请停用可直接入群的旧邀请链接，并在公开群的设置里开启入群审批。", "hint"),
+            element("p", "机器人需在群组和必加频道担任管理员，并拥有群组的邀请用户权限。", "hint"),
         ),
         formPanel,
         panel("已启用的群组", list),

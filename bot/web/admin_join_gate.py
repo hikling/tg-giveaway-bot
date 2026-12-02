@@ -145,7 +145,10 @@ async def _save(bot: Bot, payload: JoinGateInput) -> web.Response:
             rule = await session.merge(JoinGate(
                 chat_id=group.id, title=group.title or str(group.id), channels=channels, invite_link=invite_url,
             ))
-    return web.json_response({"message": "入群验证已保存。", "item": _item(rule)})
+    warning = None
+    if (group.username or getattr(group, "active_usernames", None)) and not getattr(group, "join_by_request", None):
+        warning = "这个公开群的直接加入入口尚未开启审批。请分享下方审批链接，或在 Telegram 群设置里开启入群审批。"
+    return web.json_response({"message": "入群验证已保存。", "item": _item(rule), "warning": warning})
 
 
 async def _remove(bot: Bot, group: str) -> web.Response:
