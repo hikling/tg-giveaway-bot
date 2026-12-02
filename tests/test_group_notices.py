@@ -116,7 +116,7 @@ async def test_guide_matches_bot_administrator_role(sessionmaker, monkeypatch, c
         assert "用户命令列表" not in body
 
 
-@pytest.mark.parametrize("text", ["普通聊天", "积分怎么用", "炸金花 2", "/unknown", "/help@another_bot", "/list"])
+@pytest.mark.parametrize("text", ["普通聊天", "积分怎么用", "炸金花 2", "@someone 你好", "a/b"])
 async def test_group_ignores_messages_that_match_no_handler(sessionmaker, monkeypatch, text):
     monkeypatch.setattr(admin_filter, "get_settings", lambda: SimpleNamespace(admin_ids=[]))
     async with Bot("777000:fake-token") as bot:
@@ -130,6 +130,54 @@ async def test_group_ignores_messages_that_match_no_handler(sessionmaker, monkey
 
         assert scheduler._scheduler.get_jobs() == []
         bot.session.make_request.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "/unknown",
+        "/unknown@test_bot",
+        "/help@another_bot",
+        "@test_bot /foo",
+        "@other_bot /help",
+        "/list",
+        "/redeem",
+    ],
+)
+async def test_group_deletes_unmatched_commands_immediately(sessionmaker, monkeypatch, text):
+    monkeypatch.setattr(admin_filter, "get_settings", lambda: SimpleNamespace(admin_ids=[]))
+    async with Bot("777000:fake-token") as bot:
+        bot.me = AsyncMock(
+            return_value=User(id=bot.id, is_bot=True, first_name="Test", username="test_bot")
+        )
+        bot.session.make_request = requests = AsyncMock(return_value=True)
+        scheduler = GiveawayScheduler(bot)
+
+        await _feed_message(bot, scheduler, _GROUP, text)
+
+        assert scheduler._scheduler.get_jobs() == []
+        requests.assert_awaited_once()
+        deleted = requests.await_args.args[1]
+        assert isinstance(deleted, DeleteMessage)
+        assert (deleted.chat_id, deleted.message_id) == (_GROUP.id, 8)
+
+
+async def test_group_command_with_bot_mention_executes_and_deletes_after_15s(sessionmaker):
+    reply = Message(message_id=9, date=datetime.now(UTC), chat=_GROUP)
+    async with Bot("777000:fake-token") as bot:
+        bot.me = AsyncMock(
+            return_value=User(id=bot.id, is_bot=True, first_name="Test", username="test_bot")
+        )
+        bot.session.make_request = requests = AsyncMock(side_effect=[reply, True, True])
+        scheduler = GiveawayScheduler(bot)
+
+        await _feed_message(bot, scheduler, _GROUP, "/help@test_bot")
+
+        requests.assert_awaited_once()
+        sent = requests.await_args.args[1]
+        assert isinstance(sent, SendMessage) and "命令列表" in sent.text
+        jobs = scheduler._scheduler.get_jobs()
+        assert [job.kwargs["message_id"] for job in jobs] == [8, 9]
 
 
 async def test_group_claim_only_deletes_command_and_sends_private_terms(

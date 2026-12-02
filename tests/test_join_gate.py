@@ -115,8 +115,10 @@ async def test_direct_join_mutes_unverified_user_and_only_they_can_restore_posti
         assert (lookup.chat_id, lookup.user_id) == (GROUP.id, APPLICANT.id)
         assert (mute.chat_id, mute.user_id) == (GROUP.id, APPLICANT.id)
         assert mute.permissions.can_send_messages is False
-        assert prompt.chat_id == GROUP.id and "https://t.me/+join_secret" in prompt.text
+        assert prompt.chat_id == GROUP.id
         assert "60 秒" in prompt.text
+        assert "https://t.me/+join_secret" not in prompt.text
+        assert "活动频道" not in prompt.text
         buttons = [btn for row in prompt.reply_markup.inline_keyboard for btn in row]
         assert [btn.url for btn in buttons if btn.url] == ["https://t.me/+join_secret"]
         assert any(btn.callback_data for btn in buttons)
@@ -314,7 +316,10 @@ async def test_pending_request_sends_channel_links_and_only_applicant_can_rechec
         await dispatcher.feed_update(bot, _request_update())
         prompt = calls.await_args.args[1]
         assert isinstance(prompt, SendMessage) and prompt.chat_id == INBOX.id
-        assert "&amp;&lt;交流群&gt;" in prompt.text and "https://t.me/+join_secret" in prompt.text
+        assert "&amp;&lt;交流群&gt;" in prompt.text
+        assert "https://t.me/+join_secret" not in prompt.text
+        assert "https://t.me/news_for_join" not in prompt.text
+        assert "活动频道" not in prompt.text and "公告频道" not in prompt.text
         buttons = [btn for row in prompt.reply_markup.inline_keyboard for btn in row]
         assert [btn.url for btn in buttons if btn.url] == [
             "https://t.me/news_for_join",
@@ -382,7 +387,9 @@ async def test_rule_updated_during_lookup_is_not_approved_using_old_channels(ses
         await _dispatcher().feed_update(bot, _request_update())
         actions = [call.args[1] for call in calls.await_args_list]
         assert [type(action) for action in actions] == [GetChatMember, GetChatMember, SendMessage]
-        assert "https://t.me/new_rules" in actions[-1].text
+        buttons = [btn for row in actions[-1].reply_markup.inline_keyboard for btn in row]
+        assert [btn.url for btn in buttons if btn.url] == ["https://t.me/new_rules"]
+        assert "https://t.me/new_rules" not in actions[-1].text and "新要求" not in actions[-1].text
 
 
 async def test_unverified_member_kicked_after_60s_and_join_message_deleted(sessionmaker):
@@ -594,3 +601,24 @@ async def test_join_message_arriving_after_chat_member_and_late_click_still_kick
         assert scheduler._scheduler.get_jobs() == []
     async with sessionmaker() as session:
         assert await session.get(JoinGateRestriction, (GROUP.id, APPLICANT.id)) is None
+
+
+async def test_unlinked_channel_still_appears_in_prompt_body_without_buttons(sessionmaker):
+    async with sessionmaker.begin() as session:
+        session.add(
+            JoinGate(
+                chat_id=GROUP.id,
+                title="内部群",
+                channels=["-1006019"],
+                invite_link="https://t.me/+group_approval",
+            )
+        )
+    async with Bot("777000:fake-token") as bot:
+        calls = AsyncMock(side_effect=[SimpleNamespace(status="left"), True])
+        bot.session.make_request = calls
+        await _dispatcher().feed_update(bot, _request_update())
+        prompt = calls.await_args_list[-1].args[1]
+        assert isinstance(prompt, SendMessage)
+        assert "请加入频道：-1006019" in prompt.text
+        buttons = [btn for row in prompt.reply_markup.inline_keyboard for btn in row]
+        assert [btn.url for btn in buttons if btn.url] == []

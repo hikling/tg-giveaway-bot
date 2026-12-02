@@ -888,3 +888,39 @@ async def test_locations_endpoint_single_or_multi_and_canceled_stock_guard(
         json={"action": "add-stock", "tier": "Steam card", "codes": "X"},
     )
     assert res.status == 409
+
+
+async def test_access_action_ban_and_unban_sync_with_known_groups(mini_app, sessionmaker):
+    from bot.db.models import BotGroup
+    from bot.db.repo import is_blacklisted
+
+    client, bot, _ = mini_app
+    headers = admin_headers()
+    bot.ban_chat_member = AsyncMock(return_value=True)
+    bot.unban_chat_member = AsyncMock(return_value=True)
+    async with sessionmaker.begin() as session:
+        session.add(BotGroup(chat_id=-100881, title="Test Group"))
+
+    ban_res = await client.post(
+        "/admin/api/access",
+        headers=headers,
+        json={"action": "ban", "user_id": "8801", "reason": "spam"},
+    )
+    assert ban_res.status == 200
+    assert "1 个群组踢出并永久拉黑" in (await ban_res.json())["message"]
+    bot.ban_chat_member.assert_awaited_once_with(-100881, 8801, request_timeout=5)
+    async with sessionmaker() as session:
+        assert await is_blacklisted(session, 8801) is True
+
+    unban_res = await client.post(
+        "/admin/api/access",
+        headers=headers,
+        json={"action": "unban", "user_id": "8801"},
+    )
+    assert unban_res.status == 200
+    assert "1 个群组解除黑名单" in (await unban_res.json())["message"]
+    bot.unban_chat_member.assert_awaited_once_with(
+        -100881, 8801, only_if_banned=True, request_timeout=5
+    )
+    async with sessionmaker() as session:
+        assert await is_blacklisted(session, 8801) is False

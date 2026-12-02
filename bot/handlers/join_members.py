@@ -19,7 +19,11 @@ from aiogram.types import (
     Message,
 )
 
-from bot.services.channels import linked_requirements, missing_channels, requirement_buttons
+from bot.services.channels import (
+    missing_channels,
+    requirement_buttons,
+    unlinked_requirement_notice,
+)
 from bot.services.join_gate import gate_access, get_rule
 from bot.services.join_members import (
     VERIFY_WINDOW,
@@ -116,8 +120,8 @@ def build_join_members_router() -> Router:
                 try:
                     sent = await bot.send_message(
                         chat_id,
-                        f"🔐 {mention}，请在 60 秒内点击下方按钮加入频道，再点「验证频道并恢复发言」，超时将移出群组。\n\n"
-                        f"{linked_requirements(missing)}",
+                        f"🔐 {mention}，请在 60 秒内点击下方按钮加入频道，再点「验证频道并恢复发言」，超时将移出群组。"
+                        f"{unlinked_requirement_notice(missing)}",
                         reply_markup=markup,
                         link_preview_options={"is_disabled": True},
                         request_timeout=4,
@@ -191,8 +195,8 @@ def build_join_members_router() -> Router:
                             )
                             with suppress(TelegramAPIError, TimeoutError):
                                 await bot.edit_message_text(
-                                    text=f"🔐 {user_mention(uid, query.from_user.full_name)}，请在 60 秒内点击下方按钮加入频道并完成验证。\n\n"
-                                    f"{linked_requirements(missing)}",
+                                    text=f"🔐 {user_mention(uid, query.from_user.full_name)}，请在 60 秒内点击下方按钮加入频道并完成验证。"
+                                    f"{unlinked_requirement_notice(missing)}",
                                     chat_id=chat_id, message_id=message.message_id,
                                     reply_markup=markup, link_preview_options={"is_disabled": True},
                                     request_timeout=4,

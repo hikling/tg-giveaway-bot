@@ -121,6 +121,18 @@ def requirement_buttons(
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def unlinked_requirement_notice(channels: Sequence[str]) -> str:
+    """Plain channel names only when an entry has no URL button."""
+    plain = [
+        str(escape(display_requirement(raw)))
+        for raw in channels
+        if requirement_url(raw) is None
+    ]
+    if not plain:
+        return ""
+    return "\n\n请加入频道：" + "、".join(plain)
+
+
 async def missing_channels(bot: Bot, user_id: int, channels: Sequence[str]) -> tuple[str, ...]:
     """保留原始条目，调用方可分别生成名称提示和命名链接。"""
     missing = []

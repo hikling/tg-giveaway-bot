@@ -14,7 +14,7 @@ from sqlalchemy import delete, func, select
 from bot.db.base import get_sessionmaker
 from bot.db.models import Giveaway, GiveawayStatus, GroupSpeech, PointsGroup, PointsStockRelease
 from bot.filters.admin import IsAdmin
-from bot.handlers.common import answer_notice
+from bot.handlers.common import answer_notice, is_group_command
 from bot.i18n import t
 from bot.keyboards.delivery import delivery_keyboard
 from bot.services import cards, points
@@ -354,7 +354,7 @@ def build_points_router():
         finally:
             await cards.publish(cq.bot, tid, scheduler=scheduler)
 
-    @router.message(GROUP, StateFilter(None), F.text, ~F.text.startswith("/"))
+    @router.message(GROUP, StateFilter(None), F.text, ~F.func(is_group_command))
     async def speech(m: Message, scheduler: GiveawayScheduler):
         if not m.from_user or m.from_user.is_bot or m.sender_chat or m.forward_origin or m.via_bot:
             return

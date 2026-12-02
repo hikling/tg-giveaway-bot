@@ -1,14 +1,61 @@
+import re
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from datetime import timedelta
 from typing import Any
 
+from aiogram import F, Router
 from aiogram.enums import ChatType
+from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import CommandObject
-from aiogram.types import Message, TelegramObject
+from aiogram.types import ChatMemberUpdated, Message, TelegramObject
 
+from bot.db.base import get_sessionmaker
+from bot.services.groups import record_bot_group, remove_bot_group
 from bot.services.scheduler import GiveawayScheduler
 
 _GROUP_CHAT_TYPES = {ChatType.GROUP, ChatType.SUPERGROUP}
+_AT_COMMAND_RE = re.compile(r"^@[A-Za-z0-9_]+\s+/")
+
+
+def is_group_command(message: Message) -> bool:
+    text = (message.text or message.caption or "").strip()
+    if not text:
+        return False
+    if (len(text) > 1 and text.startswith("/")) or _AT_COMMAND_RE.match(text):
+        return True
+    for entity in (*(message.entities or ()), *(message.caption_entities or ())):
+        if entity.type == "bot_command":
+            return True
+    return False
+
+
+def build_group_command_cleanup_router() -> Router:
+    router = Router(name="group_command_cleanup")
+
+    @router.message(F.chat.type.in_(_GROUP_CHAT_TYPES), F.func(is_group_command))
+    async def delete_unmatched_group_command(message: Message) -> None:
+        if message.from_user and message.from_user.is_bot:
+            return
+        with suppress(TelegramAPIError, TimeoutError):
+            await message.delete()
+
+    @router.my_chat_member(F.chat.type.in_(_GROUP_CHAT_TYPES))
+    async def track_bot_group(event: ChatMemberUpdated) -> None:
+        status = str(
+            getattr(event.new_chat_member.status, "value", event.new_chat_member.status) or ""
+        )
+        sm = get_sessionmaker()
+        async with sm() as session:
+            if status in {"member", "administrator"} or (
+                status == "restricted" and getattr(event.new_chat_member, "is_member", True)
+            ):
+                await record_bot_group(session, event.chat.id, event.chat.title)
+            elif status in {"left", "kicked"}:
+                await remove_bot_group(session, event.chat.id)
+            await session.commit()
+
+    return router
 
 
 async def lang_of(user_id: int) -> str:

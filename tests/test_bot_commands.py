@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from aiogram import Bot, Dispatcher
+from aiogram.methods import DeleteMessage
 from aiogram.types import Chat, Message, Update, User
 from sqlalchemy import select
 
@@ -46,8 +47,12 @@ async def test_slash_commands_dispatch_permissions_groups_stock_and_drafts(
         for retired_text in ("帮助", "我的积分", "领奖 123", "新建抽奖", "兑换入库\n已停用"):
             await send(retired_text)
         await send("开启积分", group)
-        await send("/pointsgroup on", group, player)
         bot.session.make_request.assert_not_awaited()
+        await send("/pointsgroup on", group, player)
+        bot.session.make_request.assert_awaited_once()
+        deleted = bot.session.make_request.await_args.args[1]
+        assert isinstance(deleted, DeleteMessage)
+        assert (deleted.chat_id, deleted.message_id) == (group.id, 7)
         async with sessionmaker() as session:
             assert await session.get(PointsGroup, group.id) is None
         await send("/pointsgroup on", group)

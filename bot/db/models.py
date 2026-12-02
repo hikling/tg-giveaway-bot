@@ -324,6 +324,14 @@ class JoinGate(Base):
     invite_link: Mapped[str] = mapped_column(Text)
 
 
+class BotGroup(Base):
+    """Groups where the bot has been added, tracked for moderation actions."""
+
+    __tablename__ = "bot_groups"
+    chat_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    title: Mapped[str | None] = mapped_column(String(255))
+
+
 class JoinGateRestriction(Base):
     """Record the expiry and cleanup targets for a join-gate verification mute."""
 

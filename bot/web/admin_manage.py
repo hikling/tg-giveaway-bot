@@ -25,9 +25,7 @@ from bot.db.models import (
 from bot.db.prize_repo import stock_by_tier
 from bot.db.repo import (
     add_admin,
-    ban_user,
     count_participants,
-    delete_participations,
     get_giveaway,
     get_user_names,
     is_admin_db,
@@ -35,7 +33,6 @@ from bot.db.repo import (
     list_winners,
     pending_notifications,
     remove_admin,
-    unban_user,
 )
 from bot.prize_policy import CLAIM_WINDOW, SELF_SERVICE_MODES
 from bot.services import giveaway as giveaway_service
@@ -43,8 +40,13 @@ from bot.services import prize as prize_service
 from bot.services.admin_menu import set_admin_menu
 from bot.services.channels import display_requirement, format_requirement_line, requirement_url
 from bot.services.giveaway_pins import pending_unpin_groups
+from bot.services.groups import (
+    ban_user_globally,
+    format_group_sync_note,
+    unban_user_globally,
+)
 from bot.services.notifier import retry_pending
-from bot.services.publication import retry_publication, schedule_running_post_counts_sync
+from bot.services.publication import retry_publication
 from bot.settings import Settings
 from bot.utils.prize_input import parse_input
 from bot.utils.timeparse import format_draw_condition
@@ -449,33 +451,38 @@ async def access_action(request: web.Request) -> web.Response:
             raise AdminError("部署配置中的管理员无法在小程序移除。")
         if uid == actor:
             raise AdminError("不能移除当前正在使用的管理员账号。")
-    removed = 0
-    async with get_sessionmaker()() as session:
-        if payload.action == "ban":
-            await ban_user(session, uid, reason=payload.reason.strip() or None, banned_by=actor)
-            removed = await delete_participations(session, uid)
-            message = f"已将 {uid} 加入黑名单，清除 {removed} 条报名记录。"
-        elif payload.action == "unban":
-            await unban_user(session, uid)
-            message = f"已将 {uid} 移出黑名单。"
+    bot = request.app["bot"]
+    if payload.action == "ban":
+        result = await ban_user_globally(
+            bot,
+            uid,
+            banned_by=actor,
+            reason=payload.reason.strip() or None,
+            scheduler=request.app.get("scheduler"),
+        )
+        message = (
+            f"已将 {uid} 加入黑名单，清除 {result.removed_participations} 条报名记录。"
+            + format_group_sync_note("ban", result)
+        )
+    elif payload.action == "unban":
+        result = await unban_user_globally(bot, uid)
+        message = f"已将 {uid} 移出黑名单。" + format_group_sync_note("unban", result)
+    else:
+        async with get_sessionmaker()() as session:
+            if payload.action == "remove-admin":
+                if not await is_admin_db(session, uid):
+                    raise AdminError("该用户不在动态管理员列表中。", status=404)
+                await remove_admin(session, uid)
+                message = f"已移除管理员 {uid}。"
+            else:
+                await add_admin(session, uid, added_by=actor)
+                message = f"已添加管理员 {uid}。"
+            await session.commit()
+        if payload.action == "add-admin":
+            await set_admin_menu(bot, settings, uid)
         elif payload.action == "remove-admin":
-            if not await is_admin_db(session, uid):
-                raise AdminError("该用户不在动态管理员列表中。", status=404)
-            await remove_admin(session, uid)
-            message = f"已移除管理员 {uid}。"
-        else:
-            await add_admin(session, uid, added_by=actor)
-            message = f"已添加管理员 {uid}。"
-        await session.commit()
-    if payload.action == "ban" and removed:
-        await schedule_running_post_counts_sync(request.app["bot"])
-    elif payload.action == "add-admin":
-        await set_admin_menu(request.app["bot"], settings, uid)
-    elif payload.action == "remove-admin":
-        try:
-            await request.app["bot"].set_chat_menu_button(
-                chat_id=uid, menu_button=MenuButtonDefault()
-            )
-        except TelegramAPIError as exc:
-            log.warning("管理员 %s 恢复默认菜单失败（%s）", uid, type(exc).__name__)
+            try:
+                await bot.set_chat_menu_button(chat_id=uid, menu_button=MenuButtonDefault())
+            except TelegramAPIError as exc:
+                log.warning("管理员 %s 恢复默认菜单失败（%s）", uid, type(exc).__name__)
     return web.json_response({"message": message})

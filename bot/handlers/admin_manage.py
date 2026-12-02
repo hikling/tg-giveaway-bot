@@ -11,19 +11,21 @@ from bot.db.base import get_sessionmaker
 from bot.db.models import GiveawayStatus
 from bot.db.repo import (
     add_admin,
-    ban_user,
     count_participants,
-    delete_participations,
     list_admins,
     list_giveaways_by_creator,
     list_participants,
-    unban_user,
 )
 from bot.filters.admin import IsAdmin, is_admin
 from bot.handlers.common import answer_notice, lang_of
 from bot.i18n import t
 from bot.services import giveaway as gw_service
 from bot.services.admin_menu import set_admin_menu
+from bot.services.groups import (
+    ban_user_globally,
+    format_group_sync_note,
+    unban_user_globally,
+)
 from bot.services.notifier import retry_pending
 from bot.services.scheduler import GiveawayScheduler
 from bot.settings import get_settings
@@ -215,19 +217,22 @@ def build_admin_manage_router() -> Router:
             await answer_notice(message, t("admin.usage_ban", lang), scheduler)
             return
         reason = parts[1].strip() if len(parts) > 1 else None
-        sm = get_sessionmaker()
-        async with sm() as session:
-            await ban_user(session, uid, reason=reason, banned_by=message.from_user.id)
-            # P1-3: the ban used to be enforced only at join time, so a user
-            # blacklisted mid-giveaway kept their seat and could still win.
-            removed = await delete_participations(session, uid)
-            await session.commit()
-        if removed:
-            from bot.services.publication import schedule_running_post_counts_sync
-
-            await schedule_running_post_counts_sync(bot)
+        result = await ban_user_globally(
+            bot,
+            uid,
+            banned_by=message.from_user.id,
+            reason=reason,
+            chat_id=message.chat.id,
+            chat_title=message.chat.title,
+            scheduler=scheduler,
+        )
+        removed = result.removed_participations
         key = "admin.ban_ok" if removed else "admin.ban_ok_none"
-        await answer_notice(message, t(key, lang, user_id=uid, n=removed), scheduler)
+        await answer_notice(
+            message,
+            t(key, lang, user_id=uid, n=removed) + format_group_sync_note("ban", result),
+            scheduler,
+        )
 
     @router.message(Command("republish"))
     async def on_republish(
@@ -269,18 +274,24 @@ def build_admin_manage_router() -> Router:
 
     @router.message(Command("unban"))
     async def on_unban(
-        message: Message, command: CommandObject, scheduler: GiveawayScheduler
+        message: Message, command: CommandObject, bot: Bot, scheduler: GiveawayScheduler
     ) -> None:
         lang = await lang_of(message.from_user.id)
         uid = _int_arg(command.args or "")
         if uid is None:
             await answer_notice(message, t("admin.usage_unban", lang), scheduler)
             return
-        sm = get_sessionmaker()
-        async with sm() as session:
-            await unban_user(session, uid)
-            await session.commit()
-        await answer_notice(message, t("admin.unban_ok", lang, user_id=uid), scheduler)
+        result = await unban_user_globally(
+            bot,
+            uid,
+            chat_id=message.chat.id,
+            chat_title=message.chat.title,
+        )
+        await answer_notice(
+            message,
+            t("admin.unban_ok", lang, user_id=uid) + format_group_sync_note("unban", result),
+            scheduler,
+        )
 
     @router.message(Command("addadmin"))
     async def on_addadmin(
