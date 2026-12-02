@@ -40,9 +40,13 @@ class RedPacketButton(CallbackData, prefix="red_packet"):
     slot: int = Field(ge=0, le=STOP)
 
 
+def _mine_limit(total_units: int) -> int:
+    return total_units * 3 // 10
+
+
 async def open_packet(chat_id: int, command_id: int, sender_id: int, sender_name: str, units: int):
     if not SLOTS <= units <= 100_000:
-        raise points.RuleError("红包总额须为 0.9 至 10000 积分，每份至少 0.1 分。")
+        raise points.RuleError("红包总额须为 0.9 至 10000 积分。")
     async with points.write() as session:
         if await session.scalar(select(PointsRedPacket.id).where(
             PointsRedPacket.chat_id == chat_id, PointsRedPacket.command_id == command_id,
@@ -50,11 +54,22 @@ async def open_packet(chat_id: int, command_id: int, sender_id: int, sender_name
             return None
         if await is_blacklisted(session, sender_id):
             raise points.RuleError("当前无法发红包。")
-        cuts = (0, *sorted(secrets.SystemRandom().sample(range(1, units), SLOTS - 1)), units)
+        now = datetime.now(UTC)
+        pending = (await session.scalars(select(PointsRedPacket).where(
+            PointsRedPacket.chat_id == chat_id, PointsRedPacket.closed.is_(None),
+        ))).all()
+        if any(packet.expires_at > now for packet in pending):
+            raise points.RuleError("本群已有红包，抢完、到期或由管理员终止后才能再发。")
+        for previous in pending:
+            await _close(session, previous, "expired")
+
+        cuts = (0, *sorted(secrets.SystemRandom().sample(range(1, units), SLOTS - 2)), units)
+        amounts = [right - left for left, right in pairwise(cuts)]
+        # Zero identifies the mine. Older packets contain only positive shares.
+        amounts.insert(secrets.randbelow(SLOTS), 0)
         packet = PointsRedPacket(
             chat_id=chat_id, command_id=command_id, sender_id=sender_id, sender_name=sender_name[:64],
-            amounts=[right - left for left, right in pairwise(cuts)],
-            expires_at=datetime.now(UTC) + LIFETIME,
+            amounts=amounts, expires_at=now + LIFETIME,
         )
         session.add(packet)
         await session.flush()
@@ -65,11 +80,16 @@ async def open_packet(chat_id: int, command_id: int, sender_id: int, sender_name
 async def bind_message(packet_id: int, message_id: int) -> None:
     async with points.write() as session:
         packet = await session.get(PointsRedPacket, packet_id)
+        if packet.message_id is not None:
+            return
         packet.message_id = message_id
-        if packet.closed is None:
-            packet.expires_at = datetime.now(UTC) + LIFETIME
+        now = datetime.now(UTC)
+        if packet.closed is not None:
+            packet.refresh_after = now
+        elif packet.expires_at <= now:
+            await _close(session, packet, "expired")
         else:
-            packet.refresh_after = datetime.now(UTC)
+            packet.expires_at = now + LIFETIME
 
 
 def unclaimed_units(packet: PointsRedPacket) -> int:
@@ -115,8 +135,16 @@ async def grab(packet_id: int, chat_id: int, message_id: int, slot: int, user_id
         if any(claim["slot"] == slot for claim in packet.claims):
             raise points.RuleError("这个红包格已被抢走。")
         amount = packet.amounts[slot]
-        await points.change(session, user_id, amount, f"red-packet:{packet_id}:grab:{slot}", "抢红包")
-        packet.claims = [*packet.claims, {"slot": slot, "user_id": user_id, "name": name[:48]}]
+        if 0 in packet.amounts:
+            available = await points.balance(session, user_id)
+            if available < 1:
+                raise points.RuleError("抢含雷红包至少需要 0.1 积分。")
+            if amount == 0:
+                limit = min(available, _mine_limit(sum(packet.amounts)))
+                amount = -(1 + secrets.randbelow(limit))
+        reason = "红包踩雷回收" if amount < 0 else "抢红包"
+        await points.change(session, user_id, amount, f"red-packet:{packet_id}:grab:{slot}", reason)
+        packet.claims = [*packet.claims, {"slot": slot, "user_id": user_id, "name": name[:48], "units": amount}]
         if len(packet.claims) == SLOTS:
             packet.closed = "full"
         packet.revision += 1
@@ -133,29 +161,44 @@ async def stop_packet(packet_id: int, chat_id: int, message_id: int) -> None:
 
 def render(packet: PointsRedPacket) -> tuple[str, InlineKeyboardMarkup | None]:
     remaining = SLOTS - len(packet.claims)
+    total = sum(packet.amounts)
+    has_mine = 0 in packet.amounts
+    sender_name = " ".join(packet.sender_name.split())
     lines = [
-        f"🧧 {user_mention(packet.sender_id, packet.sender_name)} 发了红包",
-        f"分值：{points.fmt(sum(packet.amounts))} 积分 · 份数：{SLOTS}",
-        f"余位：{remaining}/{SLOTS}",
+        f"🧧 {user_mention(packet.sender_id, sender_name)} 发了红包",
+        f"分值：{points.fmt(total)} 积分 · 格数：{SLOTS}",
     ]
-    if packet.claims:
+    if has_mine:
+        lines.append(f"💣 8 个奖励格 · 1 个雷包（最高扣 {points.fmt(_mine_limit(total))} 分）")
+        if packet.closed is None:
+            lines.append("踩雷随机扣分，由系统回收。扣分不超过红包总额的 30% 和你的余额。")
+    lines.append(f"余位：{remaining}/{SLOTS}")
+
+    full = packet.closed == "full"
+    results = [(claim["name"], claim.get("units", packet.amounts[claim["slot"]])) for claim in packet.claims]
+    if full:
+        lines.extend(["", "🏆 红包已抢完 · 领取排行"])
+        results.sort(key=lambda result: result[1], reverse=True)
+    elif results:
         lines.extend(["", "领取记录"])
-        lines.extend(
-            f"• {esc(claim['name'])} +{points.fmt(packet.amounts[claim['slot']])} 分"
-            for claim in packet.claims
-        )
+    for position, (name, amount) in enumerate(results, 1):
+        prefix = f"{position}." if full else "•"
+        display_name = " ".join(name.split()) or "群友"
+        delta = f"+{points.fmt(amount)} 分" if amount > 0 else f"{points.fmt(amount)} 分 💥 踩雷"
+        lines.append(f"{prefix} {esc(display_name)} {delta}")
     if packet.closed:
-        if packet.closed == "full":
-            lines.extend(["", "✅ 红包已抢完"])
-        else:
+        if not full:
             title = "红包已过期" if packet.closed == "expired" else "红包已终止"
             lines.extend(["", f"{title}，剩余 {points.fmt(unclaimed_units(packet))} 积分已退回。"])
         return "\n".join(lines), None
-    lines.extend(["", "每人限抢 1 份 · 10 分钟内有效"])
-    taken = {claim["slot"] for claim in packet.claims}
+    rules = "每人限抢 1 份 · 10 分钟内有效"
+    if has_mine:
+        rules += " · 余额至少 0.1 分"
+    lines.extend(["", rules])
+    taken = {claim["slot"]: ("💥" if packet.amounts[claim["slot"]] == 0 else "✅") for claim in packet.claims}
     buttons = [
         InlineKeyboardButton(
-            text=f"{'✅' if slot in taken else '🧧'} {slot + 1}",
+            text=f"{taken.get(slot, '🧧')} {slot + 1}",
             callback_data=RedPacketButton(packet_id=packet.id, slot=slot).pack(),
         )
         for slot in range(SLOTS)

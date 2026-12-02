@@ -35,7 +35,7 @@ async def _feed_message(bot: Bot, scheduler: GiveawayScheduler, chat: Chat, text
     ("chat_type", "command", "notice"),
     [
         (ChatType.GROUP, "/start", "用户命令列表"),
-        (ChatType.SUPERGROUP, "/start", "古诗词抽奖"),
+        (ChatType.SUPERGROUP, "/start", "答题抽奖"),
         (ChatType.SUPERGROUP, "/help", "命令列表"),
         (ChatType.SUPERGROUP, "/lang", "仅支持中文"),
         (ChatType.SUPERGROUP, "/me", "参与过"),

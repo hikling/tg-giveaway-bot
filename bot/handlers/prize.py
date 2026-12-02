@@ -13,6 +13,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import BufferedInputFile, CallbackQuery, Message
 from sqlalchemy import select
+from sqlalchemy.orm import aliased
 
 from bot.callbacks.factories import ClaimCb, DeliveryCb, PrizeDraftCb
 from bot.db.base import get_sessionmaker
@@ -83,7 +84,7 @@ async def _send_claim_offer(bot: Bot, gid: int, uid: int, tier_index: int | None
         offer = await delivery.claim_offer(session, gid, uid, tier_index)
     lines = [t("delivery.claim_title", id=gid), t("delivery.terms")]
     if offer.has_guarantee:
-        lines.append(t("delivery.decline_refund"))
+        lines.append(t("delivery.decline_refund", price=points.fmt(offer.guarantee_price)))
     try:
         await bot.send_message(
             uid, "\n\n".join(lines), reply_markup=delivery_keyboard(uid, gid, tier_index)
@@ -211,12 +212,13 @@ def build_prize_router() -> Router:
                 awards = await current_winner_claims(session, gid, uid)
                 item = await points.reservation(session, gid, uid)
                 if item and item.deadline:
+                    price, count = points.guarantee_terms(item)
                     if item.claimed_at:
                         info = "🎁 保底账户已领取，可用 /myprizes 查看。"
                     elif item.deadline <= datetime.now(UTC):
-                        info = "保底领取期限已过，系统将退回 20 积分。"
+                        info = f"保底领取期限已过，系统将退回 {points.fmt(price)} 积分。"
                     else:
-                        info = (f"🎁 已获得保底资格。私聊发送 /claim {gid} 领取。\n"
+                        info = (f"🎁 已获得 {count} 个保底账户。私聊发送 /claim {gid} 领取。\n"
                                 + prize_service.claim_deadline_notice(item.deadline))
                     response = (_winner_result(giveaway, awards) + "\n" if awards else "") + info
                 else:
@@ -248,24 +250,27 @@ def build_prize_router() -> Router:
             return
         rows = await prize_service.claimed_by(uid)
         async with get_sessionmaker()() as session:
-            guarantees = list(
-                await session.scalars(
-                    select(PointsAccount)
-                    .join(Giveaway)
-                    .where(
-                        Giveaway.status == GiveawayStatus.finished,
-                        Giveaway.publishing.is_(False),
-                        Giveaway.prize_mode == "unique",
-                        PointsAccount.user_id == uid,
-                        PointsAccount.claimed_at.is_not(None),
-                        PointsAccount.deadline.is_not(None),
-                    )
-                    .order_by(PointsAccount.claimed_at.desc())
+            partner = aliased(PointsAccount)
+            held = await session.execute(
+                select(PointsAccount, partner.code)
+                .join_from(PointsAccount, Giveaway)
+                .outerjoin(partner, (partner.id == PointsAccount.partner_id)
+                           & (partner.giveaway_id == PointsAccount.giveaway_id)
+                           & (partner.claimed_at == PointsAccount.claimed_at) & partner.user_id.is_(None))
+                .where(
+                    Giveaway.status == GiveawayStatus.finished,
+                    Giveaway.publishing.is_(False),
+                    Giveaway.prize_mode == "unique",
+                    PointsAccount.user_id == uid,
+                    PointsAccount.claimed_at.is_not(None),
+                    PointsAccount.deadline.is_not(None),
                 )
+                .order_by(PointsAccount.claimed_at.desc())
             )
             guarantees = [
-                item for item in guarantees
+                (item.giveaway_id, code) for item, second_code in held
                 if item.deadline - CLAIM_WINDOW <= item.claimed_at < item.deadline
+                for code in (item.code, second_code) if code is not None
             ]
             shop_items = list(
                 await session.scalars(
@@ -283,8 +288,8 @@ def build_prize_router() -> Router:
         lines = [t("prize.myprizes_header", lang, count=len(rows) + len(guarantees) + len(shop_items))]
         for item in shop_items:
             lines.append(f"积分兑换\n{escape(item.code)}")
-        for account in guarantees:
-            lines.append(f"抽奖 #{account.giveaway_id} 保底\n{escape(account.code)}")
+        for gid, code in guarantees:
+            lines.append(f"抽奖 #{gid} 保底\n{escape(code)}")
         for row in rows:
             lines.append(
                 t(

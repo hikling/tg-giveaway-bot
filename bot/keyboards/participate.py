@@ -15,7 +15,7 @@ def participate_keyboard(
     rows = [[join]]
     if guarantee:
         rows.append([InlineKeyboardButton(
-            text="🎁 扣20积分 · 保底1个账户",
+            text="🎁 扣30积分 · 保底2个账户",
             callback_data=GuaranteeCb(giveaway_id=giveaway_id).pack(),
         )])
     return InlineKeyboardMarkup(inline_keyboard=rows)

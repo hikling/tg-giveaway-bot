@@ -53,11 +53,12 @@ def register_web_routes(app: web.Application) -> None:
     app.router.add_get("/healthz", healthz)
     settings = app.get("settings")
     if settings is not None and settings.mini_app_base_url:
-        from bot.web import admin_create, admin_join_gate, admin_manage, admin_shop
+        from bot.web import admin_create, admin_join_gate, admin_manage, admin_points, admin_shop
         from bot.web.admin_common import admin_endpoint
 
         app["admin_create_lock"] = asyncio.Lock()
         app["admin_join_gate_lock"] = asyncio.Lock()
+        app[admin_points.RANKING] = admin_points.RankingCache()
         app.router.add_get("/admin/", admin_page)
         app.router.add_get(r"/admin/assets/{name:app\.(css|js)}", admin_asset)
         app.router.add_get("/admin/api/giveaways", admin_endpoint(admin_manage.giveaway_index))
@@ -77,6 +78,8 @@ def register_web_routes(app: web.Application) -> None:
         app.router.add_post("/admin/api/access", admin_endpoint(admin_manage.access_action))
         app.router.add_get("/admin/api/shop-stock", admin_endpoint(admin_shop.shop_stock))
         app.router.add_post("/admin/api/shop-stock", admin_endpoint(admin_shop.restock))
+        app.router.add_get("/admin/api/points-ranking", admin_endpoint(admin_points.ranking))
+        app.router.add_get("/admin/api/redemptions", admin_endpoint(admin_shop.redemptions))
         app.router.add_get("/admin/api/join-gates", admin_endpoint(admin_join_gate.list_rules))
         app.router.add_post("/admin/api/join-gates", admin_endpoint(admin_join_gate.update_rules))
     log.info("web routes registered: /healthz")

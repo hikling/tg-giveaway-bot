@@ -1,4 +1,4 @@
-"""古诗词题库。编号固定，已发出的题目可跨重启继续作答。"""
+"""报名题库。保留上一版已发出题目的判题依据。"""
 
 from dataclasses import dataclass
 
@@ -7,6 +7,13 @@ from dataclasses import dataclass
 class Poem:
     title: str
     author: str
+    prompt: str
+    answer: str
+    distractors: tuple[str, str, str]
+
+
+@dataclass(frozen=True)
+class Song:
     prompt: str
     answer: str
     distractors: tuple[str, str, str]
@@ -28,6 +35,26 @@ POEMS = (
     Poem("芙蓉楼送辛渐", "王昌龄", "洛阳亲友如相问，一片□□在玉壶。", "冰心", ("丹心", "真心", "初心")),
     Poem("别董大", "高适", "莫愁前路无知己，天下谁人不□□。", "识君", ("知君", "念君", "敬君")),
     Poem("送杜少府之任蜀州", "王勃", "海内存知己，天涯若□□。", "比邻", ("近邻", "故交", "同游")),
+)
+
+SONGS = (
+    Song("长亭外，古道边，芳草碧连天。", "送别", ("春游", "阳关三叠", "月儿弯弯照九州")),
+    Song("春风吹面薄于纱，春人妆束淡于画。", "春游", ("送别", "茉莉花", "紫竹调")),
+    Song("我有心采一朵戴，又怕看花的人儿骂。", "茉莉花", ("小白菜", "凤阳花鼓", "春游")),
+    Song("三两岁上，没了娘呀。", "小白菜", ("月儿弯弯照九州", "紫竹调", "苏武牧羊")),
+    Song("自从出了朱皇帝，十年倒有九年荒。", "凤阳花鼓", ("紫竹调", "小白菜", "满江红")),
+    Song("几家欢乐几家愁。", "月儿弯弯照九州", ("春游", "送别", "凤阳花鼓")),
+    Song("劝君更尽一杯酒，西出阳关无故人。", "阳关三叠", ("送别", "满江红", "苏武牧羊")),
+    Song("雪地又冰天，穷愁十九年。", "苏武牧羊", ("凤阳花鼓", "阳关三叠", "小白菜")),
+    Song("一根紫竹直苗苗。", "紫竹调", ("茉莉花", "春游", "月儿弯弯照九州")),
+    Song("三十功名尘与土，八千里路云和月。", "满江红", ("苏武牧羊", "阳关三叠", "送别")),
+)
+
+QUESTIONS = POEMS + SONGS
+
+# IDs 15–24 were poems in the preceding release. Match the persisted options
+# so an outstanding button keeps its original answer, timer and attempt count.
+_RETIRED = (
     Poem("登幽州台歌", "陈子昂", "前不见古人，后不见□□。", "来者", ("故人", "行人", "归客")),
     Poem("饮湖上初晴后雨", "苏轼", "欲把西湖比西子，淡妆□□总相宜。", "浓抹", ("素裹", "轻描", "艳饰")),
     Poem("题西林壁", "苏轼", "不识庐山真面目，只缘身在此□□。", "山中", ("云中", "林中", "峰中")),
@@ -45,3 +72,16 @@ POEMS = (
     Poem("游园不值", "叶绍翁", "春色满园关不住，一枝□□出墙来。", "红杏", ("红梅", "桃花", "海棠")),
     Poem("游山西村", "陆游", "山重水复疑无路，柳暗□□又一村。", "花明", ("花开", "云开", "春来")),
 )
+
+
+def question_for(question_id: int, options) -> Poem | Song | None:
+    if not 0 <= question_id < len(QUESTIONS):
+        return None
+    question = QUESTIONS[question_id]
+    if question.answer in options:
+        return question
+    if question_id >= len(POEMS):
+        old = _RETIRED[question_id - len(POEMS)]
+        if set(options) == {old.answer, *old.distractors}:
+            return old
+    return None

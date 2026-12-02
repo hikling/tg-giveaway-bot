@@ -15,12 +15,13 @@ from aiogram.exceptions import (
 )
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup
 
-from bot.callbacks.factories import GuaranteeCb, JoinCb, PoetryCb
+from bot.callbacks.factories import GuaranteeCb, JoinCb, LegacyGuaranteeCb, PoetryCb
 from bot.db.base import get_sessionmaker
 from bot.db.models import GiveawayStatus
 from bot.db.repo import claim_giveaway, ensure_user, get_giveaway, has_participated, is_blacklisted
 from bot.i18n import t
-from bot.poetry import POEMS
+from bot.keyboards.participate import participate_keyboard
+from bot.poetry import Poem, question_for
 from bot.services import points
 from bot.services.channels import display_requirement, linked_requirements, missing_channels
 from bot.services.giveaway import draw_if_full, publish_draw
@@ -34,13 +35,16 @@ log = logging.getLogger(__name__)
 
 
 def question_message(challenge: Challenge) -> tuple[str, InlineKeyboardMarkup]:
-    poem = POEMS[challenge.question_id]
+    question = question_for(challenge.question_id, challenge.options)
+    if question is None:
+        raise ValueError("无效的题目或选项")
+    is_poem = isinstance(question, Poem)
     text = t(
-        "poetry.question",
+        "poetry.question" if is_poem else "poetry.song",
         id=challenge.giveaway_id,
-        title=poem.title,
-        author=poem.author,
-        prompt=poem.prompt,
+        title=question.title if is_poem else "",
+        author=question.author if is_poem else "",
+        prompt=question.prompt,
         remaining=challenge.remaining,
         seconds=max(0, math.ceil((challenge.expires_at - datetime.now(UTC)).total_seconds()))
         if challenge.expires_at
@@ -192,12 +196,25 @@ async def _report_answer(cq: CallbackQuery, result: str, challenge: Challenge | 
 def build_participate_router() -> Router:
     router = Router(name="participate")
 
+    @router.callback_query(LegacyGuaranteeCb.filter())
     @router.callback_query(GuaranteeCb.filter())
     @router.callback_query(JoinCb.filter())
-    async def on_join(cq: CallbackQuery, callback_data: JoinCb | GuaranteeCb) -> None:
+    async def on_join(cq: CallbackQuery, callback_data: JoinCb | GuaranteeCb | LegacyGuaranteeCb) -> None:
         gid, uid = callback_data.giveaway_id, cq.from_user.id
         if not await _eligible(cq, gid):
             return
+        if isinstance(callback_data, LegacyGuaranteeCb):
+            async with get_sessionmaker()() as session:
+                reserved = await points.reservation(session, gid, uid)
+            if reserved is None:
+                try:
+                    await cq.bot.send_message(uid, f"抽奖 #{gid} 的新保底为 30 积分领 2 个账户。请选择报名方式。",
+                                              reply_markup=participate_keyboard(gid, guarantee=True))
+                except (TelegramAPIError, TimeoutError):
+                    await cq.answer("请先私聊机器人发送 /start，再回来选择新保底。", show_alert=True)
+                    return
+                await cq.answer("保底规则已更新，请在私聊确认。", show_alert=True)
+                return
         try:
             async with get_sessionmaker()() as session:
                 error = await _locked_eligibility(session, gid, uid)
@@ -209,7 +226,7 @@ def build_participate_router() -> Router:
                     await points.reserve(session, gid, uid)
                 if challenge is None:
                     await points.refund_failed(session, gid, uid)
-                paid = await points.reservation(session, gid, uid) is not None
+                reserved = await points.reservation(session, gid, uid)
                 await session.commit()
         except points.RuleError as exc:
             await cq.answer(str(exc), show_alert=True)
@@ -217,7 +234,11 @@ def build_participate_router() -> Router:
         if challenge is None:
             await cq.answer(t("poetry.locked"), show_alert=True)
         elif await _send_question(cq, challenge):
-            await cq.answer("已预留保底账户，扣 20 分。请在私聊答题。" if paid else t("poetry.sent"), show_alert=False)
+            notice = t("poetry.sent")
+            if reserved:
+                price, count = points.guarantee_terms(reserved)
+                notice = f"已扣 {points.fmt(price)} 分，预留 {count} 个保底账户。请在私聊答题。"
+            await cq.answer(notice, show_alert=False)
 
     @router.callback_query(PoetryCb.filter())
     async def on_poetry(cq: CallbackQuery, callback_data: PoetryCb) -> None:

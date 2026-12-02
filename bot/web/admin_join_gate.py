@@ -11,6 +11,7 @@ from sqlalchemy import select
 
 from bot.db.base import get_sessionmaker
 from bot.db.models import JoinGate
+from bot.service_scope import SCOPE_NOTICE, OutsideServiceChat
 from bot.services.channels import format_requirement_line, parse_requirements
 from bot.services.join_gate import gate_access
 from bot.services.join_members import release_group_restrictions
@@ -82,6 +83,8 @@ async def _channels(bot: Bot, text: str) -> list[str]:
                 same_username = chat.username and username.casefold() == chat.username.casefold()
                 if not same_username and (await bot.get_chat(f"@{username}")).id != chat.id:
                     raise AdminError(f"频道 {ref} 的链接与编号不匹配。")
+        except OutsideServiceChat as exc:
+            raise AdminError(SCOPE_NOTICE) from exc
         except (TelegramBadRequest, TelegramForbiddenError) as exc:
             raise AdminError(f"无法访问频道 {ref}。请核对编号，并确认机器人已设为管理员。") from exc
 
@@ -137,6 +140,8 @@ async def _save(bot: Bot, payload: JoinGateInput) -> web.Response:
             raise AdminError("请给机器人开启基础群的「邀请用户」权限，用于审批入群。")
         if group.type == "supergroup" and member.status == "administrator" and not member.can_restrict_members:
             raise AdminError("请给机器人开启「封禁用户」权限，以便在进群验证期间限制发言和验证通过后解除限制。")
+    except OutsideServiceChat as exc:
+        raise AdminError(SCOPE_NOTICE) from exc
     except (TelegramBadRequest, TelegramForbiddenError) as exc:
         raise AdminError("无法访问该群组。请核对群组编号并确认机器人在群内。") from exc
 

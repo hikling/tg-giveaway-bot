@@ -93,11 +93,7 @@ async def _show_confirmation(message: Message, state: FSMContext, lang: str) -> 
     end_at = datetime.fromisoformat(data["end_at_iso"])
     await state.set_state(GiveawayDraft.waiting_confirm)
     owner = data.get("prize_draft_owner", message.from_user.id)
-    controls = (
-        await review_controls(state, owner, "new", accept=False)
-        if data.get("prize_mode") != "none"
-        else None
-    )
+    controls = await review_controls(state, owner, "new", accept=False)
     publish_channels = data.get("channels") and data.get("publish_to_channels", True)
     destinations = []
     if publish_channels:
@@ -118,7 +114,7 @@ async def _show_confirmation(message: Message, state: FSMContext, lang: str) -> 
                 data.get("target_participants"),
                 get_settings().tz,
             ),
-            prizemode=t(f"fsm.mode_{data.get('prize_mode', 'none')}", lang),
+            prizemode=t("fsm.mode_unique", lang),
             inventory=_inventory_summary(data, lang),
             destinations="、".join(destinations) or "未选择",
         ),
@@ -146,8 +142,6 @@ async def _ask_codes(message: Message, state: FSMContext, lang: str) -> None:
 
 
 def _inventory_summary(data: dict, lang: str) -> str:
-    if data.get("prize_mode") == "none":
-        return t("fsm.inventory_manual", lang)
     counts = {name: len(codes) for name, codes in data.get("codes_buffer", [])}
     lines = [t("fsm.inventory_total", lang, count=sum(counts.values()))]
     for tier in data.get("prizes", []):
@@ -170,14 +164,21 @@ async def _reset_all_codes(message: Message, state: FSMContext, lang: str) -> No
     ):
         await message.answer(t("fsm.confirm_hint", lang))
         return
-    if data.get("prize_mode") == "none":
-        await message.answer(t("fsm.inventory_manual", lang))
-        await _show_confirmation(message, state, lang)
+    if data.get("prize_mode") != "unique":
+        await _begin_unique_codes(message, state, lang)
         return
     await state.update_data(
         codes_buffer=[], codes_pending=[], codes_index=0, prize_review_token=None
     )
     await message.answer(t("fsm.codes_reset", lang))
+    await _ask_codes(message, state, lang)
+
+
+async def _begin_unique_codes(message: Message, state: FSMContext, lang: str) -> None:
+    if not await _post_fits(message, state, await state.get_data(), "unique"):
+        return
+    await state.update_data(prize_mode="unique", codes_index=0, codes_buffer=[], codes_pending=[],
+                            prize_draft_owner=message.from_user.id, prize_review_token=None)
     await _ask_codes(message, state, lang)
 
 
@@ -215,11 +216,10 @@ async def _accept_codes(message: Message, state: FSMContext, lang: str) -> None:
     tier = data["prizes"][index]
     buffer = list(data.get("codes_buffer", []))
     pending = list(data.get("codes_pending", []))
-    if data.get("prize_mode") == "unique":
-        prior = {code for _, codes in buffer for code in codes}
-        if prior.intersection(pending):
-            await message.answer(t("prize.duplicate_tiers", lang))
-            return
+    prior = {code for _, codes in buffer for code in codes}
+    if prior.intersection(pending):
+        await message.answer(t("prize.duplicate_tiers", lang))
+        return
     # 当前档只写入一次；重复按钮会被新的凭据和状态拒绝。
     buffer.append([str(tier["name"]), pending])
     await state.update_data(
@@ -242,7 +242,10 @@ async def _save_draft(
         await state.set_state(GiveawayDraft.waiting_channels)
         await message.answer(t("fsm.no_destinations", lang))
         return None
-    mode = str(data.get("prize_mode") or "none")
+    mode = data.get("prize_mode")
+    if mode != "unique":
+        await _begin_unique_codes(message, state, lang)
+        return None
     if not await _post_fits(message, state, data, mode):
         return None
     # 发布前重新检查权限并解析真实编号，相同目标的用户名/编号只发布一次。
@@ -430,6 +433,7 @@ def build_admin_create_router() -> Router:
         await message.answer(t("fsm.enter_duration", lang))
 
     @router.message(GiveawayDraft.waiting_duration, draft_input)
+    @serialize_draft
     async def step_duration(message: Message, state: FSMContext) -> None:
         lang = await lang_of(message.from_user.id)
         tz = get_settings().tz
@@ -441,35 +445,13 @@ def build_admin_create_router() -> Router:
         await state.update_data(
             end_at_iso=end_at.isoformat(), draw_mode=mode, target_participants=target
         )
-        await state.set_state(GiveawayDraft.waiting_prizemode)
-        await message.answer(t("fsm.enter_prizemode", lang))
+        await _begin_unique_codes(message, state, lang)
 
     @router.message(GiveawayDraft.waiting_prizemode, draft_input)
     @serialize_draft
     async def step_prizemode(message: Message, state: FSMContext) -> None:
-        lang = await lang_of(message.from_user.id)
-        text = (message.text or "").strip().lower()
-        if text in {"0", "none", "no", "n", "off", "否", "不", "主办方联系", "人工发奖"}:
-            mode = "none"
-        elif text in {"1", "unique", "code", "codes", "一人一码", "独立码", "码"}:
-            mode = "unique"
-        else:
-            await message.answer(t("fsm.bad_prizemode", lang))
-            return
-        if not await _post_fits(message, state, await state.get_data(), mode):
-            return
-        await state.update_data(
-            prize_mode=mode,
-            codes_index=0,
-            codes_buffer=[],
-            codes_pending=[],
-            prize_draft_owner=message.from_user.id,
-        )
-        if mode == "none":
-            await _show_confirmation(message, state, lang)
-            return
-        await state.set_state(GiveawayDraft.waiting_codes)
-        await _ask_codes(message, state, lang)
+        # Resume pre-upgrade drafts at the stock step.
+        await _begin_unique_codes(message, state, await lang_of(message.from_user.id))
 
     @router.message(StateFilter(GiveawayDraft.waiting_codes, GiveawayDraft.waiting_codes_review), STOCK_CONTROL)
     @router.message(StateFilter(GiveawayDraft.waiting_codes, GiveawayDraft.waiting_codes_review), draft_input)

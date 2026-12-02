@@ -128,7 +128,7 @@ def test_only_niuniu_command_is_recognized(text):
     assert not GAME_PREFIX.match(text) and not GAME.fullmatch(text)
 
 
-@pytest.mark.parametrize(("text", "stake"), [("斗牛 1", 10), ("斗牛 2", 20)])
+@pytest.mark.parametrize(("text", "stake"), [("斗牛 1", 10), ("斗牛 2", 20), ("斗牛 20", 200), ("斗牛 13", 130)])
 async def test_chinese_game_commands_open_a_group_table(sessionmaker, text, stake):
     await game_setup(1)
     group = Chat(id=-1, type="group")

@@ -370,6 +370,17 @@ async def test_polling_clears_webhook_without_dropping_updates():
     bot.set_webhook.assert_not_awaited()
 
 
+def test_settings_errors_and_repr_omit_credentials():
+    from pydantic import ValidationError
+
+    token, secret = "777000:dummy-for-redaction", "dummy-webhook-secret"
+    settings = Settings(_env_file=None, bot_token=token, webhook_secret=secret)
+    assert token not in repr(settings) and secret not in repr(settings)
+    with pytest.raises(ValidationError) as exc:
+        Settings(_env_file=None, bot_token=token, webhook_base_url="https://example.test", webhook_secret="short")
+    assert token not in str(exc.value) and "input_value" not in str(exc.value)
+
+
 async def test_webhook_registration_logs_do_not_expose_secret(caplog):
     bot = SimpleNamespace(delete_webhook=AsyncMock(), set_webhook=AsyncMock())
     settings = Settings(

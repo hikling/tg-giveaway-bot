@@ -1,14 +1,48 @@
 import asyncio
+import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import pytest
 
-from bot.callbacks.factories import GuaranteeCb
-from bot.db.models import Giveaway, GiveawayStatus, PointsAccount, PrizeClaim, PrizeCode, ShopAccount
+from bot.callbacks.factories import GuaranteeCb, LegacyGuaranteeCb
+from bot.db import base
+from bot.db.models import (
+    Giveaway,
+    GiveawayStatus,
+    PointsAccount,
+    PrizeClaim,
+    PrizeCode,
+    ShopAccount,
+)
 from bot.db.repo import ban_user, delete_participations, log_winners
 from bot.services import delivery, points, prize
 from tests.test_poetry import cq, handler
+
+
+async def test_upgrade_adds_partner_link_and_preserves_single_account_reservations(tmp_path):
+    path = tmp_path / "old.db"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executescript("""
+            CREATE TABLE points_accounts (
+                id INTEGER PRIMARY KEY, code TEXT UNIQUE, giveaway_id INTEGER, user_id BIGINT,
+                deadline DATETIME, claimed_at DATETIME, notify_after DATETIME, receipt TEXT UNIQUE,
+                UNIQUE (giveaway_id, user_id)
+            );
+            INSERT INTO points_accounts (id, code, giveaway_id, user_id, receipt)
+            VALUES (1, 'old-stock', 5, 12, 'reserve:old');
+        """)
+    url = "sqlite+aiosqlite:///" + path.as_posix()
+    for _ in range(2):
+        await base.init_db(url)
+        try:
+            async with base.get_sessionmaker()() as session:
+                item = await points.reservation(session, 5, 12)
+                assert item.code == "old-stock" and points.guarantee_terms(item) == (200, 1)
+        finally:
+            await base.get_engine().dispose()
+            base._engine = base._sessionmaker = None
 
 
 async def record_old_delivery(session, gid, code, uid=91):
@@ -17,6 +51,48 @@ async def record_old_delivery(session, gid, code, uid=91):
     session.add(stock)
     await session.flush()
     session.add(PrizeClaim(giveaway_id=gid, user_id=uid, tier_name="Steam card", code_id=stock.id))
+
+
+async def test_old_button_requires_new_price_confirmation_and_two_available_codes(sessionmaker, new_giveaway, bot):
+    gid = await new_giveaway(prize_mode="unique")
+    async with points.write() as session:
+        await points.change(session, 12, 300, "fund", "测试")
+        await points.load_stock(session, gid, ["first"])
+    await handler("on_join")(cq(bot, 12), LegacyGuaranteeCb(giveaway_id=gid))
+    assert "30 积分" in bot.sent[-1][1]
+    assert bot.sent[-1][2]["reply_markup"].inline_keyboard[-1][0].callback_data == GuaranteeCb(giveaway_id=gid).pack()
+    await handler("on_join")(cq(bot, 12), GuaranteeCb(giveaway_id=gid))
+    async with points.write() as session:
+        assert await points.balance(session, 12) == 300
+        assert await points.reservation(session, gid, 12) is None
+        await points.load_stock(session, gid, ["second"])
+    await handler("on_join")(cq(bot, 12), GuaranteeCb(giveaway_id=gid))
+    async with sessionmaker() as session:
+        assert await points.balance(session, 12) == 0
+        assert await session.scalar(points.available(gid)) is None
+
+
+@pytest.mark.parametrize("spare", [True, False])
+async def test_paired_claim_replaces_conflicting_partner_or_refunds_whole_pair(sessionmaker, new_giveaway, bot, spare):
+    from tests.test_prize_safety import _handler, _message
+
+    gid = await new_giveaway(prize_mode="unique")
+    async with points.write() as session:
+        await points.change(session, 12, 300, "fund", "测试")
+        await points.load_stock(session, gid, ["first", "second", *(["spare"] if spare else [])])
+        await points.reserve(session, gid, 12)
+        await points.close_pool(session, gid, {12})
+        (await session.get(Giveaway, gid)).status = GiveawayStatus.finished
+        await record_old_delivery(session, gid, "second")
+    result = await delivery.decide(12, 11, accepted=True, gid=gid, tier_index=-1)
+    assert ("first" in result.text) == spare
+    assert ("spare" in result.text) == spare
+    assert "second" not in result.text
+    async with sessionmaker() as session:
+        assert await points.balance(session, 12) == (0 if spare else 300)
+    if spare:
+        await _handler("on_myprizes")(_message(12), bot, None)
+        assert "first" in bot.sent[-1][1] and "spare" in bot.sent[-1][1] and "second" not in bot.sent[-1][1]
 
 
 async def test_used_regular_code_blocks_guarantee_but_not_independent_shop(
@@ -47,8 +123,9 @@ async def test_paid_legacy_reservation_replaced_or_refunded_once(
     async with points.write() as s:
         await points.change(s, 12, points.PRICE, "fund", "测试")
         await points.load_stock(s, gid, ["old-bonus", "replacement"] if spare else ["old-bonus"])
-        await points.reserve(s, gid, 12)
-        item = await points.reservation(s, gid, 12)
+        item = await s.scalar(points.available(gid).order_by(PointsAccount.id))
+        item.user_id, item.receipt = 12, "reserve:legacy"
+        await points.change(s, 12, -200, item.receipt, "旧版保底")
         item.deadline = datetime.now(UTC) + timedelta(hours=1)
         (await s.get(Giveaway, gid)).status = GiveawayStatus.finished
         await record_old_delivery(s, gid, item.code)
@@ -87,15 +164,15 @@ async def test_cross_giveaway_regular_dedup_handles_old_and_new_rows(sessionmake
 async def test_ban_refunds_unfinished_paid_registration_once(sessionmaker, new_giveaway, bot):
     gid = await new_giveaway(prize_mode="unique")
     async with points.write() as s:
-        await points.change(s, 12, points.PRICE, "fund", "测试")
-        await points.load_stock(s, gid, ["bonus"])
+        await points.change(s, 12, points.GUARANTEE_PRICE, "fund", "测试")
+        await points.load_stock(s, gid, ["bonus-1", "bonus-2"])
     await handler("on_join")(cq(bot, 12), GuaranteeCb(giveaway_id=gid))
     async with points.write() as s:
         assert await points.balance(s, 12) == 0
         await ban_user(s, 12)
         for _ in range(2):
             assert await delete_participations(s, 12) == 0
-        assert await points.balance(s, 12) == points.PRICE
+        assert await points.balance(s, 12) == points.GUARANTEE_PRICE
         assert await points.reservation(s, gid, 12) is None
 
 

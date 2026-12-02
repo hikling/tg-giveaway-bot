@@ -87,13 +87,12 @@ async def test_new_giveaway_no_longer_offers_shared_text(sessionmaker) -> None:
 
     message = FakeMessage("2")
     await _handler("step_prizemode")(message, fsm)
-    assert await fsm.get_state() == GiveawayDraft.waiting_prizemode.state
-    assert "prize_mode" not in await fsm.get_data()
-    assert "一人一码" in message.answers[-1]
+    assert await fsm.get_state() == GiveawayDraft.waiting_codes.state
+    assert (await fsm.get_data())["prize_mode"] == "unique"
 
 
 @pytest.mark.asyncio
-async def test_manual_mode_skips_the_codes_step(sessionmaker) -> None:
+async def test_legacy_manual_choice_redirects_to_unique_stock(sessionmaker) -> None:
     fsm = _ctx()
     await fsm.update_data(
         end_at_iso=(datetime.now(UTC) + timedelta(hours=1)).isoformat(),
@@ -106,8 +105,8 @@ async def test_manual_mode_skips_the_codes_step(sessionmaker) -> None:
     message = FakeMessage("0")
     await _handler("step_prizemode")(message, fsm)
 
-    assert (await fsm.get_data())["prize_mode"] == "none"
-    assert await fsm.get_state() == GiveawayDraft.waiting_confirm.state
+    assert (await fsm.get_data())["prize_mode"] == "unique"
+    assert await fsm.get_state() == GiveawayDraft.waiting_codes.state
 
 
 @pytest.mark.asyncio

@@ -9,7 +9,11 @@ class JoinCb(CallbackData, prefix="join"):
     giveaway_id: DatabaseId
 
 
-class GuaranteeCb(CallbackData, prefix="baodi"):
+class LegacyGuaranteeCb(CallbackData, prefix="baodi"):
+    giveaway_id: DatabaseId
+
+
+class GuaranteeCb(CallbackData, prefix="baodi2"):
     giveaway_id: DatabaseId
 
 

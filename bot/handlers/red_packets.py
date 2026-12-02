@@ -84,7 +84,10 @@ def build_red_packet_router() -> Router:
                 notice = "红包已终止，剩余积分已退回。"
             else:
                 amount = await red_packets.grab(packet_id, chat_id, message_id, callback_data.slot, user.id, user.full_name)
-                notice = f"抢到 {points.fmt(amount)} 积分！"
+                if amount < 0:
+                    notice = f"💥 踩雷了！系统已回收 {points.fmt(-amount)} 积分。"
+                else:
+                    notice = f"🧧 抢到 {points.fmt(amount)} 积分！"
         except points.RuleError as exc:
             await query.answer(str(exc), show_alert=True)
             return

@@ -13,6 +13,7 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from markupsafe import Markup, escape
 
+from bot.service_scope import SCOPE_NOTICE, OutsideServiceChat
 from bot.utils.esc import Raw
 
 log = logging.getLogger(__name__)
@@ -174,6 +175,9 @@ async def validate_channels(
                     )
                     continue
             member = await bot.get_chat_member(ref, me.id)
+        except OutsideServiceChat:
+            problems.append(f"{name}（{SCOPE_NOTICE}）")
+            continue
         except (TelegramAPIError, ValueError):
             problems.append(f"{name}（无法访问，请检查编号并添加机器人）")
             continue

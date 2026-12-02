@@ -17,6 +17,7 @@ from bot.filters.admin import IsAdmin
 from bot.handlers.common import answer_notice, is_group_command
 from bot.i18n import t
 from bot.keyboards.delivery import delivery_keyboard
+from bot.service_scope import GROUP_ID, SCOPE_NOTICE
 from bot.services import cards, points, points_ranking
 from bot.services.scheduler import GiveawayScheduler
 from bot.utils.esc import user_mention
@@ -25,7 +26,7 @@ from bot.utils.ids import parse_id
 log = logging.getLogger(__name__)
 GROUP = F.chat.type.in_({"group", "supergroup"})
 PRIVATE = F.chat.type == "private"
-GAME = re.compile(r"斗牛\s*([12])\s*(?:积分|分)?")
+GAME = re.compile(r"斗牛\s*([1-9][0-9]?)\s*(?:积分|分)?")
 GAME_PREFIX = re.compile(r"^斗牛(?:\s|[0-9]|$)")
 KEYCAP_EMOJI = re.compile(r"[0-9#*]\ufe0f?\u20e3")
 _GROUP_REF_RE = re.compile(r"-[1-9][0-9]{0,16}")
@@ -100,6 +101,9 @@ def build_points_router():
                 scheduler,
             )
             return
+        if chat != GROUP_ID:
+            await answer_notice(m, SCOPE_NOTICE, scheduler)
+            return
         if args[0] not in {"on", "off"}:
             await answer_notice(
                 m,
@@ -124,7 +128,7 @@ def build_points_router():
             "\n".join(
                 [
                     f"群 {chat} 积分功能已开启。",
-                    "群友在群内发送「签到」即可每日领取 1 积分，同时系统已开始统计开启积分后 7 天内发言的成员。",
+                    f"群友在群内发送「签到」即可每日领取 {points.fmt(points.CHECKIN_REWARD_UNITS)} 分，同时系统已开始统计开启积分后 7 天内发言的成员。",
                     "请确认机器人为本群管理员（或已在 BotFather 关闭隐私模式），否则可能无法收到普通群消息。",
                 ]
             ),
@@ -142,13 +146,16 @@ def build_points_router():
             await answer_notice(
                 m,
                 "单人加分：/points7d 123456789 5\n"
-                "全局加分：/points7d [分值]，默认每人 1 分\n"
-                "指定群加分：/points7d 5 -1001234567890\n"
+                "本群批量加分：/points7d [分值]，默认每人 1 分\n"
+                "指定群加分：/points7d 5 -1003511277189\n"
                 "群内转账：群管理员回复群友的消息，发送「转账 5」，从自己的余额扣分。",
                 scheduler,
             )
             return
         user_id, target_chat, units = award
+        if target_chat is not None and target_chat != GROUP_ID:
+            await answer_notice(m, SCOPE_NOTICE, scheduler)
+            return
         amount = points.fmt(units)
 
         async with points.write() as s:
@@ -162,9 +169,8 @@ def build_points_router():
             elif target_chat is not None and await s.get(PointsGroup, target_chat) is None:
                 response = f"群 {target_chat} 尚未开启积分。"
             else:
-                chat_ids = [target_chat] if target_chat is not None else None
-                scope = f"群 {target_chat} " if target_chat is not None else "全部积分群"
-                count = await points.award_recent_speakers(s, chat_ids, units, batch_key)
+                scope = f"群 {GROUP_ID} "
+                count = await points.award_recent_speakers(s, [GROUP_ID], units, batch_key)
                 if count:
                     response = f"已为{scope}近 7 天内发言的 {count} 位成员每人增加 {amount} 分。"
                 else:
@@ -172,7 +178,7 @@ def build_points_router():
         await answer_notice(m, response, scheduler)
 
     @router.message(
-        GROUP, F.reply_to_message, F.text.strip().regexp(r"^转账(?:\s|$)"), ~F.forward_origin, ~F.via_bot,
+        GROUP, F.text.strip().regexp(r"^(?:转账|扣除)(?:\s|$)"), ~F.forward_origin, ~F.via_bot,
     )
     async def transfer_points(m: Message) -> None:
         sender = m.from_user
@@ -186,19 +192,32 @@ def build_points_router():
         if member.status not in {"administrator", "creator"}:
             return
 
+        parts = m.text.strip().split(maxsplit=1)
+        action = parts[0]
         original = m.reply_to_message
         recipient = original.from_user if original is not None else None
         if (
             original is None or original.chat.id != m.chat.id or original.sender_chat
             or recipient is None or recipient.is_bot
         ):
-            await m.reply("请回复本群一位用户的消息，发送「转账 20」。")
+            await m.reply(f"请回复本群一位用户的消息，发送「{action} 20」。")
             return
-        parts = m.text.strip().split(maxsplit=1)
         amount = re.sub(r"\s*(?:积分|分)$", "", parts[1]) if len(parts) == 2 else ""
         units = points.parse_units(amount)
         if units is None:
-            await m.reply("请输入 0.1 至 10000 的分值，最多一位小数。例如「转账 20」或「转账 2.5」。")
+            await m.reply(f"请输入 0.1 至 10000 的分值，最多一位小数。例如「{action} 2.5」。")
+            return
+        if action == "扣除":
+            try:
+                remaining = await points.deduct(m.chat.id, m.message_id, sender.id, recipient.id, units)
+            except points.RuleError as exc:
+                await m.reply(str(exc))
+                return
+            if remaining is not None:
+                await m.reply(
+                    f"已扣除 {user_mention(recipient.id, recipient.full_name)} {points.fmt(units)} 积分，"
+                    f"剩余 {points.fmt(remaining)} 分。"
+                )
             return
         try:
             transferred = await points.transfer(m.chat.id, m.message_id, sender.id, recipient.id, units)
@@ -229,7 +248,7 @@ def build_points_router():
     async def report(m: Message):
         async with get_sessionmaker()() as s:
             n = await points.eligible_count(s)
-        await m.answer(f"🎁 当前积分够保底的玩家有 {n} 人，本场保底需准备 {n} 个账户。")
+        await m.answer(f"🎁 当前积分够保底的玩家有 {n} 人，本场保底需准备 {n * points.GUARANTEE_COUNT} 个账户。")
 
     @router.message(PRIVATE, Command("pointsstock"), IsAdmin())
     async def stock(m: Message, command: CommandObject):
@@ -378,7 +397,7 @@ def build_points_router():
             if not match:
                 await answer_notice(
                     m,
-                    "发送「斗牛 1」或「斗牛 2」开桌，每人可押 1 或 2 分。",
+                    "发送「斗牛 10」开桌，每人可押 1～20 整数积分。",
                     scheduler,
                     reply=True,
                 )
@@ -403,7 +422,11 @@ def build_points_router():
             scheduler.schedule_group_message_deletion(m.chat.id, m.message_id)
             credited_now, total_units = outcome
             if credited_now:
-                notice = f"✅ 签到完成！今日积分 +1，当前可用积分：{points.fmt(total_units)} 分。"
+                notice = (
+                    f"✅ 签到完成！本次 +{points.fmt(points.CHECKIN_REWARD_UNITS)} 分，"
+                    f"当前可用积分：{points.fmt(total_units)} 分。\n"
+                    "为避免机器人集体签到，已调整每日签到积分。"
+                )
             else:
                 notice = f"今天已经签到过了，今日积分已领取。当前可用积分：{points.fmt(total_units)} 分。"
             await answer_notice(m, notice, scheduler, reply=True)

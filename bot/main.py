@@ -12,6 +12,7 @@ from aiohttp import web
 
 from bot.draft_storage import DraftStorage
 from bot.i18n import load_locales
+from bot.service_scope import service_request, service_update
 from bot.settings import get_settings
 
 log = logging.getLogger("bot")
@@ -66,6 +67,18 @@ def _install_signal_handlers(stop: asyncio.Event) -> None:
                 log.debug("cannot install handler for %s", sig)
 
 
+def build_dispatcher(bot: Bot) -> Dispatcher:
+    from bot.handlers import build_router
+
+    bot.session.middleware(service_request)
+    dp = Dispatcher(storage=DraftStorage(), disable_fsm=True)
+    dp.update.outer_middleware(service_update)
+    # Persist a draft only after the originating chat has passed the location check.
+    dp.update.outer_middleware(dp.fsm)
+    dp.include_router(build_router())
+    return dp
+
+
 async def main() -> None:
     settings = get_settings()
     _setup_logging(settings.log_level)
@@ -74,7 +87,6 @@ async def main() -> None:
     load_locales(settings.default_lang)
 
     from bot.db.base import init_db
-    from bot.handlers import build_router
     from bot.services.admin_menu import configure_admin_menus
     from bot.services.scheduler import GiveawayScheduler
     from bot.web.routes import register_web_routes
@@ -86,8 +98,7 @@ async def main() -> None:
         token=settings.bot_token,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
-    dp = Dispatcher(storage=DraftStorage())
-    dp.include_router(build_router())
+    dp = build_dispatcher(bot)
 
     scheduler = GiveawayScheduler(bot=bot, tz=settings.tz)
     dp["scheduler"] = scheduler

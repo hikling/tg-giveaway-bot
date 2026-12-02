@@ -12,6 +12,7 @@ from functools import lru_cache
 
 from sqlalchemy import String, cast, func, insert, literal, or_, select, text, true
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.orm import aliased
 
 from bot.db.base import get_sessionmaker
 from bot.db.models import (
@@ -32,7 +33,11 @@ from bot.db.repo import blacklist_ids, claim_giveaway, is_blacklisted
 from bot.prize_policy import CLAIM_WINDOW
 from bot.utils.prize_input import normalize_codes
 
+CHECKIN_REWARD_UNITS = 5
 PRICE = 200
+GUARANTEE_PRICE = 300
+GUARANTEE_COUNT = 2
+LEGACY_GUARANTEE_PRICE = 200
 DAILY_LIMIT = 5
 BEIJING = timezone(timedelta(hours=8))
 SPEECH_CACHE_SIZE = 32768
@@ -92,6 +97,14 @@ async def change(s, uid, units, key, reason, *, created_at=None):
     s.add(PointsEntry(key=key, user_id=uid, units=units, reason=reason, created_at=created_at))
     await s.flush()
     return True
+
+
+async def deduct(chat_id: int, message_id: int, admin_id: int, user_id: int, units: int) -> int | None:
+    if units <= 0:
+        raise RuleError("扣除的积分必须大于零。")
+    async with write() as session:
+        applied = await change(session, user_id, -units, f"deduct:{chat_id}:{message_id}", f"管理员 {admin_id} 扣分")
+        return await balance(session, user_id) if applied else None
 
 
 async def transfer(chat_id: int, message_id: int, sender_id: int, recipient_id: int, units: int) -> bool:
@@ -187,7 +200,7 @@ async def record_speech(chat: int, uid: int, when: datetime) -> None:
 
 
 async def check_in(chat: int, uid: int, when: datetime) -> tuple[bool, int] | None:
-    """在已开启积分的群内响应「签到」：每天每人在所有群限领 1 次 +1 分。"""
+    """在已开启积分的群内响应「签到」：每天每人在所有群限领一次。"""
     when = _as_utc(when)
     key = speech_key(uid, when)
     sm = get_sessionmaker()
@@ -202,7 +215,7 @@ async def check_in(chat: int, uid: int, when: datetime) -> tuple[bool, int] | No
         if group.enabled_at is not None and when < group.enabled_at:
             return None
         await _upsert_group_speech(s, chat, uid, when)
-        added = await change(s, uid, 10, key, "每日签到")
+        added = await change(s, uid, CHECKIN_REWARD_UNITS, key, "每日签到")
         total = await balance(s, uid)
     _remember_speech(_recorded_speech(sm), (chat, uid), when)
     return added, total
@@ -268,7 +281,7 @@ async def eligible_count(s):
     return await s.scalar(
         select(func.count())
         .select_from(PointsWallet)
-        .where(PointsWallet.units >= PRICE, PointsWallet.user_id.not_in(select(Blacklist.user_id)))
+        .where(PointsWallet.units >= GUARANTEE_PRICE, PointsWallet.user_id.not_in(select(Blacklist.user_id)))
     )
 
 
@@ -326,16 +339,22 @@ def available_shop():
     return select(ShopAccount).where(
         ShopAccount.user_id.is_(None),
         ShopAccount.claimed_at.is_(None),
+        ShopAccount.receipt.is_(None),
     )
 
 
 def available(gid):
     if gid is None:
         return available_shop()
+    owner = aliased(PointsAccount)
     return select(PointsAccount).where(
         PointsAccount.giveaway_id == gid,
         PointsAccount.user_id.is_(None),
         PointsAccount.claimed_at.is_(None),
+        PointsAccount.receipt.is_(None),
+        PointsAccount.deadline.is_(None),
+        PointsAccount.partner_id.is_(None),
+        ~select(owner.id).where(owner.partner_id == PointsAccount.id).correlate(PointsAccount).exists(),
         ~code_delivered_as_regular_prize(PointsAccount.code),
     )
 
@@ -399,23 +418,31 @@ async def reservation(s, gid, uid):
     )
 
 
+def guarantee_terms(item: PointsAccount) -> tuple[int, int]:
+    if item.partner_id is None:
+        return LEGACY_GUARANTEE_PRICE, 1
+    return GUARANTEE_PRICE, GUARANTEE_COUNT
+
+
 async def reserve(s, gid, uid):
     if await reservation(s, gid, uid):
         return
     gw = await s.get(Giveaway, gid)
-    if gw.prize_mode != "unique":
+    if not gw or gw.status != GiveawayStatus.running or gw.publishing or gw.prize_mode != "unique":
         raise RuleError("本场未开放账户保底。")
-    item = await s.scalar(available(gid).order_by(PointsAccount.id).limit(1))
-    if not item:
+    items = list(await s.scalars(available(gid).order_by(PointsAccount.id).limit(GUARANTEE_COUNT)))
+    if len(items) < GUARANTEE_COUNT:
         raise RuleError("本场保底名额已满，可以选择普通报名。")
     key = "reserve:" + secrets.token_hex(16)
-    await change(s, uid, -PRICE, key, f"抽奖 #{gid} 保底")
-    item.user_id, item.receipt = uid, key
+    await change(s, uid, -GUARANTEE_PRICE, key, f"抽奖 #{gid} 保底")
+    first, second = items
+    first.user_id, first.receipt, first.partner_id = uid, key, second.id
 
 
 async def refund(s, item):
-    await change(s, item.user_id, PRICE, "refund:" + item.receipt, f"抽奖 #{item.giveaway_id} 保底退款")
-    item.user_id = item.receipt = item.deadline = item.notify_after = None
+    price, _ = guarantee_terms(item)
+    await change(s, item.user_id, price, "refund:" + item.receipt, f"抽奖 #{item.giveaway_id} 保底退款")
+    item.user_id = item.receipt = item.deadline = item.notify_after = item.partner_id = None
 
 
 async def refund_failed(s, gid, uid):
@@ -466,6 +493,16 @@ async def _collect_guarantee(s, gid, uid):
         return None
     if item.claimed_at and not item.deadline - CLAIM_WINDOW <= item.claimed_at < item.deadline:
         return None
+    accounts = [item]
+    if item.partner_id is not None:
+        partner = await s.get(PointsAccount, item.partner_id)
+        if partner is None or partner.giveaway_id != gid or partner.user_id is not None or partner.claimed_at != item.claimed_at:
+            if item.claimed_at:
+                return None
+            price, _ = guarantee_terms(item)
+            await refund(s, item)
+            return [f"保底账户库存异常，已退回 {fmt(price)} 积分。"]
+        accounts.append(partner)
     if not item.claimed_at:
         now = datetime.now(UTC)
         if now < item.deadline - CLAIM_WINDOW:
@@ -473,19 +510,27 @@ async def _collect_guarantee(s, gid, uid):
         if now >= item.deadline:
             await refund(s, item)
             return None
-        if await s.scalar(select(code_delivered_as_regular_prize(item.code))):
-            replacement = await s.scalar(available(gid).order_by(PointsAccount.id).limit(1))
-            if replacement is None:
+        conflicts = set(await s.scalars(select(PointsAccount.id).where(
+            PointsAccount.id.in_([row.id for row in accounts]), code_delivered_as_regular_prize(PointsAccount.code),
+        )))
+        if conflicts:
+            spares = list(await s.scalars(available(gid).order_by(PointsAccount.id).limit(len(conflicts))))
+            if len(spares) < len(conflicts):
+                price, _ = guarantee_terms(item)
                 await refund(s, item)
-                return ["保底账户库存异常，已退回 20 积分。"]
+                return [f"保底账户库存异常，已退回 {fmt(price)} 积分。"]
+            replacements = iter(spares)
+            accounts = [next(replacements) if row.id in conflicts else row for row in accounts]
             receipt, deadline = item.receipt, item.deadline
-            item.user_id = item.receipt = item.deadline = item.notify_after = None
+            item.user_id = item.receipt = item.deadline = item.notify_after = item.partner_id = None
             await s.flush()
-            replacement.user_id, replacement.receipt, replacement.deadline = uid, receipt, deadline
-            item = replacement
-        item.claimed_at = now
+            item = accounts[0]
+            item.user_id, item.receipt, item.deadline = uid, receipt, deadline
+            item.partner_id = accounts[1].id if len(accounts) == 2 else None
+        for account in accounts:
+            account.claimed_at = now
         item.notify_after = None
-    return ["🎁 保底账户", item.code]
+    return [f"🎁 保底账户（{len(accounts)} 个）", *(account.code for account in accounts)]
 
 
 async def claim_bundle(gid, uid):

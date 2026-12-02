@@ -21,6 +21,8 @@ let activeSearch = "";
 let displayTimeZone = "";
 let themeOverride = null;
 let navigationVersion = 0;
+let rankingTimer;
+let resumeRanking;
 let backAction = null;
 let mutationInProgress = false;
 let noticeTimer = null;
@@ -162,8 +164,8 @@ function uuid4() {
 
 function updateTzBadge() {
     tzBadge.textContent = displayTimeZone
-        ? "古诗词防脚本 · " + displayTimeZone
-        : "古诗词防脚本抽奖";
+        ? "答题验证 · " + displayTimeZone
+        : "答题验证抽奖";
 }
 
 function formatDateTime(iso) {
@@ -411,8 +413,10 @@ function showPageError(error, retry) {
 
 async function openPage(page, id) {
     const version = ++navigationVersion;
+    clearTimeout(rankingTimer);
+    resumeRanking = null;
     announce("");
-    const topLevel = page === "list" || page === "access" || page === "shop-stock";
+    const topLevel = ["list", "access", "shop-stock", "points-ranking", "redemptions"].includes(page);
     navigation.hidden = !topLevel;
     for (const tab of navigation.querySelectorAll("button")) {
         tab.setAttribute("aria-pressed", String(tab.dataset.page === page));
@@ -427,6 +431,11 @@ async function openPage(page, id) {
         } else if (page === "shop-stock") {
             const stock = await api("/shop-stock");
             if (version === navigationVersion) renderShopStock(stock);
+        } else if (page === "points-ranking") {
+            await watchRanking(version);
+        } else if (page === "redemptions") {
+            const log = await api("/redemptions?page=" + (id || 1));
+            if (version === navigationVersion) renderRedemptions(log);
         } else if (page === "access") {
             const data = await api("/access");
             if (version === navigationVersion) renderAccess(data);
@@ -455,7 +464,7 @@ function renderList(initial) {
     const heroStats = element("div", undefined, "hero-stats");
     intro.append(
         element("h2", "抽奖控制台"),
-        element("p", "古诗词答题防脚本 · 多频道同步发布 · 可验证开奖"),
+        element("p", "诗词填空或歌词猜歌名 · 群组和频道发布 · 可验证开奖"),
         heroStats,
     );
     hero.append(intro, button("＋ 新建抽奖", "primary", () => openPage("create")));
@@ -1001,6 +1010,71 @@ function countUniqueLines(raw) {
     return out;
 }
 
+document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) resumeRanking?.();
+});
+
+async function watchRanking(version) {
+    let next = 0;
+    let loading = false;
+    async function load() {
+        if (version !== navigationVersion || document.hidden || loading || Date.now() < next) return;
+        loading = true;
+        try {
+            const data = await api("/points-ranking");
+            if (version !== navigationVersion) return;
+            const list = element("ol", undefined, "plain-list");
+            for (const [index, user] of data.items.entries()) {
+                const row = element("li", undefined, "line-item");
+                const who = element("div");
+                who.append(element("strong", (index + 1) + ". " + user.name), element("div", "ID " + user.user_id, "hint"));
+                row.append(who, statusBadge("info", user.balance + " 分"));
+                list.append(row);
+            }
+            const stamp = data.stale ? "暂未取得新数据，上次更新 " : "更新于 ";
+            const card = panel("本群普通成员 · 前 10 名", element("p", stamp + formatDateTime(data.updated_at) + " · 每 5 分钟更新", "hint"));
+            card.append(data.items.length ? list : element("p", "暂无有积分的普通成员。"));
+            content.replaceChildren(sectionHeading("积分排行"), card);
+        } catch (error) {
+            if (version === navigationVersion) showPageError(error);
+        } finally {
+            loading = false;
+            if (version === navigationVersion) {
+                next = Date.now() + 300000;
+                clearTimeout(rankingTimer);
+                rankingTimer = setTimeout(load, 300000);
+            }
+        }
+    }
+    resumeRanking = load;
+    await load();
+}
+
+function renderRedemptions(log) {
+    const heading = sectionHeading("兑换日志");
+    heading.append(button("刷新", "quiet compact", () => openPage("redemptions", log.page), "refresh"));
+    const summary = panel(log.date + " · 北京时间", stats([["兑换人数", log.users], ["已兑账户", log.total]]));
+    const list = element("ul", undefined, "plain-list");
+    for (const user of log.items) {
+        const row = element("li", undefined, "line-item");
+        const who = element("div");
+        who.append(element("strong", user.username ? "@" + user.username : "ID " + user.user_id));
+        if (user.username) who.append(element("div", "ID " + user.user_id, "hint"));
+        who.append(element("div", user.times.join(" · "), "hint"));
+        row.append(who, statusBadge("info", user.count + " 个"));
+        list.append(row);
+    }
+    const detail = panel("今日兑换明细", log.items.length ? list : element("p", "今天还没有成功兑换的记录。"));
+    if (log.pages > 1) {
+        const nav = element("div", undefined, "button-row");
+        if (log.page > 1) nav.append(button("上一页", "secondary", () => openPage("redemptions", log.page - 1)));
+        nav.append(element("span", log.page + " / " + log.pages));
+        if (log.page < log.pages) nav.append(button("下一页", "secondary", () => openPage("redemptions", log.page + 1)));
+        detail.append(nav);
+    }
+    content.replaceChildren(heading, summary, detail);
+}
+
 function renderShopStock(initial) {
     const heading = sectionHeading("积分兑换奖池");
     const totals = element("div");
@@ -1490,10 +1564,7 @@ function renderCreate() {
     }
 
     function updateTiers() {
-        const mode = fields.prize_mode.value;
         const tiers = [...tierList.children];
-        form.querySelector("#guarantee-field").hidden = mode !== "unique";
-        resetCodes.hidden = mode === "none";
 
         const seenNames = new Map();
         const globalCodes = new Set();
@@ -1504,11 +1575,9 @@ function renderCreate() {
         for (const tier of tiers) {
             const name = tier.querySelector("[name=tier_name]").value.trim();
             if (name) seenNames.set(name, (seenNames.get(name) || 0) + 1);
-            if (mode === "unique") {
-                for (const code of countUniqueLines(tier.querySelector("[name=tier_codes]").value)) {
-                    if (globalCodes.has(code)) duplicateCodes.add(code);
-                    globalCodes.add(code);
-                }
+            for (const code of countUniqueLines(tier.querySelector("[name=tier_codes]").value)) {
+                if (globalCodes.has(code)) duplicateCodes.add(code);
+                globalCodes.add(code);
             }
         }
 
@@ -1519,13 +1588,12 @@ function renderCreate() {
             remove.hidden = tiers.length === 1;
 
             const codesField = tier.querySelector(".codes-field");
-            codesField.hidden = mode === "none";
             codesField.querySelector(".codes-label span").textContent = "独立码，每行一条";
 
             const cleanBtn = tier.querySelector(".clean-codes");
             const codesArea = tier.querySelector("[name=tier_codes]");
             codesArea.placeholder = "粘贴卡密或兑换码，每行一条（自动去重和忽略空行）";
-            cleanBtn.hidden = mode !== "unique" || !codesArea.value.trim();
+            cleanBtn.hidden = !codesArea.value.trim();
 
             const tierName = tier.querySelector("[name=tier_name]").value.trim();
             const raw = codesArea.value.trim();
@@ -1543,50 +1611,44 @@ function renderCreate() {
                 badge.textContent = "名称重复";
             }
 
-            if (mode === "unique") {
-                const uniqueList = countUniqueLines(codesArea.value);
-                const count = uniqueList.length;
-                totalStock += count;
-                const crossDupes = uniqueList.filter(code => duplicateCodes.has(code)).length;
-                const rawNonEmpty = raw && raw !== "-"
-                    ? raw.split(/[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]+/).map(s => s.trim()).filter(Boolean).length
-                    : 0;
-                const selfDupes = Math.max(0, rawNonEmpty - count);
+            const uniqueList = countUniqueLines(codesArea.value);
+            const count = uniqueList.length;
+            totalStock += count;
+            const crossDupes = uniqueList.filter(code => duplicateCodes.has(code)).length;
+            const rawNonEmpty = raw && raw !== "-"
+                ? raw.split(/[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]+/).map(s => s.trim()).filter(Boolean).length
+                : 0;
+            const selfDupes = Math.max(0, rawNonEmpty - count);
 
-                inventory = `已识别 ${count} 条`;
-                if (selfDupes) inventory += `（忽略 ${selfDupes} 重复）`;
-                if (crossDupes) inventory += ` · 有 ${crossDupes} 条与其他奖项重复`;
-                else if (planned > 0 && count < planned) inventory += ` · 少 ${planned - count} 条`;
-                else if (planned > 0 && count > planned) inventory += ` · 多 ${count - planned} 条`;
+            inventory = `已识别 ${count} 条`;
+            if (selfDupes) inventory += `（忽略 ${selfDupes} 重复）`;
+            if (crossDupes) inventory += ` · 有 ${crossDupes} 条与其他奖项重复`;
+            else if (planned > 0 && count < planned) inventory += ` · 少 ${planned - count} 条`;
+            else if (planned > 0 && count > planned) inventory += ` · 多 ${count - planned} 条`;
 
-                if (badge.hidden) {
-                    badge.hidden = false;
-                    if (crossDupes) {
-                        badge.className = "status danger inventory-badge";
-                        badge.textContent = "跨档重复";
-                    } else if (planned > 0 && count === planned) {
-                        badge.className = "status good inventory-badge";
-                        badge.textContent = "库存匹配";
-                    } else if (planned > 0 && count < planned) {
-                        badge.className = "status warn inventory-badge";
-                        badge.textContent = `缺 ${planned - count} 条`;
-                    } else if (planned > 0 && count > planned) {
-                        badge.className = "status info inventory-badge";
-                        badge.textContent = `余 ${count - planned} 条`;
-                    } else {
-                        badge.className = "status info inventory-badge";
-                        badge.textContent = `${count} 条`;
-                    }
+            if (badge.hidden) {
+                badge.hidden = false;
+                if (crossDupes) {
+                    badge.className = "status danger inventory-badge";
+                    badge.textContent = "跨档重复";
+                } else if (planned > 0 && count === planned) {
+                    badge.className = "status good inventory-badge";
+                    badge.textContent = "库存匹配";
+                } else if (planned > 0 && count < planned) {
+                    badge.className = "status warn inventory-badge";
+                    badge.textContent = `缺 ${planned - count} 条`;
+                } else if (planned > 0 && count > planned) {
+                    badge.className = "status info inventory-badge";
+                    badge.textContent = `余 ${count - planned} 条`;
+                } else {
+                    badge.className = "status info inventory-badge";
+                    badge.textContent = `${count} 条`;
                 }
             }
             inventoryNode.textContent = inventory;
         }
 
-        if (mode === "none") {
-            prizeSummaryPill.textContent = `共 ${tiers.length} 档 · ${totalSeats} 个中奖名额`;
-        } else {
-            prizeSummaryPill.textContent = `共 ${tiers.length} 档 · ${totalSeats} 名额 · 已录 ${totalStock} 条独立码`;
-        }
+        prizeSummaryPill.textContent = `共 ${tiers.length} 档 · ${totalSeats} 名额 · 已录 ${totalStock} 条独立码`;
     }
 
     function addTierRow(focus) {
@@ -1655,11 +1717,11 @@ function renderCreate() {
             publish_to_channels: scope !== "groups" && fields.publish_to_channels.checked,
             condition,
             prize_mode: fields.prize_mode.value,
-            guarantee_codes: fields.prize_mode.value === "unique" ? fields.guarantee_codes.value : "",
+            guarantee_codes: fields.guarantee_codes.value,
             tiers: Array.from(tierList.children, tier => ({
                 name: tier.querySelector("[name=tier_name]").value.trim(),
                 count: Number(tier.querySelector("[name=tier_count]").value),
-                codes: fields.prize_mode.value === "none" ? "" : tier.querySelector("[name=tier_codes]").value,
+                codes: tier.querySelector("[name=tier_codes]").value,
             })),
         };
     }
@@ -1729,7 +1791,7 @@ function showPreview(draft, preview, returnToForm) {
     const fakeJoin = element("div", "✅ 参加", "tg-inline-btn");
     mockup.append(bubble, fakeJoin);
     if (request.prize_mode === "unique") {
-        mockup.append(element("div", "🎁 扣20积分 · 保底1个账户", "tg-inline-btn"));
+        mockup.append(element("div", "🎁 扣30积分 · 保底2个账户", "tg-inline-btn"));
     }
 
     if (preview.char_count !== undefined) {
@@ -1745,11 +1807,8 @@ function showPreview(draft, preview, returnToForm) {
     const tierLines = element("ul", undefined, "plain-list");
     for (const tier of preview.tiers) {
         const row = element("li", undefined, "line-item");
-        const mode = request.prize_mode;
         let badge;
-        if (mode === "none") {
-            badge = statusBadge("info", "人工发奖");
-        } else if (tier.inventory === tier.count) {
+        if (tier.inventory === tier.count) {
             badge = statusBadge("good", `已录 ${tier.inventory} 条`);
         } else if (tier.inventory < tier.count) {
             badge = statusBadge("warn", `已录 ${tier.inventory} / 缺 ${tier.count - tier.inventory}`);
@@ -1762,7 +1821,7 @@ function showPreview(draft, preview, returnToForm) {
 
     const list = panel("奖项与发奖方式", element("p", "发奖方式：" + modeLabels[request.prize_mode], "hint"), tierLines);
     if (request.guarantee_codes) {
-        list.append(element("p", "🎁 本场保底名额：" + countUniqueLines(request.guarantee_codes).length));
+        list.append(element("p", "🎁 本场保底名额：" + Math.floor(countUniqueLines(request.guarantee_codes).length / 2)));
     }
     if (request.prize_mode === "unique" && preview.tiers.some(tier => tier.inventory !== tier.count)) {
         list.append(element("p", "部分奖项的奖品库存与中奖名额不一致，发布后仍可随时补货。", "inventory-warning"));
@@ -1902,7 +1961,7 @@ function renderJoinGates(initialRules) {
     const form = element("form", undefined, "stack");
     form.autocomplete = "off";
     const groupField = textField("要验证的群组", {
-        name: "group", maxLength: 128, required: true, placeholder: "@mygroup 或 -1001234567890",
+        name: "group", maxLength: 128, required: true, placeholder: "-1003511277189 或本群 @用户名",
     });
     const group = groupField.querySelector("input");
     group.spellcheck = false;
@@ -1916,7 +1975,7 @@ function renderJoinGates(initialRules) {
     channels.required = true;
     channels.spellcheck = false;
     channels.setAttribute("autocapitalize", "none");
-    channels.placeholder = "@mychannel\n公告频道 | https://t.me/+邀请链接 | -1001234567890";
+    channels.placeholder = "@mychannel\n公告频道 | https://t.me/+邀请链接 | -1003971742299";
     channelsField.append(channels);
 
     const errorBox = element("p", "", "form-error");

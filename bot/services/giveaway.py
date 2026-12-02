@@ -58,7 +58,7 @@ async def create(
     required_channels: list[str],
     end_at: datetime,
     turnstile_required: bool,
-    prize_mode: str = "none",
+    prize_mode: str = "unique",
     required_groups: list[str] | None = None,
     draw_mode: str = "time",
     target_participants: int | None = None,
@@ -68,8 +68,8 @@ async def create(
     request_id: str | None = None,
     guarantee_codes: list[str] | None = None,
 ) -> Giveaway:
-    if prize_mode not in {"none", "unique"}:
-        raise ValueError("新抽奖仅支持一人一码或由主办方联系发奖。")
+    if prize_mode != "unique":
+        raise ValueError("新抽奖仅支持一人一码发奖。")
     # Commit before the giveaway exists in public: the hash ships in the post,
     # the seed is only revealed after the draw, so the draw can be replayed.
     if draw_mode not in {"time", "count", "either"}:

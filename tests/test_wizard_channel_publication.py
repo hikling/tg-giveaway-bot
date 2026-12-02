@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+from aiogram.filters import CommandObject
 from aiogram.types import Message as TelegramMessage
 from sqlalchemy import select
 
@@ -47,8 +48,9 @@ async def test_unchecked_channel_keeps_membership_and_only_sends_to_group(sessio
     await select_scope(query, ChannelPostCb(token=off.token, enabled=True), state)
     assert (await state.get_data())["publish_to_channels"] is False
     await handler("step_duration")(Message("满2人"), state)
-    confirm = Message("人工发奖")
-    await handler("step_prizemode")(confirm, state)
+    await handler("step_codes")(Message("unique-code"), state)
+    confirm = Message("/confirm")
+    await handler("step_codes")(confirm, state, command=CommandObject(command="confirm"))
     assert "📤 发布位置：上述必加群组" in confirm.responses[-1][0]
     await handler("step_confirm")(
         Message("/publish"), state, bot, SimpleNamespace(schedule=Mock()), command=PUBLISH

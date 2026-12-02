@@ -18,7 +18,7 @@ from bot.db.base import get_sessionmaker
 from bot.db.models import Giveaway, GiveawayStatus, PoetryAttempt, PoetryRotation
 from bot.db.repo import add_participant, claim_giveaway, has_participated
 from bot.i18n import t
-from bot.poetry import POEMS
+from bot.poetry import QUESTIONS, question_for
 from bot.services.points import refund_failed
 
 MAX_WRONG = 5
@@ -55,16 +55,16 @@ async def _next(session: AsyncSession, row: PoetryAttempt) -> None:
         rotation = PoetryRotation(user_id=row.user_id, used_ids=[])
         session.add(rotation)
     # 升级到25题后移除旧轮换中的退休编号，保留仍有效题目的顺序。
-    used = list(dict.fromkeys(i for i in rotation.used_ids if 0 <= i < len(POEMS)))
-    available = [i for i in range(len(POEMS)) if i not in used]
+    used = list(dict.fromkeys(i for i in rotation.used_ids if 0 <= i < len(QUESTIONS)))
+    available = [i for i in range(len(QUESTIONS)) if i not in used]
     if not available:
         # 新一轮第一题也不与上一轮最后一题相同。
-        available = [i for i in range(len(POEMS)) if i != used[-1]]
+        available = [i for i in range(len(QUESTIONS)) if i != used[-1]]
         used = []
     qid = _rng.choice(available)
     rotation.used_ids = [*used, qid]
-    poem = POEMS[qid]
-    options = [poem.answer, *poem.distractors]
+    question = QUESTIONS[qid]
+    options = [question.answer, *question.distractors]
     _rng.shuffle(options)
     row.question_id = qid
     row.options = options
@@ -87,8 +87,7 @@ async def get_challenge(session: AsyncSession, gid: int, uid: int) -> Challenge 
         return None
     if (
         not row.nonce
-        or not 0 <= row.question_id < len(POEMS)
-        or POEMS[row.question_id].answer not in row.options
+        or question_for(row.question_id, row.options) is None
     ):
         # 解封后若管理员已清除了旧报名，或题库更新导致旧选项失效，重新答题但保留历史错误次数。
         await _next(session, row)
@@ -111,10 +110,11 @@ async def answer(
         return "stale", None
     if expire_question(row):
         return ("locked" if row.wrong_count >= MAX_WRONG else "timeout"), None
-    if not 0 <= row.question_id < len(POEMS) or POEMS[row.question_id].answer not in row.options:
+    question = question_for(row.question_id, row.options)
+    if question is None:
         await _next(session, row)
         return "replaced", view(row)
-    if row.options[choice] == POEMS[row.question_id].answer:
+    if row.options[choice] == question.answer:
         row.nonce = None
         row.expires_at = None
         created = await add_participant(

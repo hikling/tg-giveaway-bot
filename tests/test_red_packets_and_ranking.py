@@ -15,7 +15,7 @@ from aiogram.methods import (
 )
 from aiogram.types import CallbackQuery, Chat, Message, Update, User
 
-from bot.db.models import PointsRedPacket
+from bot.db.models import PointsEntry, PointsRedPacket
 from bot.db.repo import ban_user
 from bot.handlers import build_router
 from bot.services import points, red_packets
@@ -31,14 +31,24 @@ async def fund_host():
         await points.change(session, HOST.id, 200, "opening:host", "测试")
 
 
+async def fund_players(user_ids, units):
+    async with points.write() as session:
+        for uid in user_ids:
+            await points.change(session, uid, units, f"opening:{uid}", "测试")
+
+
 async def test_red_packet_concurrent_claims_charge_and_credit_exactly_once(sessionmaker):
     await fund_host()
+    await fund_players(range(20, 28), 1)
     packets = await asyncio.gather(*(
         red_packets.open_packet(GROUP.id, 1, HOST.id, HOST.full_name, 145) for _ in range(3)
     ))
     (packet,) = [item for item in packets if item is not None]
     await red_packets.bind_message(packet.id, 20)
-    assert len(packet.amounts) == 9 and sum(packet.amounts) == 145 and min(packet.amounts) > 0
+    assert len(packet.amounts) == 9 and sum(packet.amounts) == 145
+    assert packet.amounts.count(0) == 1 and min(packet.amounts) == 0
+    slot = next(i for i, amount in enumerate(packet.amounts) if amount > 0)
+    another_slot = (slot + 1) % 9
 
     with pytest.raises(points.RuleError, match="原消息"):
         await red_packets.grab(packet.id, GROUP.id, 21, 0, GUEST.id, GUEST.full_name)
@@ -46,12 +56,12 @@ async def test_red_packet_concurrent_claims_charge_and_credit_exactly_once(sessi
         await red_packets.grab(packet.id, GROUP.id, 20, 0, HOST.id, HOST.full_name)
 
     results = await asyncio.gather(*(
-        red_packets.grab(packet.id, GROUP.id, 20, 0, uid, str(uid)) for uid in range(20, 28)
+        red_packets.grab(packet.id, GROUP.id, 20, slot, uid, str(uid)) for uid in range(20, 28)
     ), return_exceptions=True)
-    assert [result for result in results if isinstance(result, int)] == [packet.amounts[0]]
-    winner = results.index(packet.amounts[0]) + 20
+    assert [result for result in results if isinstance(result, int)] == [packet.amounts[slot]]
+    winner = results.index(packet.amounts[slot]) + 20
     with pytest.raises(points.RuleError, match="已抢过"):
-        await red_packets.grab(packet.id, GROUP.id, 20, 1, winner, str(winner))
+        await red_packets.grab(packet.id, GROUP.id, 20, another_slot, winner, str(winner))
     async with points.write() as session:
         live = await session.get(PointsRedPacket, packet.id)
         live.expires_at = datetime.now(UTC) - timedelta(seconds=1)
@@ -64,19 +74,22 @@ async def test_red_packet_concurrent_claims_charge_and_credit_exactly_once(sessi
     assert "已过期" in bot.edit_message_text.await_args.kwargs["text"]
     assert bot.edit_message_text.await_args.kwargs["reply_markup"] is None
     async with sessionmaker() as session:
-        assert await points.balance(session, HOST.id) == 200 - packet.amounts[0]
-        assert await points.balance(session, winner) == packet.amounts[0]
+        assert await points.balance(session, HOST.id) == 200 - packet.amounts[slot]
+        assert await points.balance(session, winner) == 1 + packet.amounts[slot]
 
 
-async def test_full_packet_retries_throttled_edit_and_has_no_refund(sessionmaker):
+async def test_full_packet_ranks_signed_payouts_and_retries_throttled_edit(sessionmaker, monkeypatch):
     await fund_host()
+    await fund_players(range(20, 29), 100)
     packet = await red_packets.open_packet(GROUP.id, 1, HOST.id, HOST.full_name, 90)
     await red_packets.bind_message(packet.id, 20)
+    monkeypatch.setattr(red_packets.secrets, "randbelow", lambda limit: limit - 1)
     payouts = await asyncio.gather(*(
         red_packets.grab(packet.id, GROUP.id, 20, slot, 20 + slot, str(slot))
         for slot in range(9)
     ))
-    assert sum(payouts) == 90 and all(amount >= 1 for amount in payouts)
+    assert sum(amount for amount in payouts if amount > 0) == 90
+    assert [amount for amount in payouts if amount < 0] == [-27]
 
     retry = TelegramRetryAfter(EditMessageText(text="红包"), "Flood control", retry_after=25)
     bot = SimpleNamespace(edit_message_text=AsyncMock(side_effect=[retry, True]))
@@ -89,15 +102,29 @@ async def test_full_packet_retries_throttled_edit_and_has_no_refund(sessionmaker
         row.refresh_after = datetime.now(UTC) - timedelta(seconds=1)
     await red_packets.sweep(bot)
     assert bot.edit_message_text.await_count == 2
-    assert "红包已抢完" in bot.edit_message_text.await_args.kwargs["text"]
+    text = bot.edit_message_text.await_args.kwargs["text"]
+    assert "红包已抢完 · 领取排行" in text
+    places = text.split("领取排行\n")[1].splitlines()
+    assert len(places) == 9
+    assert [line.split()[2] for line in places] == [
+        ("+" if amount > 0 else "") + points.fmt(amount) for amount in sorted(payouts, reverse=True)
+    ]
+    mine = packet.amounts.index(0)
+    assert places[-1] == f"9. {mine} -2.7 分 💥 踩雷"
     assert bot.edit_message_text.await_args.kwargs["reply_markup"] is None
     async with sessionmaker() as session:
         assert await points.balance(session, HOST.id) == 110
+        for slot, amount in enumerate(payouts):
+            assert await points.balance(session, 20 + slot) == 100 + amount
+    assert await red_packets.open_packet(GROUP.id, 2, HOST.id, HOST.full_name, 90) is not None
 
 
 @pytest.mark.parametrize("send_fails", [False, True])
-async def test_group_text_posts_nine_buttons_and_admin_stop_returns_remaining(sessionmaker, send_fails):
+async def test_group_text_posts_nine_buttons_and_admin_stop_returns_remaining(sessionmaker, send_fails, monkeypatch):
     await fund_host()
+    mine_player = User(id=13, is_bot=False, first_name="踩雷人")
+    await fund_players([GUEST.id, mine_player.id], 6)
+    monkeypatch.setattr(red_packets.secrets, "randbelow", lambda limit: limit - 1)
     async with Bot("777000:fake-token") as bot:
         scheduler = GiveawayScheduler(bot)
         dispatcher = Dispatcher(scheduler=scheduler)
@@ -127,14 +154,16 @@ async def test_group_text_posts_nine_buttons_and_admin_stop_returns_remaining(se
         assert isinstance(opened, SendMessage)
         keyboard = opened.reply_markup.inline_keyboard
         assert [len(row) for row in keyboard] == [3, 3, 3, 1]
+        assert [b.text for row in keyboard[:3] for b in row] == [f"🧧 {i}" for i in range(1, 10)]
+        assert "1 个雷包" in opened.text and "最高扣 6 分" in opened.text
         if send_fails:
             assert "积分已退回" in calls.await_args.args[1].text
         else:
             posted = posted.model_copy(update={"reply_markup": opened.reply_markup})
 
-            async def click(button, update_id):
+            async def click(button, update_id, actor=GUEST):
                 await dispatcher.feed_update(bot, Update(update_id=update_id, callback_query=CallbackQuery(
-                    id=str(update_id), from_user=GUEST, chat_instance="group", message=posted,
+                    id=str(update_id), from_user=actor, chat_instance="group", message=posted,
                     data=button.callback_data,
                 )))
 
@@ -145,15 +174,124 @@ async def test_group_text_posts_nine_buttons_and_admin_stop_returns_remaining(se
             edited = calls.await_args.args[1]
             assert isinstance(edited, EditMessageText) and "余位：8/9" in edited.text
             assert edited.reply_markup.inline_keyboard[0][0].text.startswith("✅")
+            await click(keyboard[2][2], 4, mine_player)
+            mine_alert = calls.await_args_list[-2].args[1]
+            assert isinstance(mine_alert, AnswerCallbackQuery) and "系统已回收 0.6 积分" in mine_alert.text
+            mine_edit = calls.await_args.args[1]
+            assert "踩雷人 -0.6 分" in mine_edit.text
+            assert mine_edit.reply_markup.inline_keyboard[2][2].text == "💥 9"
             role = "administrator"
-            await click(keyboard[3][0], 4)
+            await click(keyboard[3][0], 5)
             closed = calls.await_args.args[1]
             assert isinstance(closed, EditMessageText) and closed.reply_markup is None
             assert "已终止" in closed.text
     async with sessionmaker() as session:
         balance = await points.balance(session, GUEST.id)
-        assert (balance == 0) == send_fails
-        assert await points.balance(session, HOST.id) + balance == 200
+        assert (balance == 6) == send_fails
+        assert await points.balance(session, HOST.id) + balance == 206
+        assert await points.balance(session, mine_player.id) == (6 if send_fails else 0)
+    if send_fails:
+        assert await red_packets.open_packet(GROUP.id, 2, HOST.id, HOST.full_name, 200) is not None
+
+
+async def test_concurrent_senders_can_open_only_one_packet_per_group(sessionmaker):
+    await fund_players([HOST.id, GUEST.id], 200)
+    with pytest.raises(points.RuleError, match="积分不足"):
+        await red_packets.open_packet(GROUP.id, 8, 99, "未扣款", 90)
+    results = await asyncio.gather(
+        red_packets.open_packet(GROUP.id, 1, HOST.id, HOST.full_name, 90),
+        red_packets.open_packet(GROUP.id, 2, GUEST.id, GUEST.full_name, 90),
+        return_exceptions=True,
+    )
+    (opened,) = [result for result in results if isinstance(result, PointsRedPacket)]
+    (rejected,) = [result for result in results if isinstance(result, points.RuleError)]
+    assert "本群已有红包" in str(rejected)
+    other_sender = GUEST.id if opened.sender_id == HOST.id else HOST.id
+    async with sessionmaker() as session:
+        assert await points.balance(session, opened.sender_id) == 110
+        assert await points.balance(session, other_sender) == 200
+    assert await red_packets.open_packet(GROUP.id, opened.command_id, opened.sender_id, "重试", 90) is None
+    assert await red_packets.open_packet(GROUP.id - 1, 7, opened.sender_id, "跨群", 90) is not None
+    await red_packets.bind_message(opened.id, 20)
+    await red_packets.stop_packet(opened.id, GROUP.id, 20)
+    assert await red_packets.open_packet(GROUP.id, 3, other_sender, "下一包", 90) is not None
+
+
+async def test_expired_packet_refunds_before_next_open_and_late_post_cannot_revive_it(sessionmaker):
+    await fund_host()
+    old = await red_packets.open_packet(GROUP.id, 1, HOST.id, HOST.full_name, 200)
+    async with points.write() as session:
+        row = await session.get(PointsRedPacket, old.id)
+        row.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+    new = await red_packets.open_packet(GROUP.id, 2, HOST.id, HOST.full_name, 200)
+    await red_packets.bind_message(old.id, 20)
+    await red_packets.bind_message(old.id, 21)
+    async with sessionmaker() as session:
+        row = await session.get(PointsRedPacket, old.id)
+        assert row.closed == "expired" and row.message_id == 20
+        assert await points.balance(session, HOST.id) == 0
+    with pytest.raises(points.RuleError, match="本群已有红包"):
+        await red_packets.open_packet(GROUP.id, 3, HOST.id, HOST.full_name, 90)
+    await red_packets.cancel_unpublished(new.id)
+    async with sessionmaker() as session:
+        assert await points.balance(session, HOST.id) == 200
+
+
+@pytest.mark.parametrize(("total", "wallet", "pick_max", "deduction"), [
+    (9, 50, True, 2), (31, 100, True, 9), (100_000, 100_000, True, 30_000),
+    (145, 3, True, 3), (145, 100, False, 1),
+])
+async def test_mine_debits_once_and_burns_only_the_random_affordable_amount(
+    sessionmaker, monkeypatch, total, wallet, pick_max, deduction,
+):
+    await fund_players([HOST.id], total)
+    await fund_players([GUEST.id], wallet)
+    packet = await red_packets.open_packet(GROUP.id, 1, HOST.id, HOST.full_name, total)
+    await red_packets.bind_message(packet.id, 20)
+    mine = packet.amounts.index(0)
+    for slot in (mine, (mine + 1) % 9):
+        with pytest.raises(points.RuleError, match="至少需要 0.1"):
+            await red_packets.grab(packet.id, GROUP.id, 20, slot, 99, "空钱包")
+    monkeypatch.setattr(red_packets.secrets, "randbelow", lambda limit: limit - 1 if pick_max else 0)
+    results = await asyncio.gather(*(
+        red_packets.grab(packet.id, GROUP.id, 20, mine, GUEST.id, GUEST.full_name) for _ in range(4)
+    ), return_exceptions=True)
+    assert [item for item in results if isinstance(item, int)] == [-deduction]
+    assert sum(isinstance(item, points.RuleError) for item in results) == 3
+    await red_packets.stop_packet(packet.id, GROUP.id, 20)
+    async with sessionmaker() as session:
+        assert await points.balance(session, HOST.id) == total
+        assert await points.balance(session, GUEST.id) == wallet - deduction
+        entry = await session.get(PointsEntry, f"red-packet:{packet.id}:grab:{mine}")
+        assert entry.reason == "红包踩雷回收" and entry.units == -deduction
+
+
+async def test_legacy_packet_keeps_positive_shares_and_ranks_old_claims_in_order_for_ties(sessionmaker):
+    amounts = [2, 4, 4, 3, 2, 1, 1, 1, 1]
+    await fund_host()
+    async with points.write() as session:
+        packet = PointsRedPacket(
+            chat_id=GROUP.id, command_id=1, message_id=20, sender_id=HOST.id, sender_name=HOST.full_name,
+            amounts=amounts, claims=[{"slot": 2, "user_id": GUEST.id, "name": "<先到>"}],
+            expires_at=datetime.now(UTC) + timedelta(minutes=5),
+        )
+        session.add(packet)
+        await session.flush()
+        await points.change(session, HOST.id, -sum(amounts), f"red-packet:{packet.id}:open", "发红包")
+        await points.change(session, GUEST.id, 4, f"red-packet:{packet.id}:grab:2", "抢红包")
+    assert "雷包" not in red_packets.render(packet)[0]
+    with pytest.raises(points.RuleError, match="本群已有红包"):
+        await red_packets.open_packet(GROUP.id, 2, HOST.id, HOST.full_name, 90)
+    for slot, amount in enumerate(amounts):
+        if slot != 2:
+            result = await red_packets.grab(packet.id, GROUP.id, 20, slot, 20 + slot, f"玩家{slot}")
+            assert result == amount
+    async with sessionmaker() as session:
+        text, keyboard = red_packets.render(await session.get(PointsRedPacket, packet.id))
+    assert keyboard is None
+    assert text.split("领取排行\n")[1].splitlines()[:3] == [
+        "1. &lt;先到&gt; +0.4 分", "2. 玩家1 +0.4 分", "3. 玩家3 +0.3 分",
+    ]
 
 
 async def test_ranking_from_group_excludes_owner_admin_departed_banned_and_bots(sessionmaker):

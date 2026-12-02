@@ -82,15 +82,15 @@ async def test_guarantee_and_regular_win_share_one_decision(
     gid = await new_giveaway(prize_mode="unique", draw_mode="count", target_participants=1)
     tier = "Steam card"
     async with points.write() as s:
-        await fund(s, UID)
-        await points.load_stock(s, gid, ["guarantee-sample"])
+        await fund(s, UID, points.GUARANTEE_PRICE)
+        await points.load_stock(s, gid, ["guarantee-sample", "second-account"])
     await prize.add_codes(gid, tier, ["regular-sample"])
     challenge = await start_paid(sessionmaker, bot, gid)
     await choose(bot, challenge, correct=True)
     bot.sent.clear()
     await _send_claim_offer(bot, gid, UID, -1)
     prompt = bot.sent.pop()
-    assert TERMS in prompt[1] and "20 积分退回" in prompt[1] and "sample" not in prompt[1]
+    assert TERMS in prompt[1] and "30 积分退回" in prompt[1] and "sample" not in prompt[1]
     async with sessionmaker() as s:
         assert not (await points.reservation(s, gid, UID)).claimed_at
     assert not await prize.claimed_by(UID)
@@ -99,12 +99,12 @@ async def test_guarantee_and_regular_win_share_one_decision(
     await press_delivery(prompt, accepted=not accepted)
     assert len(bot.sent) == 1 and bot.sent[0][0] == UID
     if accepted:
-        assert "regular-sample" in bot.sent[0][1] and "guarantee-sample" in bot.sent[0][1]
+        assert "regular-sample" in bot.sent[0][1] and "guarantee-sample" in bot.sent[0][1] and "second-account" in bot.sent[0][1]
     else:
         assert bot.sent[0][1] == SHOP
     assert len(await prize.claimed_by(UID)) == int(accepted)
     async with sessionmaker() as s:
-        assert await points.balance(s, UID) == (0 if accepted else 200)
+        assert await points.balance(s, UID) == (0 if accepted else points.GUARANTEE_PRICE)
         item = await points.reservation(s, gid, UID)
         assert (item is not None and item.claimed_at is not None) == accepted
         assert (await prize.stock(gid))[tier].remaining == int(not accepted)
@@ -139,8 +139,8 @@ async def test_guarantee_delivery_alerts_creator_if_regular_stock_needs_restock(
     monkeypatch.setattr(prize_handler, "_warned", set())
     gid = await new_giveaway(prize_mode="unique", draw_mode="count", target_participants=1)
     async with points.write() as s:
-        await fund(s, UID)
-        await points.load_stock(s, gid, ["guarantee-sample"])
+        await fund(s, UID, points.GUARANTEE_PRICE)
+        await points.load_stock(s, gid, ["guarantee-sample", "second-account"])
     challenge = await start_paid(sessionmaker, bot, gid)
     await choose(bot, challenge, correct=True)
     bot.sent.clear()

@@ -21,7 +21,7 @@ async def test_slash_commands_dispatch_permissions_groups_stock_and_drafts(
 ):
     admin = User(id=1950, first_name="甲", is_bot=False)
     player = User(id=1951, first_name="乙", is_bot=False)
-    group = Chat(id=-1000456, type="supergroup")
+    group = Chat(id=-1003511277189, type="supergroup")
     private = Chat(id=admin.id, type="private")
     gid = await new_giveaway(prize_mode="unique")
     async with sessionmaker() as session:

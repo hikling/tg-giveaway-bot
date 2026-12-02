@@ -318,10 +318,6 @@ class PointsAwardBatch(Base):
 
 class PointsRedPacket(Base):
     __tablename__ = "points_red_packets"
-    __table_args__ = (
-        UniqueConstraint("chat_id", "command_id"),
-        Index("ix_points_red_packets_expiry", "closed", "expires_at"),
-    )
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     chat_id: Mapped[int] = mapped_column(BigInteger)
     command_id: Mapped[int] = mapped_column(BigInteger)
@@ -334,6 +330,11 @@ class PointsRedPacket(Base):
     closed: Mapped[str | None] = mapped_column(String(12))
     revision: Mapped[int] = mapped_column(Integer, default=0)
     refresh_after: Mapped[datetime | None] = mapped_column(UTCDateTime, index=True)
+    __table_args__ = (
+        UniqueConstraint("chat_id", "command_id"),
+        Index("ix_points_red_packets_expiry", "closed", "expires_at"),
+        Index("ix_points_red_packets_open_chat", "chat_id", sqlite_where=closed.is_(None)),
+    )
 
 
 class JoinGate(Base):
@@ -395,7 +396,12 @@ class PointsAccount(Base):
     claimed_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
     notify_after: Mapped[datetime | None] = mapped_column(UTCDateTime, index=True)
     receipt: Mapped[str | None] = mapped_column(String(80), unique=True)
-    __table_args__ = (UniqueConstraint("giveaway_id", "user_id"),)
+    # One owner, receipt, deadline and notification for the entire reservation.
+    partner_id: Mapped[int | None] = mapped_column(ForeignKey("points_accounts.id"))
+    __table_args__ = (
+        UniqueConstraint("giveaway_id", "user_id"),
+        Index("ix_points_accounts_partner", partner_id, unique=True, sqlite_where=partner_id.is_not(None)),
+    )
 
 
 class ShopAccount(Base):
@@ -408,6 +414,7 @@ class ShopAccount(Base):
     claimed_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
     receipt: Mapped[str | None] = mapped_column(String(80), unique=True)
     __table_args__ = (
+        Index("ix_shop_accounts_redemptions", claimed_at, user_id, sqlite_where=claimed_at.is_not(None)),
         Index(
             "ix_shop_accounts_available",
             id,

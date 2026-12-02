@@ -95,8 +95,8 @@ async def seat(s, table, uid, name):
 async def open_table(chat, msg, kind, stake, uid, name):
     if kind != BULL_KIND:
         raise RuleError("目前仅支持斗牛。")
-    if stake not in (1, 2):
-        raise RuleError("每局可押 1 或 2 分。")
+    if type(stake) is not int or not 1 <= stake <= 20:
+        raise RuleError("每局可押 1～20 整数积分。")
     async with write() as s:
         if not await s.get(PointsGroup, chat):
             raise RuleError("本群尚未开启积分。")

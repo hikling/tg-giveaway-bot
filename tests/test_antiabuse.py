@@ -164,5 +164,5 @@ async def test_gate_command_reports_the_current_policy(sessionmaker, new_giveawa
     await handler(message, SimpleNamespace(args=str(gid)), Mock())
 
     text = message.answers[-1]
-    assert "古诗词" in text
+    assert "诗词填空或歌词猜歌名" in text
     assert "1001" in text, text

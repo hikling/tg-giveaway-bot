@@ -64,6 +64,7 @@ _LIGHTWEIGHT_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("giveaway_posts", "pin_pending", "BOOLEAN NOT NULL DEFAULT 0"),
     ("giveaway_channel_posts", "unpin_pending", "BOOLEAN NOT NULL DEFAULT 0"),
     ("points_groups", "enabled_at", "DATETIME"),
+    ("points_accounts", "partner_id", "INTEGER REFERENCES points_accounts(id)"),
     ("join_gate_restrictions", "expires_at", "DATETIME"),
     ("join_gate_restrictions", "prompt_message_id", "BIGINT"),
     ("join_gate_restrictions", "join_message_id", "BIGINT"),
@@ -174,6 +175,14 @@ async def _apply_lightweight_migrations(conn) -> None:
         "CREATE INDEX IF NOT EXISTS ix_points_wallets_ranking ON points_wallets (units, user_id)"
     )
     await conn.exec_driver_sql(
+        "CREATE UNIQUE INDEX IF NOT EXISTS ix_points_accounts_partner ON points_accounts (partner_id) "
+        "WHERE partner_id IS NOT NULL"
+    )
+    await conn.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_points_red_packets_open_chat ON points_red_packets (chat_id) "
+        "WHERE closed IS NULL"
+    )
+    await conn.exec_driver_sql(
         "CREATE INDEX IF NOT EXISTS ix_winner_logs_unattempted ON winner_logs (giveaway_id, id) "
         "WHERE notified_at IS NULL AND replaced_at IS NULL"
     )
@@ -188,11 +197,30 @@ async def _apply_lightweight_migrations(conn) -> None:
     await conn.exec_driver_sql(
         "CREATE INDEX IF NOT EXISTS ix_join_gate_restrictions_expires_at ON join_gate_restrictions (expires_at)"
     )
-    # 迁移旧版保存在 points_accounts 中用于积分兑换（giveaway_id IS NULL）的账户到独立兑换表。
     await conn.exec_driver_sql(
-        "INSERT OR IGNORE INTO shop_accounts (code, user_id, claimed_at, receipt) "
-        "SELECT code, user_id, claimed_at, receipt FROM points_accounts WHERE giveaway_id IS NULL"
+        "CREATE INDEX IF NOT EXISTS ix_shop_accounts_redemptions ON shop_accounts (claimed_at, user_id) "
+        "WHERE claimed_at IS NOT NULL"
     )
+    # Keep an existing claim when both versions contain the same account.
+    # A different account with the same receipt is a constraint failure; the
+    # transaction must roll back instead of dropping either user's history.
+    await conn.exec_driver_sql(
+        "INSERT INTO shop_accounts (code, user_id, claimed_at, receipt) "
+        "SELECT code, user_id, claimed_at, receipt FROM points_accounts WHERE giveaway_id IS NULL "
+        "ON CONFLICT(code) DO UPDATE SET user_id=excluded.user_id, "
+        "claimed_at=excluded.claimed_at, receipt=excluded.receipt "
+        "WHERE shop_accounts.user_id IS NULL AND shop_accounts.claimed_at IS NULL "
+        "AND shop_accounts.receipt IS NULL"
+    )
+    conflict = await conn.exec_driver_sql(
+        "SELECT 1 FROM points_accounts p JOIN shop_accounts s ON s.code = p.code "
+        "WHERE p.giveaway_id IS NULL AND "
+        "(p.user_id IS NOT NULL OR p.claimed_at IS NOT NULL OR p.receipt IS NOT NULL) AND "
+        "(s.user_id IS NOT p.user_id OR s.claimed_at IS NOT p.claimed_at OR s.receipt IS NOT p.receipt) "
+        "LIMIT 1"
+    )
+    if conflict.first():
+        raise RuntimeError("兑换库存迁移发现同一账户有冲突的领取记录，请核对数据库后重试。")
     await conn.exec_driver_sql("DELETE FROM points_accounts WHERE giveaway_id IS NULL")
 
 

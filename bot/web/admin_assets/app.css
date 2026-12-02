@@ -193,6 +193,9 @@ html[data-theme="dark"] .icon-moon { display: none; }
 }
 .navigation button svg { width: 16px; height: 16px; flex: 0 0 auto; }
 .navigation button { min-height: 44px; }
+@media (min-width: 640px) {
+    .navigation { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+}
 @media (max-width: 360px) {
     .navigation button svg { display: none; }
 }

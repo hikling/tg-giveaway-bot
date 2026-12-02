@@ -47,7 +47,7 @@ class GiveawayDraftInput(BaseModel):
     groups: str = Field(default="", max_length=4096)
     publish_to_channels: bool = True
     condition: str = Field(min_length=1, max_length=120)
-    prize_mode: Literal["none", "unique"]
+    prize_mode: Literal["unique"] = "unique"
     guarantee_codes: str = Field(default="", max_length=65_536)
     tiers: list[TierInput] = Field(min_length=1, max_length=40)
 
@@ -99,18 +99,17 @@ async def _prepare(request: web.Request, draft: GiveawayDraftInput) -> PreparedD
     inventory = []
     unique_codes: set[str] = set()
     for tier in draft.tiers:
-        codes = [] if draft.prize_mode == "none" else parse_input(tier.codes, draft.prize_mode)
+        codes = parse_input(tier.codes, "unique")
         try:
             validate_prize_content(codes)
         except AdminError as exc:
             raise AdminError(f"「{tier.name}」：{exc}") from exc
-        if draft.prize_mode == "unique":
-            if unique_codes.intersection(codes):
-                raise AdminError(f"「{tier.name}」与其他奖项有重复的独立码，请核对。")
-            unique_codes.update(codes)
+        if unique_codes.intersection(codes):
+            raise AdminError(f"「{tier.name}」与其他奖项有重复的独立码，请核对。")
+        unique_codes.update(codes)
         inventory.append((tier.name, codes))
     guarantee = parse_input(draft.guarantee_codes, "unique")
-    if guarantee and (draft.prize_mode != "unique" or unique_codes.intersection(guarantee)):
+    if unique_codes.intersection(guarantee):
         raise AdminError("保底账户需单独录入一人一码抽奖，不能与普通奖品重复。")
     if any(len(code) > 2000 for code in guarantee):
         raise AdminError("每个保底账户最多 2000 字。")

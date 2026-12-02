@@ -18,9 +18,10 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
-    bot_token: str = Field(..., min_length=10)
+    bot_token: str = Field(..., min_length=10, repr=False)
     admin_ids: Annotated[list[int], NoDecode] = Field(default_factory=list)
 
     webhook_base_url: str = ""
@@ -32,7 +33,7 @@ class Settings(BaseSettings):
     # long-polling deployment died at import time with a pydantic
     # ValidationError demanding a webhook secret it had no use for.  It is now
     # enforced only in webhook mode (see the model validator below).
-    webhook_secret: str = ""
+    webhook_secret: str = Field(default="", repr=False)
 
     default_lang: Literal["zh"] = "zh"
     tz: str = "Asia/Shanghai"

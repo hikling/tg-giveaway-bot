@@ -15,7 +15,7 @@ from bot.services.scheduler import GiveawayScheduler
 
 ADMIN = User(id=70801, is_bot=False, first_name="管理员")
 MEMBER = User(id=70802, is_bot=False, first_name="群友")
-GROUP_A = -1002801
+GROUP_A = -1003511277189
 GROUP_B = -1002802
 DISABLED_GROUP = -1002803
 
@@ -77,7 +77,7 @@ async def test_targeted_points7d_grants_only_requested_user_once(sessionmaker, s
         ]
 
 
-async def test_points7d_defaults_to_all_enabled_groups_and_deduplicates_members(sessionmaker, send_points7d):
+async def test_points7d_counts_only_the_service_group(sessionmaker, send_points7d):
     now = datetime.now(UTC)
     async with points.write() as session:
         session.add_all([
@@ -94,15 +94,15 @@ async def test_points7d_defaults_to_all_enabled_groups_and_deduplicates_members(
         await ban_user(session, 104)
 
     reply = await send_points7d("/points7d", 1, group_id=DISABLED_GROUP)
-    assert "3 位成员" in reply and "1 分" in reply
+    assert "2 位成员" in reply and "1 分" in reply
     await send_points7d("/points7d", 1, group_id=DISABLED_GROUP)
     reply = await send_points7d("/points7d 2.5", 2, group_id=GROUP_B)
-    assert "3 位成员" in reply and "2.5 分" in reply
+    assert "2 位成员" in reply and "2.5 分" in reply
     await send_points7d(f"/points7d 1 {GROUP_A}", 3)
 
     async with sessionmaker() as session:
         balances = {uid: await points.balance(session, uid) for uid in range(101, 108)}
-        assert balances == {101: 45, 102: 45, 103: 35, 104: 0, 105: 0, 106: 0, 107: 0}
+        assert balances == {101: 45, 102: 45, 103: 0, 104: 0, 105: 0, 106: 0, 107: 0}
 
 
 async def test_points7d_replay_keeps_original_recipients_even_after_activity_changes(sessionmaker, send_points7d):

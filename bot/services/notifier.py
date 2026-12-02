@@ -36,8 +36,9 @@ from bot.db.repo import (
 )
 from bot.i18n import t
 from bot.prize_policy import CLAIM_WINDOW, SELF_SERVICE_MODES
+from bot.service_scope import OutsideServiceChat
 from bot.services.giveaway_pins import record_channel_post
-from bot.services.points import write
+from bot.services.points import guarantee_terms, write
 from bot.services.prize import claim_deadline_notice, claim_window_notice
 from bot.settings import get_settings
 from bot.utils.esc import user_mention
@@ -165,6 +166,10 @@ async def _publish_announcements(bot: Bot, gid: int) -> None:
                     sent = await bot.send_message(row.chat_id, row.body)
                 else:
                     raise
+        except OutsideServiceChat:
+            async with get_sessionmaker().begin() as session:
+                await session.execute(delete(GiveawayAnnouncement).where(GiveawayAnnouncement.id == row.id))
+            continue
         except (TelegramAPIError, TimeoutError, OSError) as exc:
             delay = max(60, exc.retry_after) if isinstance(exc, TelegramRetryAfter) else 60
             async with get_sessionmaker().begin() as session:
@@ -387,7 +392,7 @@ async def notify_guarantees(bot: Bot):
             continue
         try:
             await _send_with_retry(bot, uid,
-                f"🎁 抽奖 #{gid} 已开奖，你的保底账户可以领取了。\n"
+                f"🎁 抽奖 #{gid} 已开奖，你的 {guarantee_terms(item)[1]} 个保底账户可以领取了。\n"
                 + claim_deadline_notice(item.deadline) + f"\n也可以发送 /claim {gid} 一次领取本场奖品。",
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
                     text="🎁 领取本场奖品", callback_data=ClaimCb(giveaway_id=gid, tier_index=-1).pack()

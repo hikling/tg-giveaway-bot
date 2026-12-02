@@ -14,7 +14,7 @@ from bot.callbacks.factories import PoetryCb
 from bot.db import base
 from bot.db.models import Giveaway, GiveawayStatus, PoetryAttempt
 from bot.db.repo import add_participant, count_participants, list_winners
-from bot.poetry import POEMS
+from bot.poetry import QUESTIONS
 from bot.services import giveaway as giveaways
 from bot.services import poetry, prize
 from bot.services.channels import missing_channels, parse_requirements, validate_channels
@@ -206,7 +206,7 @@ async def test_count_draw_publishes_even_if_callback_reply_fails(sessionmaker, n
     challenge, _ = await begin(bot, gid)
     query = cq(bot)
     query.answer.side_effect = RuntimeError("回调已过期")
-    index = challenge.options.index(POEMS[challenge.question_id].answer)
+    index = challenge.options.index(QUESTIONS[challenge.question_id].answer)
     with pytest.raises(RuntimeError):
         await handler("on_poetry")(
             query, PoetryCb(giveaway_id=gid, nonce=challenge.nonce, choice=index)
@@ -471,10 +471,11 @@ async def test_creator_sets_channel_group_and_count_condition_then_publishes(ses
     await handlers["step_duration"](message("满100人"), state)
     data = await state.get_data()
     assert data["draw_mode"] == "count" and data["target_participants"] == 100
-    confirm = message("0")
-    await handlers["step_prizemode"](confirm, state)
+    await handlers["step_codes"](message("unique-code"), state)
+    confirm = message("/confirm")
+    await handlers["step_codes"](confirm, state, command=CommandObject(command="confirm"))
     summary = confirm.answer.await_args.args[0]
-    assert "必加群组" in summary and "满 100 人" in summary and "9999" not in summary
+    assert "必加群组" in summary and "满 100 人" in summary and "9999-01-01" not in summary
     scheduler = SimpleNamespace(schedule=Mock())
     await handlers["step_confirm"](
         message("/publish"), state, bot, scheduler, command=CommandObject(command="publish")

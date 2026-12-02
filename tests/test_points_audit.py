@@ -54,17 +54,17 @@ async def test_daily_cache_eviction_rechecks_durable_receipt(sessionmaker, monke
         await points.check_in(-5, uid, today)
     await points.check_in(-5, 101, today + timedelta(days=1))
     async with sessionmaker() as s:
-        assert await points.balance(s, 101) == 20
-        assert await points.balance(s, 102) == 10
+        assert await points.balance(s, 101) == 10
+        assert await points.balance(s, 102) == 5
 
 
 async def test_shop_and_guarantee_compete_for_one_balance(sessionmaker, new_giveaway):
     gid = await new_giveaway(prize_mode="unique")
     uid = 71
     async with points.write() as s:
-        await points.change(s, uid, points.PRICE, "fund", "测试")
+        await points.change(s, uid, points.GUARANTEE_PRICE, "fund", "测试")
         await points.load_stock(s, None, ["shop"])
-        await points.load_stock(s, gid, ["guarantee"])
+        await points.load_stock(s, gid, ["guarantee", "second"])
 
     async def guarantee():
         async with points.write() as s:
@@ -73,7 +73,6 @@ async def test_shop_and_guarantee_compete_for_one_balance(sessionmaker, new_give
     outcomes = await asyncio.gather(points.redeem(uid, 1), guarantee(), return_exceptions=True)
     assert sum(isinstance(result, points.RuleError) for result in outcomes) == 1
     async with sessionmaker() as s:
-        assert await points.balance(s, uid) == 0
         guarantee_assigned = (
             await s.scalars(select(PointsAccount).where(PointsAccount.user_id == uid))
         ).all()
@@ -82,23 +81,24 @@ async def test_shop_and_guarantee_compete_for_one_balance(sessionmaker, new_give
         ).all()
         assert len(guarantee_assigned) + len(shop_assigned) == 1
         debits = (await s.scalars(select(PointsEntry.units).where(PointsEntry.units < 0))).all()
-        assert debits == [-points.PRICE]
+        assert debits == [-points.GUARANTEE_PRICE if guarantee_assigned else -points.PRICE]
+        assert await points.balance(s, uid) == points.GUARANTEE_PRICE + sum(debits)
 
 
 async def test_concurrent_expiry_batches_refund_once(sessionmaker, new_giveaway, monkeypatch):
     monkeypatch.setattr(points, "EXPIRY_BATCH_SIZE", 2)
     gid = await new_giveaway(prize_mode="unique")
     async with points.write() as s:
-        await points.load_stock(s, gid, [str(i) for i in range(5)])
+        await points.load_stock(s, gid, [str(i) for i in range(10)])
         for uid in range(1, 6):
-            await points.change(s, uid, points.PRICE, f"fund:{uid}", "测试")
+            await points.change(s, uid, points.GUARANTEE_PRICE, f"fund:{uid}", "测试")
             await points.reserve(s, gid, uid)
             item = await points.reservation(s, gid, uid)
             item.deadline = datetime.now(UTC) - timedelta(seconds=1)
     await asyncio.gather(points.expire_reservations(), points.expire_reservations())
     async with sessionmaker() as s:
-        assert len((await s.scalars(points.available(gid))).all()) == 5
-        assert [await points.balance(s, uid) for uid in range(1, 6)] == [points.PRICE] * 5
+        assert len((await s.scalars(points.available(gid))).all()) == 10
+        assert [await points.balance(s, uid) for uid in range(1, 6)] == [points.GUARANTEE_PRICE] * 5
 
 
 async def test_shop_and_giveaway_pools_are_independent_and_dedup_internally(
@@ -136,6 +136,7 @@ async def test_init_db_migrates_legacy_shop_rows_from_points_accounts(sessionmak
     from sqlalchemy import text
 
     async with get_engine().begin() as conn:
+        await conn.execute(text("INSERT INTO shop_accounts (code) VALUES ('legacy-claimed')"))
         await conn.execute(
             text(
                 "INSERT INTO points_accounts (code, giveaway_id, user_id, claimed_at, receipt) "
@@ -150,3 +151,34 @@ async def test_init_db_migrates_legacy_shop_rows_from_points_accounts(sessionmak
         assert set(migrated) == {"legacy-idle", "legacy-claimed"}
         assert migrated["legacy-claimed"].user_id == 707
         assert migrated["legacy-claimed"].receipt == "shop:707:5"
+
+
+async def test_migration_preserves_conflicting_claim_histories(sessionmaker):
+    from bot.db.base import _apply_lightweight_migrations
+
+    when = datetime.now(UTC)
+    async with sessionmaker.begin() as s:
+        s.add_all([PointsAccount(code="overlap", user_id=21, claimed_at=when, receipt="shop:21:1"),
+                   ShopAccount(code="overlap", user_id=22, claimed_at=when, receipt="shop:22:1")])
+    with pytest.raises(RuntimeError, match="冲突"):
+        async with get_engine().begin() as conn:
+            await _apply_lightweight_migrations(conn)
+    async with sessionmaker() as s:
+        assert (await s.scalar(select(ShopAccount))).user_id == 22
+        assert (await s.scalar(select(PointsAccount))).user_id == 21
+
+
+async def test_partially_recorded_accounts_stay_out_of_available_stock(sessionmaker, new_giveaway):
+    gid = await new_giveaway(prize_mode="unique")
+    async with points.write() as session:
+        session.add_all([
+            ShopAccount(code="old-shop", receipt="shop:81:9"),
+            PointsAccount(code="old-bonus", giveaway_id=gid, receipt="reserve:legacy"),
+        ])
+        await points.load_stock(session, gid, ["fresh-a", "fresh-b"])
+        await points.load_stock(session, None, ["fresh-shop"])
+        await points.change(session, 81, 500, "opening:81", "测试")
+    async with points.write() as session:
+        await points.reserve(session, gid, 81)
+        assert (await points.reservation(session, gid, 81)).code == "fresh-a"
+    assert await points.redeem(81, 10) == "fresh-shop"

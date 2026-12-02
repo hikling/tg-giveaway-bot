@@ -24,7 +24,7 @@
                     </span>
                     <div class="brand-copy">
                         <h1>抽奖管理</h1>
-                        <span class="brand-sub" id="tz-badge">古诗词防脚本抽奖</span>
+                        <span class="brand-sub" id="tz-badge">答题验证抽奖</span>
                     </div>
                 </div>
                 <button type="button" id="theme-toggle" class="icon-button" aria-label="切换深浅色主题" title="切换深浅色主题">
@@ -54,6 +54,12 @@
                         <path d="M3 7v10l9 4 9-4V7M12 11v10"></path>
                     </svg>
                     <span>兑换奖池</span>
+                </button>
+                <button type="button" data-page="points-ranking" aria-pressed="false">
+                    <span>积分排行</span>
+                </button>
+                <button type="button" data-page="redemptions" aria-pressed="false">
+                    <span>兑换日志</span>
                 </button>
                 <button type="button" data-page="access" aria-pressed="false">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -141,7 +147,7 @@
                 <div id="channels-field" class="field-group">
                     <div class="field-header">
                         <label for="create-channels">必加频道</label>
-                        <span class="hint">可填 1 个或多个（每行一处）</span>
+                        <span class="hint">服务频道 · -1003971742299</span>
                     </div>
                     <div id="channels-saved" class="saved-picks" hidden></div>
                     <textarea id="create-channels" name="channels" rows="2" placeholder="官方频道 | https://t.me/your_channel" aria-describedby="location-guide private-guide"></textarea>
@@ -158,10 +164,10 @@
                 <div id="groups-field" class="field-group">
                     <div class="field-header">
                         <label for="create-groups">必加群组</label>
-                        <span class="hint">可填 1 个或多个（每行一处）</span>
+                        <span class="hint">服务群组 · -1003511277189</span>
                     </div>
                     <div id="groups-saved" class="saved-picks" hidden></div>
-                    <textarea id="create-groups" name="groups" rows="2" placeholder="交流群 | https://t.me/your_group&#10;私有群 | https://t.me/+invite | -1001234567890" aria-describedby="location-guide private-guide"></textarea>
+                    <textarea id="create-groups" name="groups" rows="2" placeholder="交流群 | https://t.me/+邀请链接 | -1003511277189" aria-describedby="location-guide private-guide"></textarea>
                     <div class="parsed-chips" id="groups-preview"></div>
                 </div>
 
@@ -187,7 +193,7 @@
                                 <input id="builder-url" type="text" placeholder="https://t.me/... 或 @name">
                             </label>
                             <label>私有编号 <span class="tag-optional">私有链接必填</span>
-                                <input id="builder-chat-id" type="text" inputmode="text" placeholder="-1001234567890">
+                                <input id="builder-chat-id" type="text" inputmode="text" placeholder="填写上方服务频道或群组编号">
                             </label>
                         </div>
                         <div class="button-row">
@@ -287,16 +293,9 @@
 
                 <fieldset class="choice-fieldset">
                     <legend>发奖方式</legend>
-                    <div class="choice-grid two">
+                    <div class="choice-grid">
                         <label class="choice-card">
-                            <input type="radio" name="prize_mode" value="none" checked>
-                            <span class="choice-body">
-                                <strong>主办方联系</strong>
-                                <span class="hint">开奖后由主办方私信发奖</span>
-                            </span>
-                        </label>
-                        <label class="choice-card">
-                            <input type="radio" name="prize_mode" value="unique">
+                            <input type="radio" name="prize_mode" value="unique" checked>
                             <span class="choice-body">
                                 <strong>一人一码</strong>
                                 <span class="hint">一行一条，每人领取唯一内容</span>
@@ -306,13 +305,13 @@
                 </fieldset>
 
                 <div id="tier-list" class="tier-list"></div>
-                <label id="guarantee-field" hidden>积分保底账户（选填）
-                    <textarea name="guarantee_codes" maxlength="65536" rows="3" placeholder="每行一个账户，每个账户开放一个 20 积分保底名额"></textarea>
+                <label id="guarantee-field">积分保底账户（选填）
+                    <textarea name="guarantee_codes" maxlength="65536" rows="3" placeholder="每行一个账户，每两个账户开放一个 30 积分保底名额"></textarea>
                 </label>
 
                 <div class="button-row">
                     <button type="button" class="button secondary" id="add-tier">＋ 添加奖项</button>
-                    <button type="button" class="button quiet danger-text" id="reset-codes" hidden>清空全部奖品内容</button>
+                    <button type="button" class="button quiet danger-text" id="reset-codes">清空全部奖品内容</button>
                 </div>
             </section>
 

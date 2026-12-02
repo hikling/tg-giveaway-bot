@@ -22,6 +22,16 @@ def test_rate_limiter_window():
     assert lim.allow("1.2.3.4", now=61.0) is True
 
 
+def test_limiter_bounds_live_budgets_and_releases_expired_ones():
+    lim = IpRateLimiter(per_minute=1)
+    for idx in range(4096):
+        assert lim.allow(str(idx), now=10)
+    assert not lim.allow("new", now=11)
+    assert not lim.allow("0", now=12)
+    assert lim.allow("new", now=70)
+    assert list(lim._hits) == ["new"]
+
+
 def test_commit_reveal():
     seed, commit = make_commit()
     assert reveal_ok(seed, commit)

@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import secrets
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 
 
@@ -26,20 +27,25 @@ class IpRateLimiter:
     """
 
     per_minute: int = 10
-    _hits: dict[str, list[float]] = field(default_factory=dict)
+    _hits: OrderedDict[str, list[float]] = field(default_factory=OrderedDict)
 
     def allow(self, ip: str, now: float | None = None) -> bool:
         if self.per_minute <= 0:
             return True
         now = time.monotonic() if now is None else now
+        # Entries are ordered by their last accepted request. Expire idle
+        # addresses without scanning or discarding anyone's active budget.
+        while self._hits and next(iter(self._hits.values()))[-1] <= now - 60:
+            self._hits.popitem(last=False)
+        if ip not in self._hits and len(self._hits) >= 4096:
+            return False
         window = [t for t in self._hits.get(ip, []) if now - t < 60.0]
         if len(window) >= self.per_minute:
             self._hits[ip] = window
             return False
         window.append(now)
         self._hits[ip] = window
-        if len(self._hits) > 4096:  # bound memory on a busy box
-            self._hits = {k: v for k, v in self._hits.items() if v}
+        self._hits.move_to_end(ip)
         return True
 
 

@@ -66,6 +66,21 @@ async def transfer_bot(sessionmaker):
 
 
 @pytest.mark.parametrize("role", ["administrator", "creator"])
+async def test_reply_deduction_requires_group_admin_and_only_debits_once(sessionmaker, transfer_bot, role):
+    await transfer_bot(text="转账 5", message_id=10)
+    for text, actor in (("扣除 1", "member"), ("扣除 6", role), ("扣除 -1", role)):
+        await transfer_bot(text=text, role=actor, message_id=11)
+    calls = await transfer_bot(text="扣除 2.5 积分", role=role, message_id=12)
+    assert any(isinstance(m, SendMessage) and "剩余 2.5 分" in m.text for m in calls)
+    await transfer_bot(text="扣除 2.5 积分", role=role, message_id=12, update_id=2)
+    async with sessionmaker() as session:
+        assert await points.balance(session, _ADMIN.id) == 50
+        assert await points.balance(session, _RECIPIENT.id) == 25
+        entry = await session.get(PointsEntry, f"deduct:{_GROUP.id}:12")
+        assert entry.units == -25 and str(_ADMIN.id) in entry.reason
+
+
+@pytest.mark.parametrize("role", ["administrator", "creator"])
 async def test_group_admin_transfer_only_once_and_sends_persistent_notices(sessionmaker, transfer_bot, role):
     calls = await transfer_bot(role=role)
     assert any(isinstance(call, GetChatMember) and call.user_id == _ADMIN.id for call in calls)

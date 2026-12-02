@@ -98,6 +98,56 @@ async def test_enabled_mini_app_serves_page_and_assets(mini_app):
         assert sha256(content).hexdigest()[:16] == version[1]
 
 
+async def test_admin_rank_is_shared_for_five_minutes_and_survives_lookup_failure(mini_app, monkeypatch):
+    from bot.web import admin_points
+
+    client, _, _ = mini_app
+    path = "/admin/api/points-ranking"
+    timer = [100.0]
+    monkeypatch.setattr(admin_points, "monotonic", lambda: timer[0])
+    lookup = AsyncMock(side_effect=[[(12, "小明", 125)], [(12, "小明", 120)], points.RuleError("稍后重试")])
+    monkeypatch.setattr(admin_points.points_ranking, "top_members", lookup)
+    assert (await client.get(path)).status == 401
+    assert (await client.get(path, headers=admin_headers(NON_ADMIN_ID))).status == 403
+    results = await asyncio.gather(*(client.get(path, headers=admin_headers()) for _ in range(3)))
+    for response in results:
+        assert (await response.json())["items"] == [{"user_id": "12", "name": "小明", "balance": "12.5"}]
+    timer[0] += 299
+    await client.get(path, headers=admin_headers())
+    assert lookup.await_count == 1
+    timer[0] += 1
+    refreshed = await (await client.get(path, headers=admin_headers())).json()
+    assert refreshed["items"][0]["balance"] == "12" and not refreshed["stale"]
+    timer[0] += 300
+    cached = await (await client.get(path, headers=admin_headers())).json()
+    assert cached == {**refreshed, "stale": True} and lookup.await_count == 3
+
+
+async def test_redemption_log_groups_only_todays_completed_shop_claims(mini_app, sessionmaker):
+    from bot.db.models import ShopAccount
+
+    client, _, _ = mini_app
+    path = "/admin/api/redemptions"
+    assert (await client.get(path)).status == 401
+    assert (await client.get(path, headers=admin_headers(NON_ADMIN_ID))).status == 403
+    assert (await client.get(path + "?page=0", headers=admin_headers())).status == 400
+    start = points.day_start(datetime.now(UTC))
+    async with sessionmaker.begin() as session:
+        await ensure_user(session, 41, "tester")
+        times = [(41, start), (41, start + timedelta(minutes=1)), (41, start - timedelta(seconds=1)),
+                 (41, start + timedelta(days=1)), (None, None)]
+        times.extend((i, start) for i in range(101, 131))
+        session.add_all(ShopAccount(code=f"secret-item-{i}", user_id=uid, claimed_at=t)
+                        for i, (uid, t) in enumerate(times))
+    first = await (await client.get(path, headers=admin_headers())).json()
+    assert first["date"] == start.date().isoformat() and first["total"] == 32 and first["users"] == 31
+    assert first["items"][0] == {"user_id": "41", "username": "tester", "count": 2, "times": ["00:01:00", "00:00:00"]}
+    assert len(first["items"]) == 30 and "secret-item" not in str(first)
+    second = await (await client.get(path + "?page=2", headers=admin_headers())).json()
+    assert second["page"] == second["pages"] == 2
+    assert [row["user_id"] for row in second["items"]] == ["130"]
+
+
 async def test_disabled_mini_app_preserves_health_route():
     app = web.Application()
     app["settings"] = Settings(_env_file=None, bot_token=BOT_TOKEN, mini_app_base_url="")
@@ -483,7 +533,7 @@ async def test_channel_membership_without_channel_publish_and_separate_pin_retry
     draft = {
         "title": "群内抽奖", "channels": "官方频道 | https://t.me/news",
         "groups": "交流群 | https://t.me/+invite | -100222", "publish_to_channels": False,
-        "condition": "2h", "prize_mode": "none", "tiers": [{"name": "奖品", "count": 1}],
+        "condition": "2h", "prize_mode": "unique", "tiers": [{"name": "奖品", "count": 1}],
     }
     member = bot.get_chat_member
 
@@ -764,19 +814,21 @@ async def test_new_giveaway_rejects_shared_text_and_escapes_preview(mini_app):
     }
     for path, payload in [
         ("/create/preview", draft),
+        ("/create/preview", {**draft, "prize_mode": "none"}),
+        ("/create", {**draft, "prize_mode": "none", "request_id": str(uuid4())}),
         ("/create", {**draft, "request_id": str(uuid4())}),
     ]:
         response = await client.post("/admin/api" + path, headers=headers, json=payload)
         assert response.status == 400
 
     response = await client.post(
-        "/admin/api/create/preview", headers=headers, json={**draft, "prize_mode": "none"}
+        "/admin/api/create/preview", headers=headers, json={**draft, "prize_mode": "unique"}
     )
     assert response.status == 200
     preview = (await response.json())["post_preview"]
     assert "&lt;img src=x onerror=alert(1)&gt;" in preview
     assert "<img" not in preview
-    assert "主办方联系发奖" in preview
+    assert "一人一码" in preview and "主办方联系发奖" not in preview
 
 
 async def test_locations_endpoint_single_or_multi_and_canceled_stock_guard(
@@ -814,7 +866,7 @@ async def test_locations_endpoint_single_or_multi_and_canceled_stock_guard(
             "channels": "单频道 | https://t.me/news",
             "groups": "",
             "condition": "1h",
-            "prize_mode": "none",
+            "prize_mode": "unique",
             "tiers": [{"name": "一等奖", "count": 1}],
         },
     )
@@ -830,7 +882,7 @@ async def test_locations_endpoint_single_or_multi_and_canceled_stock_guard(
             "channels": "",
             "groups": "单群 | https://t.me/+invite | -100222",
             "condition": "1h",
-            "prize_mode": "none",
+            "prize_mode": "unique",
             "tiers": [{"name": "一等奖", "count": 1}],
         },
     )
@@ -858,7 +910,7 @@ async def test_locations_endpoint_single_or_multi_and_canceled_stock_guard(
             "channels": "频道A | https://t.me/news\n频道B | https://t.me/ch2",
             "groups": "群A | https://t.me/+inv1 | -100222\n群B | https://t.me/+inv2 | -100333",
             "condition": "1h",
-            "prize_mode": "none",
+            "prize_mode": "unique",
             "tiers": [{"name": "一等奖", "count": 1}],
         },
     )

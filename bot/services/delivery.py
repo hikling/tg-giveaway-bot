@@ -20,7 +20,11 @@ from bot.services import points, prize
 class ClaimOffer:
     creator_id: int
     tiers: list[str]
-    has_guarantee: bool
+    guarantee_price: int
+
+    @property
+    def has_guarantee(self) -> bool:
+        return self.guarantee_price > 0
 
 
 async def claim_offer(s: AsyncSession, gid: int, uid: int, tier_index: int | None) -> ClaimOffer:
@@ -58,7 +62,7 @@ async def claim_offer(s: AsyncSession, gid: int, uid: int, tier_index: int | Non
         if not awards[name].claimed and awards[name].drawn_at <= now < awards[name].deadline
     ]
     if has_guarantee or open_tiers:
-        return ClaimOffer(gw.creator_id, open_tiers, has_guarantee)
+        return ClaimOffer(gw.creator_id, open_tiers, points.guarantee_terms(bonus)[0] if has_guarantee else 0)
     if any(awards[name].claimed for name in held) or (bonus and bonus.claimed_at):
         raise points.RuleError(t("prize.already"))
     if held or (bonus and bonus.deadline):

@@ -27,11 +27,20 @@ async def test_cross_group_daily_credit(sessionmaker):
     await asyncio.gather(*(points.check_in(-1 - i % 2, 33, when) for i in range(8)))
     assert await points.check_in(-3, 33, when + timedelta(minutes=1)) is None
     async with sessionmaker() as s:
-        assert await points.balance(s, 33) == 10
+        assert await points.balance(s, 33) == 5
     result = await points.check_in(-1, 33, when + timedelta(minutes=1))
-    assert result == (True, 20)
+    assert result == (True, 10)
     async with sessionmaker() as s:
-        assert await points.balance(s, 33) == 20
+        assert await points.balance(s, 33) == 10
+
+
+async def test_existing_one_point_checkin_stays_credited_until_next_beijing_day(sessionmaker):
+    when = datetime(2026, 12, 1, 15, 59, tzinfo=UTC)
+    async with points.write() as session:
+        session.add(PointsGroup(chat_id=-1, enabled_at=when))
+        await points.change(session, 19, 10, points.speech_key(19, when), "每日签到", created_at=when)
+    assert await points.check_in(-1, 19, when) == (False, 10)
+    assert await points.check_in(-1, 19, when + timedelta(minutes=1)) == (True, 15)
 
 
 async def test_shop_receipt_concurrency_and_daily_cap(sessionmaker, monkeypatch):
@@ -64,8 +73,8 @@ async def test_shop_receipt_concurrency_and_daily_cap(sessionmaker, monkeypatch)
 async def test_race_for_last_shop_account(sessionmaker):
     async with points.write() as s:
         await points.load_stock(s, None, ["one"])
-        await fund(s, 1)
-        await fund(s, 2)
+        await fund(s, 1, 300)
+        await fund(s, 2, 300)
     results = await asyncio.gather(points.redeem(1, 1), points.redeem(2, 1), return_exceptions=True)
     assert results.count("one") == 1
     async with sessionmaker() as s:
@@ -88,9 +97,9 @@ async def test_paid_full_flow(bot, sessionmaker, new_giveaway, win):
         prize_tiers=[{"name": "普通", "count": int(win)}],
     )
     async with points.write() as s:
-        await fund(s, 1001)
-        await points.load_stock(s, gid, ["bonus"])
-    assert await prize.add_codes(gid, "普通", ["regular", "bonus"]) == 1
+        await fund(s, 1001, points.GUARANTEE_PRICE)
+        await points.load_stock(s, gid, ["bonus-A", "bonus-B"])
+    assert await prize.add_codes(gid, "普通", ["regular", "bonus-A"]) == 1
     first, second = await asyncio.gather(*(start_paid(sessionmaker, bot, gid) for _ in range(2)))
     assert first.nonce == second.nonce
     assert not await points.claim_bundle(gid, 1001)
@@ -99,7 +108,7 @@ async def test_paid_full_flow(bot, sessionmaker, new_giveaway, win):
     assert any("保底账户可以领取" in msg for msg in bot.texts())
     assert not await points.claim_bundle(gid, 1002)
     receipts = await asyncio.gather(*(points.claim_bundle(gid, 1001) for _ in range(3)))
-    assert all("bonus" in r and ("regular" in r) == win for r in receipts)
+    assert all("bonus-A" in r and "bonus-B" in r and ("regular" in r) == win for r in receipts)
     async with sessionmaker() as s:
         assert await points.balance(s, 1001) == 0
         assert (await points.reservation(s, gid, 1001)).claimed_at
@@ -109,8 +118,8 @@ async def test_paid_full_flow(bot, sessionmaker, new_giveaway, win):
 async def test_full_refund_once(bot, sessionmaker, new_giveaway, ending):
     gid = await new_giveaway(prize_mode="unique", draw_mode="count", target_participants=1)
     async with points.write() as s:
-        await fund(s, 1001)
-        await points.load_stock(s, gid, ["bonus"])
+        await fund(s, 1001, points.GUARANTEE_PRICE)
+        await points.load_stock(s, gid, ["bonus-A", "bonus-B"])
     first = await start_paid(sessionmaker, bot, gid)
     if ending == "cancel":
         await giveaway.cancel(gid)
@@ -138,20 +147,20 @@ async def test_full_refund_once(bot, sessionmaker, new_giveaway, ending):
             await poetry.expire_due_questions(bot)
     assert not await points.claim_bundle(gid, 1001)
     async with sessionmaker() as s:
-        assert await points.balance(s, 1001) == 200
+        assert await points.balance(s, 1001) == points.GUARANTEE_PRICE
         assert not await points.reservation(s, gid, 1001)
         assert await s.scalar(points.available(gid))
 
 
-async def game_setup(n):
+async def game_setup(n, units=200):
     async with points.write() as s:
         s.add_all([PointsGroup(chat_id=-1), PointsGroup(chat_id=-2)])
         for i in range(n):
-            await fund(s, i + 1, 200)
+            await fund(s, i + 1, units)
 
 
 async def test_one_global_table_and_full_settlement(sessionmaker):
-    await game_setup(9)
+    await game_setup(9, 300)
     gid = await cards.open_table(-1, 8, "牛牛", 2, 1, "<玩家>")
     with pytest.raises(points.RuleError):
         await cards.open_table(-2, 88, "牛牛", 1, 9, "x")
@@ -165,7 +174,20 @@ async def test_one_global_table_and_full_settlement(sessionmaker):
         table = await s.get(CardTable, gid)
         assert not table.active and "抽水 1.6" in table.result and "净赢 12.4" in table.result
         assert "<玩家>" not in table.result
-        assert sum([await points.balance(s, i) for i in range(1, 10)]) == 9 * 200 - 16
+        assert sum([await points.balance(s, i) for i in range(1, 10)]) == 9 * 300 - 16
+
+
+async def test_twenty_point_table_rejects_over_limit_and_settles_at_existing_fee(sessionmaker):
+    await game_setup(8, 200)
+    for invalid in (0, 21, 2.5):
+        with pytest.raises(points.RuleError):
+            await cards.open_table(-1, 8, "牛牛", invalid, 1, "玩家")
+    tid = await cards.open_table(-1, 8, "牛牛", 20, 1, "玩家")
+    await asyncio.gather(*(cards.join_table(-1, tid, uid, str(uid)) for uid in range(2, 9)))
+    async with sessionmaker() as session:
+        balances = [await points.balance(session, uid) for uid in range(1, 9)]
+        assert sorted(balances) == [0] * 7 + [1440]
+        assert "抽水 16" in (await session.get(CardTable, tid)).result
 
 
 @pytest.mark.parametrize(("seats", "restart"), [(1, False), (2, False), (2, True)])
@@ -208,7 +230,7 @@ async def test_dispatch_points_command_and_admin_report(sessionmaker):
     member = User(id=42, is_bot=False, first_name="乙")
     pre_only = User(id=43, is_bot=False, first_name="丙")
     banned_user = User(id=44, is_bot=False, first_name="丁")
-    group = Chat(id=-1001234, type="supergroup")
+    group = Chat(id=-1003511277189, type="supergroup")
     private = Chat(id=41, type="private")
     async with points.write() as s:
         await add_admin(s, user.id)
@@ -267,23 +289,24 @@ async def test_dispatch_points_command_and_admin_report(sessionmaker):
             assert await points.balance(s, user.id) == 0
             assert list(await s.scalars(select(GroupSpeech.user_id))) == [member.id]
 
-        # 只有发送纯文字「签到」才加 1 分并提示当前积分，15 秒后删除双方消息。
+        # 只有发送纯文字「签到」才加 0.5 分并提示当前积分，15 秒后删除双方消息。
         await feed(62, group, actor=member, text="签到")
         checkin_msg = bot.session.make_request.await_args.args[1].text
-        assert "签到完成" in checkin_msg and "1 分" in checkin_msg
+        assert "本次 +0.5 分" in checkin_msg and "当前可用积分：0.5 分" in checkin_msg
+        assert "避免机器人集体签到" in checkin_msg
         assert any(job.kwargs["message_id"] == 62 for job in scheduler._scheduler.get_jobs())
         await feed(63, group, actor=member, text="签到")
         repeat_checkin = bot.session.make_request.await_args.args[1].text
-        assert "已经签到过了" in repeat_checkin and "1 分" in repeat_checkin
+        assert "已经签到过了" in repeat_checkin and "0.5 分" in repeat_checkin
 
         # 给 7 天内开启积分后发言的人加自定义积分（排除未开启前发言和黑名单）。
         await feed(64, group, text="/points7d 2.5")
         award_notice = bot.session.make_request.await_args.args[1].text
         assert "1 位成员" in award_notice and "2.5 分" in award_notice
         await feed(202, group, actor=member, text="积分")
-        assert bot.session.make_request.await_args.args[1].text == "💰 当前可用积分：3.5 分"
+        assert bot.session.make_request.await_args.args[1].text == "💰 当前可用积分：3 分"
         async with sessionmaker() as s:
-            assert await points.balance(s, member.id) == 35
+            assert await points.balance(s, member.id) == 30
             assert await points.balance(s, pre_only.id) == 0
             assert await points.balance(s, banned_user.id) == 0
             assert await points.balance(s, user.id) == 0
@@ -297,13 +320,13 @@ async def test_dispatch_points_command_and_admin_report(sessionmaker):
 
         await feed(66, group, text="签到")
         await feed(7, group, text="/points")
-        assert "1 分" in bot.session.make_request.await_args.args[1].text
+        assert "0.5 分" in bot.session.make_request.await_args.args[1].text
         async with points.write() as s:
             await fund(s, user.id, 590)
         await feed(8, private, text="/baodi")
         assert (
             bot.session.make_request.await_args.args[1].text
-            == "🎁 当前积分够保底的玩家有 1 人，本场保底需准备 1 个账户。"
+            == "🎁 当前积分够保底的玩家有 1 人，本场保底需准备 2 个账户。"
         )
 
         # 关闭群积分会清除该群活跃发言记录，重开后不追溯历史。
@@ -379,11 +402,11 @@ def test_card_rankings_and_ties():
 async def test_failed_question_delivery_refunds_and_invalidates(bot, sessionmaker, new_giveaway):
     gid = await new_giveaway(prize_mode="unique")
     async with points.write() as s:
-        await fund(s, 1001)
-        await points.load_stock(s, gid, ["一"])
+        await fund(s, 1001, points.GUARANTEE_PRICE)
+        await points.load_stock(s, gid, ["一", "二"])
     bot.fail_for.add(1001)
     await handler("on_join")(cq(bot), GuaranteeCb(giveaway_id=gid))
     async with sessionmaker() as s:
-        assert await points.balance(s, 1001) == 200
+        assert await points.balance(s, 1001) == points.GUARANTEE_PRICE
         assert not await points.reservation(s, gid, 1001)
         assert not (await s.get(PoetryAttempt, (gid, 1001))).nonce

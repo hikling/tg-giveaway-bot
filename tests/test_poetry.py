@@ -14,7 +14,7 @@ from bot.db import base
 from bot.db.models import PoetryAttempt, PoetryRotation
 from bot.db.repo import ban_user, count_participants, set_user_lang
 from bot.handlers.participate import build_participate_router, question_message
-from bot.poetry import POEMS
+from bot.poetry import POEMS, QUESTIONS, SONGS
 from bot.services import giveaway as giveaways
 from bot.services import poetry
 
@@ -45,7 +45,7 @@ async def begin(bot, gid, uid=1001):
 
 
 async def choose(bot, challenge, *, correct, uid=1001):
-    answer = POEMS[challenge.question_id].answer
+    answer = QUESTIONS[challenge.question_id].answer
     index = next(i for i, value in enumerate(challenge.options) if (value == answer) == correct)
     query = cq(bot, uid)
     await handler("on_poetry")(
@@ -59,9 +59,13 @@ async def stored(sessionmaker, gid, uid=1001):
         return await session.get(PoetryAttempt, (gid, uid))
 
 
-def test_bank_has_twenty_five_unambiguous_two_character_questions():
-    assert len(POEMS) == 25
-    assert len({p.prompt for p in POEMS}) == 25
+def test_bank_has_fifteen_poems_and_ten_song_titles():
+    assert len(QUESTIONS) == 25
+    assert len({p.prompt for p in QUESTIONS}) == 25
+    assert len(POEMS) == 15 and len(SONGS) == 10
+    for song in SONGS:
+        assert song.answer not in song.prompt
+        assert len({song.answer, *song.distractors}) == 4
     for p in POEMS:
         assert p.prompt.count("□□") == 1
         assert len(p.answer) == 2
@@ -69,6 +73,29 @@ def test_bank_has_twenty_five_unambiguous_two_character_questions():
         assert len({p.answer, *p.distractors}) == 4
         assert p.title and p.author
         assert p.answer not in p.title
+
+
+async def test_new_song_and_pre_upgrade_poem_can_both_be_answered(sessionmaker, new_giveaway, bot, monkeypatch):
+    monkeypatch.setattr(poetry._rng, "choice", lambda pool: 15 if 15 in pool else pool[0])
+    gid = await new_giveaway()
+    song, _ = await begin(bot, gid)
+    body, keyboard = question_message(song)
+    assert "歌名" in body and "长亭外" in body and "送别" not in body
+    assert any(button.text.endswith("．送别") for row in keyboard.inline_keyboard for button in row)
+    await choose(bot, song, correct=True)
+    gid_old = await new_giveaway()
+    pending, _ = await begin(bot, gid_old)
+    async with sessionmaker.begin() as session:
+        row = await session.get(PoetryAttempt, (gid_old, 1001))
+        row.question_id = 15
+        row.options = ["来者", "行人", "故人", "归客"]
+    reopened, _ = await begin(bot, gid_old)
+    assert reopened.nonce == pending.nonce and reopened.expires_at == pending.expires_at
+    assert "登幽州台歌" in question_message(reopened)[0]
+    await handler("on_poetry")(cq(bot), PoetryCb(giveaway_id=gid_old, nonce=pending.nonce, choice=0))
+    async with sessionmaker() as session:
+        assert await count_participants(session, gid) == 1
+        assert await count_participants(session, gid_old) == 1
 
 
 async def test_bank_swap_replaces_inflight_question_without_charging_mistake(
@@ -91,7 +118,7 @@ async def test_bank_swap_replaces_inflight_question_without_charging_mistake(
     refreshed = await stored(sessionmaker, gid)
     assert refreshed.wrong_count == 0
     assert refreshed.nonce != challenge.nonce
-    assert POEMS[refreshed.question_id].answer in refreshed.options
+    assert QUESTIONS[refreshed.question_id].answer in refreshed.options
 
     # Also verify reopening via get_challenge transparently replaces stale options.
     async with sessionmaker() as session:
@@ -101,7 +128,7 @@ async def test_bank_swap_replaces_inflight_question_without_charging_mistake(
     replacement, _ = await begin(bot, gid)
     assert replacement is not None
     assert replacement.remaining == 5
-    assert POEMS[replacement.question_id].answer in replacement.options
+    assert QUESTIONS[replacement.question_id].answer in replacement.options
 
 
 async def test_correct_answer_enters_without_another_join(sessionmaker, new_giveaway, bot):
@@ -320,7 +347,7 @@ async def test_callbacks_do_not_expose_answer_and_fit_telegram_limit(
     _, keyboard = question_message(challenge)
     for button in sum(keyboard.inline_keyboard, []):
         assert len(button.callback_data.encode()) <= 64
-        assert POEMS[challenge.question_id].answer not in button.callback_data
+        assert QUESTIONS[challenge.question_id].answer not in button.callback_data
     assert len(PoetryCb(giveaway_id=2**63 - 1, nonce="a" * 24, choice=3).pack().encode()) <= 64
 
 
@@ -361,7 +388,7 @@ async def test_wrong_answer_updates_private_message(sessionmaker, new_giveaway, 
     query = cq(bot)
     query.message = SimpleNamespace(chat=SimpleNamespace(id=1001), edit_text=AsyncMock())
     wrong = next(
-        i for i, text in enumerate(challenge.options) if text != POEMS[challenge.question_id].answer
+        i for i, text in enumerate(challenge.options) if text != QUESTIONS[challenge.question_id].answer
     )
     await handler("on_poetry")(
         query, PoetryCb(giveaway_id=gid, nonce=challenge.nonce, choice=wrong)
@@ -385,8 +412,9 @@ async def test_wizard_automatically_enforces_poetry_without_optional_captcha_ste
     )
     state = FSMContext(storage=MemoryStorage(), key=StorageKey(bot_id=1, chat_id=1, user_id=1))
     message = SimpleNamespace(text="1h", from_user=SimpleNamespace(id=1), answer=AsyncMock())
+    await state.update_data(title="抽奖", prizes=[{"name": "奖", "count": 1}])
     await step(message, state)
-    assert await state.get_state() == GiveawayDraft.waiting_prizemode.state
+    assert await state.get_state() == GiveawayDraft.waiting_codes.state
     assert not hasattr(GiveawayDraft, "waiting_turnstile")
     assert Settings(_env_file=None, default_lang="en").default_lang == "zh"
     post = render(

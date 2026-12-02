@@ -76,6 +76,6 @@ async def test_concurrent_daily_speech_repeats_across_groups_reconcile(sessionma
     await asyncio.gather(*(speak(uid, group) for uid in range(1, users + 1) for group in (-1, -2, -1)))
     async with sessionmaker() as session:
         wallets = list(await session.scalars(select(PointsWallet.units)))
-        assert sorted(wallets) == [10] * users
+        assert sorted(wallets) == [5] * users
         assert await session.scalar(select(func.count()).select_from(PointsEntry)) == users
         assert await session.scalar(select(func.sum(PointsEntry.units))) == sum(wallets)
