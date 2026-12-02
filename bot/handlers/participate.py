@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
 from aiogram import Router
@@ -64,23 +66,24 @@ async def _eligible(cq: CallbackQuery, gid: int) -> bool:
         return False
     async with get_sessionmaker()() as session:
         gw = await get_giveaway(session, gid)
+        error = None
         if (
             gw is None
             or gw.status != GiveawayStatus.running
             or (gw.draw_mode != "count" and gw.end_at <= datetime.now(UTC))
         ):
-            await cq.answer(t("join.ended"), show_alert=True)
-            return False
-        if gw.publishing:
-            await cq.answer(t("join.publishing"), show_alert=True)
-            return False
-        if await is_blacklisted(session, uid):
-            await cq.answer(t("join.banned"), show_alert=True)
-            return False
-        if await has_participated(session, gid, uid):
-            await cq.answer(t("join.already"), show_alert=True)
-            return False
-        channels = [*(gw.required_channels or []), *(gw.required_groups or [])]
+            error = "join.ended"
+        elif gw.publishing:
+            error = "join.publishing"
+        elif await is_blacklisted(session, uid):
+            error = "join.banned"
+        elif await has_participated(session, gid, uid):
+            error = "join.already"
+        else:
+            channels = [*(gw.required_channels or []), *(gw.required_groups or [])]
+    if error:
+        await cq.answer(t(error), show_alert=True)
+        return False
     if channels:
         missing = await missing_channels(cq.bot, uid, channels)
         if missing:
@@ -113,6 +116,32 @@ async def _locked_eligibility(session, gid: int, uid: int) -> str | None:
     if await has_participated(session, gid, uid):
         return "join.already"
     return None
+
+
+@asynccontextmanager
+async def _answer_lock(gid: int):
+    # The last answer and timed draws keep this lock until all winner DMs finish.
+    # A queued answer can stop as soon as the committed giveaway closes.
+    lock = winner_delivery_lock(gid)
+    while True:
+        try:
+            async with asyncio.timeout(1):
+                await lock.acquire()
+            break
+        except TimeoutError:
+            async with get_sessionmaker()() as session:
+                gw = await get_giveaway(session, gid)
+                closed = (
+                    gw is None or gw.status != GiveawayStatus.running
+                    or (gw.draw_mode != "count" and gw.end_at <= datetime.now(UTC))
+                )
+            if closed:
+                yield False
+                return
+    try:
+        yield True
+    finally:
+        lock.release()
 
 
 async def _send_question(cq: CallbackQuery, challenge: Challenge) -> bool:
@@ -169,23 +198,22 @@ def build_participate_router() -> Router:
         gid, uid = callback_data.giveaway_id, cq.from_user.id
         if not await _eligible(cq, gid):
             return
-        async with get_sessionmaker()() as session:
-            error = await _locked_eligibility(session, gid, uid)
-            if error:
-                await cq.answer(t(error), show_alert=True)
-                return
-            await ensure_user(session, uid, cq.from_user.username)
-            challenge = await get_challenge(session, gid, uid)
-            if challenge and isinstance(callback_data, GuaranteeCb):
-                try:
+        try:
+            async with get_sessionmaker()() as session:
+                error = await _locked_eligibility(session, gid, uid)
+                if error:
+                    raise points.RuleError(t(error))
+                await ensure_user(session, uid, cq.from_user.username)
+                challenge = await get_challenge(session, gid, uid)
+                if challenge and isinstance(callback_data, GuaranteeCb):
                     await points.reserve(session, gid, uid)
-                except points.RuleError as exc:
-                    await cq.answer(str(exc), show_alert=True)
-                    return
-            if challenge is None:
-                await points.refund_failed(session, gid, uid)
-            paid = await points.reservation(session, gid, uid) is not None
-            await session.commit()
+                if challenge is None:
+                    await points.refund_failed(session, gid, uid)
+                paid = await points.reservation(session, gid, uid) is not None
+                await session.commit()
+        except points.RuleError as exc:
+            await cq.answer(str(exc), show_alert=True)
+            return
         if challenge is None:
             await cq.answer(t("poetry.locked"), show_alert=True)
         elif await _send_question(cq, challenge):
@@ -196,28 +224,32 @@ def build_participate_router() -> Router:
         gid, uid = callback_data.giveaway_id, cq.from_user.id
         if not await _eligible(cq, gid):
             return
-        async with winner_delivery_lock(gid):
+        async with _answer_lock(gid) as acquired:
+            if not acquired:
+                await cq.answer(t("join.ended"), show_alert=True)
+                return
             async with get_sessionmaker()() as session:
                 error = await _locked_eligibility(session, gid, uid)
-                if error:
-                    await cq.answer(t(error), show_alert=True)
-                    return
-                result, challenge = await answer(
-                    session, gid, uid, cq.from_user.username, callback_data.nonce, callback_data.choice
-                )
-                if result == "locked":
-                    await points.refund_failed(session, gid, uid)
-                draw = await draw_if_full(session, gid) if result == "ok" else None
-                await session.commit()
-            if draw is not None:
+                if not error:
+                    result, challenge = await answer(
+                        session, gid, uid, cq.from_user.username, callback_data.nonce, callback_data.choice
+                    )
+                    if result == "locked":
+                        await points.refund_failed(session, gid, uid)
+                    draw = await draw_if_full(session, gid) if result == "ok" else None
+                    await session.commit()
+            if not error and draw is not None:
                 cancel_post_count_sync(gid)
                 try:
                     await _report_answer(cq, result, challenge)
                 finally:
                     await publish_draw(cq.bot, draw)
                 return
-            if result == "ok":
+            if not error and result == "ok":
                 schedule_post_count_sync(cq.bot, gid)
+        if error:
+            await cq.answer(t(error), show_alert=True)
+            return
         await _report_answer(cq, result, challenge)
 
     return router

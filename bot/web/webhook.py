@@ -23,6 +23,7 @@ def register_webhook(
     SimpleRequestHandler(
         dispatcher=dp,
         bot=bot,
+        handle_in_background=False,
         secret_token=settings.webhook_secret,
     ).register(app, path=settings.webhook_path)
     setup_application(app, dp, bot=bot)

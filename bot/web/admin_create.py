@@ -45,6 +45,7 @@ class GiveawayDraftInput(BaseModel):
     description: str = Field(default="", max_length=4096)
     channels: str = Field(default="", max_length=4096)
     groups: str = Field(default="", max_length=4096)
+    publish_to_channels: bool = True
     condition: str = Field(min_length=1, max_length=120)
     prize_mode: Literal["none", "unique"]
     guarantee_codes: str = Field(default="", max_length=65_536)
@@ -139,7 +140,9 @@ async def _prepare(request: web.Request, draft: GiveawayDraftInput) -> PreparedD
         raise AdminError("抽奖帖超过 Telegram 的长度限制，请缩短说明或精简奖项。")
     post_preview = render("giveaway_running", id="预览", count=0, **post_fields)
     try:
-        destinations = await resolve_publication_targets(request.app["bot"], channels, groups)
+        destinations = await resolve_publication_targets(
+            request.app["bot"], channels, groups, publish_to_channels=draft.publish_to_channels
+        )
     except ValueError as exc:
         raise AdminError(str(exc)) from exc
     return PreparedDraft(
@@ -184,7 +187,11 @@ async def _publish_result(request: web.Request, gw: Giveaway) -> web.Response:
     if gw.publishing and gw.status == GiveawayStatus.running and not result.canceled:
         request.app["scheduler"].schedule(gw.id, gw.end_at, gw.draw_mode)
     return web.json_response(
-        {"id": gw.id, "sent": result.sent, "failed": list(result.failed), "canceled": result.canceled}
+        {
+            "id": gw.id, "sent": result.sent, "failed": list(result.failed),
+            "pin_pending": list(result.pin_pending), "discussion_pending": list(result.discussion_pending),
+            "canceled": result.canceled,
+        }
     )
 
 

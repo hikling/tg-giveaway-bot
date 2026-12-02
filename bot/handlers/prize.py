@@ -20,6 +20,7 @@ from bot.db.models import Giveaway, GiveawayStatus, PointsAccount
 from bot.db.prize_repo import WinnerClaim, current_winner_claims
 from bot.db.repo import get_giveaway
 from bot.filters.admin import IsAdmin
+from bot.filters.draft_input import STOCK_CONTROL, draft_input
 from bot.handlers.common import answer_notice, lang_of
 from bot.i18n import t
 from bot.keyboards.delivery import delivery_keyboard
@@ -30,8 +31,6 @@ from bot.services.scheduler import GiveawayScheduler
 from bot.utils.esc import telegram_text_length
 from bot.utils.ids import parse_id
 from bot.utils.prize_input import (
-    ACCEPT_TEXTS,
-    RESET_TEXTS,
     parse_input,
     review_controls,
     serialize_draft,
@@ -451,7 +450,7 @@ def build_prize_admin_router() -> Router:
         )
         await message.answer(t("prize.addcodes_prompt", lang, tier=tier_name))
 
-    @router.message(Command("cancel"), StateFilter(AddCodesDraft))
+    @router.message(Command("cancel", magic=~F.args), StateFilter(AddCodesDraft))
     @serialize_draft
     async def on_cancel_codes(
         message: Message, state: FSMContext, scheduler: GiveawayScheduler
@@ -461,24 +460,25 @@ def build_prize_admin_router() -> Router:
             message, t("common.cancel", await lang_of(message.from_user.id)), scheduler
         )
 
-    @router.message(StateFilter(AddCodesDraft.waiting_codes, AddCodesDraft.waiting_review))
+    @router.message(StateFilter(AddCodesDraft.waiting_codes, AddCodesDraft.waiting_review), STOCK_CONTROL)
+    @router.message(StateFilter(AddCodesDraft.waiting_codes, AddCodesDraft.waiting_review), draft_input)
     @serialize_draft
-    async def step_codes(message: Message, state: FSMContext) -> None:
+    async def step_codes(message: Message, state: FSMContext, command: CommandObject | None = None) -> None:
         current = await state.get_state()
         if current not in {AddCodesDraft.waiting_codes.state, AddCodesDraft.waiting_review.state}:
             return
         raw = (message.text or "").strip()
-        if raw in RESET_TEXTS:
+        if command and command.command == "reset":
             await _reset_stock_draft(message, state)
             return
         if raw == "-":
             await state.clear()
             await message.answer(t("common.cancel"))
             return
-        if current == AddCodesDraft.waiting_review.state and raw.lower() in ACCEPT_TEXTS:
+        if command and current == AddCodesDraft.waiting_review.state:
             await _accept_stock(message, state)
             return
-        if not raw:
+        if command or not raw:
             await message.answer(t("prize.addcodes_empty"))
             return
         data = await state.get_data()

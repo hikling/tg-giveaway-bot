@@ -8,7 +8,7 @@ from typing import Literal
 from aiogram.exceptions import TelegramAPIError
 from aiogram.types import MenuButtonDefault
 from aiohttp import web
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import UUID4, BaseModel, ConfigDict, Field
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 
@@ -42,8 +42,9 @@ from bot.services import giveaway as giveaway_service
 from bot.services import prize as prize_service
 from bot.services.admin_menu import set_admin_menu
 from bot.services.channels import display_requirement, format_requirement_line, requirement_url
+from bot.services.giveaway_pins import pending_unpin_groups
 from bot.services.notifier import retry_pending
-from bot.services.publication import publish_all, schedule_running_post_counts_sync
+from bot.services.publication import retry_publication, schedule_running_post_counts_sync
 from bot.settings import Settings
 from bot.utils.prize_input import parse_input
 from bot.utils.timeparse import format_draw_condition
@@ -58,6 +59,7 @@ class GiveawayAction(BaseModel):
     action: Literal["cancel", "reroll", "retry", "republish", "stock-preview", "add-stock"]
     tier: str = Field(default="", max_length=64)
     codes: str = Field(default="", max_length=65_536)
+    request_id: UUID4 | None = None
 
 
 class AccessAction(BaseModel):
@@ -170,10 +172,13 @@ async def giveaway_detail(request: web.Request) -> web.Response:
         )
         stock = await stock_by_tier(session, gid)
         pending = await pending_notifications(session, gid)
+        unpins = await pending_unpin_groups(session, gid)
         posts = {
             post.chat_id: {
                 "name": post.label,
                 "sent": post.message_id is not None,
+                "pin_pending": post.pin_pending and gw.status == GiveawayStatus.running,
+                "discussion_pending": post.chat_id in unpins,
                 "error": post.send_error,
             }
             for post in await session.scalars(
@@ -195,7 +200,9 @@ async def giveaway_detail(request: web.Request) -> web.Response:
         winner_rows = await list_winners(session, gid) if drawn else []
         winner_names = await get_user_names(session, [row.user_id for row in winner_rows])
     if gw.chat_id and gw.message_id:
-        posts.setdefault(gw.chat_id, {"name": f"聊天 {gw.chat_id}", "sent": True, "error": None})
+        posts.setdefault(gw.chat_id, {
+            "name": f"聊天 {gw.chat_id}", "sent": True, "pin_pending": False, "error": None,
+        })
 
     tiers = []
     for tier in gw.prize_tiers or []:
@@ -310,7 +317,7 @@ async def giveaway_action(request: web.Request) -> web.Response:
         return web.json_response({"message": f"成功补发 {count} 条中奖私信。", "count": count})
     if action == "republish":
         try:
-            result = await publish_all(bot, gid)
+            result = await retry_publication(bot, gid)
         except ValueError as exc:
             raise AdminError(str(exc), status=409) from exc
         if result.canceled:
@@ -319,15 +326,25 @@ async def giveaway_action(request: web.Request) -> web.Response:
             message = f"当前有 {result.sent} 处已发布。"
             if result.failed:
                 message += f"仍未发布 {'、'.join(result.failed)}。"
-        return web.json_response({"message": message, "count": result.sent})
+            if result.pin_pending:
+                message += f"以下群组仍待置顶：{'、'.join(result.pin_pending)}。请检查机器人的置顶权限。"
+            if result.discussion_pending:
+                message += f"以下群组的频道转发仍待取消置顶：{'、'.join(result.discussion_pending)}。请检查机器人的置顶权限。"
+        return web.json_response({"message": message, "count": result.sent, "pin_pending": list(result.pin_pending)})
 
     tier = payload.tier.strip()
     if not tier or not any(tier == entry.get("name") for entry in gw.prize_tiers or []):
         raise AdminError("请选择这场抽奖中的有效奖项。")
     if action == "reroll":
+        if payload.request_id is None:
+            raise AdminError("请刷新管理页，再确认本次重抽。")
         try:
-            picks, shortfall = await giveaway_service.reroll_tier(gid, tier, bot)
+            picks, shortfall = await giveaway_service.reroll_tier(
+                gid, tier, bot, request_key=f"web:{request['admin_id']}:{payload.request_id}"
+            )
         except giveaway_service.RerollError as exc:
+            if str(exc) == "already_processed":
+                return web.json_response({"message": "本次重抽已处理，请查看抽奖结果。"})
             message = {
                 "running": "抽奖结束后才能重抽。",
                 "canceled": "这场抽奖已取消，无法重抽。",

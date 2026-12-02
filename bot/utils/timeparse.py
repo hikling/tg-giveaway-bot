@@ -4,13 +4,18 @@ import re
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-_RE_DURATION = re.compile(r"^\s*(\d+)\s*([smhdwSMHDW])\s*$")
+_RE_DURATION = re.compile(r"^\s*(\d+)\s*(秒|分钟|小时|天|周|[smhdw])\s*$", re.IGNORECASE)
 _UNITS = {
     "s": "seconds",
     "m": "minutes",
     "h": "hours",
     "d": "days",
     "w": "weeks",
+    "秒": "seconds",
+    "分钟": "minutes",
+    "小时": "hours",
+    "天": "days",
+    "周": "weeks",
 }
 
 _ABSOLUTE_FORMATS = (

@@ -741,6 +741,8 @@ function renderDetail(giveaway) {
 
     const published = giveaway.posts.filter(post => post.sent).length;
     const pending = giveaway.posts.length - published;
+    const pendingPins = giveaway.posts.filter(post => post.sent && post.pin_pending).length;
+    const pendingUnpins = giveaway.posts.filter(post => post.discussion_pending).length;
     const publications = element("ul", undefined, "plain-list");
     for (const post of giveaway.posts) {
         const row = element("li", undefined, "line-item");
@@ -749,20 +751,34 @@ function renderDetail(giveaway) {
         if (!post.sent) {
             left.append(element("span", formatPostError(post.error), "hint"));
         }
-        row.append(left, statusBadge(post.sent ? "sent" : "failed", post.sent ? "已发布" : "未发布"));
+        if (post.discussion_pending) {
+            left.append(element("span", "频道转发仍待取消置顶", "hint"));
+        }
+        const badge = post.sent && post.pin_pending ? statusBadge("warn", "已发布 · 待置顶")
+            : statusBadge(post.sent ? "sent" : "failed", post.sent ? "已发布" : "未发布");
+        row.append(left, badge);
         publications.append(row);
     }
     const destinations = panel(
         "发布状态",
         publications.children.length ? publications : element("p", "没有自动发布记录。", "hint"),
     );
-    if (isOpen && pending > 0) {
+    if ((isOpen && (pending || pendingPins)) || pendingUnpins) {
+        let label = "重试群内置顶";
+        const summary = [];
+        if (isOpen && pending) {
+            label = pendingPins || pendingUnpins ? "重试发布与置顶" : "补发未成功位置";
+            summary.push(`补发 ${pending} 处抽奖帖`);
+        }
+        if (isOpen && pendingPins) summary.push(`在 ${pendingPins} 个群重试置顶机器人原帖`);
+        if (pendingUnpins) summary.push(`在 ${pendingUnpins} 个群取消频道转发的置顶`);
+        if (pendingPins || pendingUnpins) destinations.append(element("p", "请确认机器人拥有群内置顶权限。", "hint"));
         destinations.append(
             giveawayAction(
                 giveaway,
                 "republish",
-                `补发未成功位置（${pending} 处）`,
-                `将补发 ${pending} 个尚未发布的频道或群组。`,
+                label,
+                `将${summary.join("，并")}。`,
             ),
         );
     }
@@ -900,6 +916,7 @@ function renderWinners(giveaway) {
 }
 
 function giveawayAction(giveaway, action, title, description, settings = {}) {
+    const pendingRerolls = new Map();
     return button(title, settings.danger ? "danger" : "secondary", async event => {
         const control = event.currentTarget;
         const explanation = typeof description === "function" ? description() : description;
@@ -907,7 +924,13 @@ function giveawayAction(giveaway, action, title, description, settings = {}) {
         await withButton(control, "正在处理…", async () => {
             const payload = {action};
             if (settings.tier) payload.tier = settings.tier();
+            if (action === "reroll") {
+                // Keep the same key if the server commits but its reply never arrives.
+                if (!pendingRerolls.has(payload.tier)) pendingRerolls.set(payload.tier, uuid4());
+                payload.request_id = pendingRerolls.get(payload.tier);
+            }
             const result = await api("/giveaways/" + giveaway.id + "/actions", payload);
+            pendingRerolls.delete(payload.tier);
             await openPage("detail", giveaway.id);
             announce(result.message);
         });
@@ -1565,6 +1588,7 @@ function renderCreate() {
             description: fields.description.value,
             channels: scope === "groups" ? "" : fields.channels.value,
             groups: scope === "channels" ? "" : fields.groups.value,
+            publish_to_channels: scope !== "groups" && fields.publish_to_channels.checked,
             condition,
             prize_mode: fields.prize_mode.value,
             guarantee_codes: fields.prize_mode.value === "unique" ? fields.guarantee_codes.value : "",
@@ -1633,7 +1657,7 @@ function showPreview(draft, preview, returnToForm) {
     const {request} = draft.preview;
 
     const mockup = element("section", undefined, "tg-mockup");
-    mockup.append(element("span", "Telegram 频道/群组帖子预览", "hint"));
+    mockup.append(element("span", "Telegram 抽奖帖预览", "hint"));
     const bubble = element("div", undefined, "tg-bubble");
     // The server renders the same autoescaped template used for Telegram posts.
     bubble.innerHTML = preview.post_preview.trim();
@@ -1715,10 +1739,12 @@ function showPreview(draft, preview, returnToForm) {
             await openPage("detail", result.id);
             if (result.canceled) {
                 announce("所有位置发布失败，抽奖已取消。", true);
-            } else if (result.failed.length) {
-                announce("已发布 " + result.sent + " 处。未发布：" + result.failed.join("、"), true);
             } else {
-                announce("抽奖已发布到 " + result.sent + " 处。");
+                const status = [`抽奖已发布到 ${result.sent} 处。`];
+                if (result.failed.length) status.push("待补发：" + result.failed.join("、"));
+                if (result.pin_pending?.length) status.push("待置顶：" + result.pin_pending.join("、"));
+                if (result.discussion_pending?.length) status.push("频道转发待取消置顶：" + result.discussion_pending.join("、"));
+                announce(status.join(" "), status.length > 1);
             }
         }, errorBox);
     });
@@ -1849,7 +1875,7 @@ function renderAccess(data) {
 
     const add = makeAccessForm(
         "添加管理员",
-        "新增管理员须先私聊机器人发送过 /start，才能显示「抽奖管理」菜单按钮。",
+        "新增管理员须先私聊机器人发送 /start，才能显示「抽奖管理」菜单按钮。",
         [{
             action: "add-admin",
             label: "添加管理员",

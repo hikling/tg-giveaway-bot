@@ -1,6 +1,6 @@
 """The /newgiveaway wizard gained two steps; these tests pin them down.
 
-Only the FSM transitions are exercised: the final "ok" would publish a post,
+Only the FSM transitions are exercised: the final /publish would publish a post,
 which the service-level tests already cover.
 """
 
@@ -9,6 +9,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from aiogram.filters import CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.base import StorageKey
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -67,7 +68,7 @@ async def test_unique_codes_are_collected_then_confirmation_is_shown(sessionmake
 
     assert await fsm.get_state() == GiveawayDraft.waiting_codes_review.state
     assert (await fsm.get_data())["codes_pending"] == ["AAA-1", "BBB-2"]
-    await step_codes(FakeMessage("确认奖品"), fsm)
+    await step_codes(FakeMessage("/confirm"), fsm, command=CommandObject(command="confirm"))
     data = await fsm.get_data()
     assert data["codes_buffer"] == [["Steam card", ["AAA-1", "BBB-2"]]]
     assert await fsm.get_state() == GiveawayDraft.waiting_confirm.state
@@ -130,5 +131,5 @@ async def test_a_short_batch_warns_but_still_moves_on(sessionmaker) -> None:
 
     assert any("ONLY" not in text and "1" in text for text in message.answers)
     assert "少 2 条" in message.answers[-1]
-    await _handler("step_codes")(FakeMessage("确认奖品"), fsm)
+    await _handler("step_codes")(FakeMessage("/confirm"), fsm, command=CommandObject(command="confirm"))
     assert (await fsm.get_data())["codes_buffer"] == [["Steam card", ["ONLY-ONE"]]]

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import html
 import logging
 import re
 from collections.abc import Sequence
@@ -11,7 +10,7 @@ from urllib.parse import urlparse
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError
-from markupsafe import Markup
+from markupsafe import Markup, escape
 
 from bot.utils.esc import Raw
 
@@ -101,8 +100,8 @@ def requirement_url(raw: str) -> str | None:
 def linked_requirement(raw: str) -> Markup:
     name, url = display_requirement(raw), requirement_url(raw)
     if url:
-        return Markup(f'<a href="{html.escape(url, quote=True)}">{html.escape(name)}</a>')
-    return Markup(html.escape(name))
+        return Markup('<a href="{}">{}</a>').format(url, name)
+    return escape(name)
 
 
 def linked_requirements(values: Sequence[str]) -> Raw:
@@ -129,7 +128,8 @@ async def missing_channels(bot: Bot, user_id: int, channels: Sequence[str]) -> t
 
 
 async def validate_channels(
-    bot: Bot, channels: Sequence[str], *, expected_type: str | None = None
+    bot: Bot, channels: Sequence[str], *, expected_type: str | None = None,
+    require_post_permission: bool = True,
 ) -> tuple[str, ...]:
     problems = []
     if not channels:
@@ -155,7 +155,7 @@ async def validate_channels(
         status = str(getattr(member.status, "value", member.status) or "")
         if status not in {"administrator", "creator", "owner"}:
             problems.append(f"{name}（机器人必须是管理员）")
-        elif expected_type == "channel" and not getattr(member, "can_post_messages", True):
+        elif expected_type == "channel" and require_post_permission and not getattr(member, "can_post_messages", True):
             problems.append(f"{name}（机器人缺少发布消息权限）")
     return tuple(problems)
 
@@ -187,12 +187,20 @@ async def resolve_destinations(bot: Bot, entries: Sequence[str]) -> list[Destina
 
 
 async def resolve_publication_targets(
-    bot: Bot, channels: Sequence[str], groups: Sequence[str]
+    bot: Bot, channels: Sequence[str], groups: Sequence[str], *, publish_to_channels: bool = True
 ) -> list[Destination]:
+    if not groups and not (publish_to_channels and channels):
+        raise ValueError("请添加发布群组，或开启「同时发布到频道」并填写频道。")
     problems = [
-        *await validate_channels(bot, channels, expected_type="channel"),
+        *await validate_channels(bot, channels, expected_type="channel",
+                                 require_post_permission=publish_to_channels),
         *await validate_channels(bot, groups, expected_type="group"),
     ]
     if problems:
         raise ValueError("\n".join(problems))
-    return await resolve_destinations(bot, [*channels, *groups])
+    # Validate link bindings even for membership-only channels.
+    channel_targets = await resolve_destinations(bot, channels)
+    group_targets = await resolve_destinations(bot, groups)
+    if not publish_to_channels:
+        return group_targets
+    return list({target.chat_id: target for target in [*channel_targets, *group_targets]}.values())

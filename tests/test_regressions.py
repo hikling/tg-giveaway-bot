@@ -26,7 +26,7 @@ from bot.db.repo import (
     replace_tier_winners,
 )
 from bot.handlers import participate
-from bot.main import _configure_delivery
+from bot.main import UPDATE_CONCURRENCY, _configure_delivery
 from bot.prize_policy import CLAIM_WINDOW
 from bot.services import giveaway as gw_service
 from bot.services.channels import missing_channels, validate_channels
@@ -338,9 +338,11 @@ async def test_webhook_registration_logs_do_not_expose_secret(caplog):
     bot.set_webhook.assert_awaited_once_with(
         url=settings.webhook_url,
         secret_token=settings.webhook_secret,
+        max_connections=UPDATE_CONCURRENCY,
         drop_pending_updates=False,
     )
     assert settings.webhook_secret not in caplog.text
+    assert settings.masked_webhook_url() == "https://giveaway.example.com/tg/<redacted>"
     assert settings.masked_webhook_url() in caplog.text
 
 

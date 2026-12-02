@@ -1,4 +1,4 @@
-"""将同一场抽奖发布到所有必加频道/群组，并记录每处消息。"""
+"""向选定位置发布同一场抽奖，并置顶机器人在群内发出的原帖。"""
 
 from __future__ import annotations
 
@@ -19,6 +19,11 @@ from bot.db.repo import claim_giveaway, count_participants
 from bot.keyboards.participate import participate_keyboard
 from bot.prize_policy import CLAIM_WINDOW_HOURS
 from bot.services.channels import linked_requirement
+from bot.services.giveaway_pins import (
+    pending_unpin_groups,
+    record_channel_post,
+    retry_discussion_unpins,
+)
 from bot.settings import get_settings
 from bot.utils.render import render
 from bot.utils.timeparse import format_draw_condition
@@ -40,6 +45,8 @@ class PublicationResult:
     sent: int
     failed: tuple[str, ...]
     canceled: bool = False
+    pin_pending: tuple[str, ...] = ()
+    discussion_pending: tuple[str, ...] = ()
 
 
 def _expired(gw: Giveaway) -> bool:
@@ -88,6 +95,26 @@ async def post_locations(
     return list(result.items())
 
 
+async def _pin_group_posts(bot: Bot, gid: int) -> None:
+    async with get_sessionmaker()() as session:
+        rows = (await session.execute(
+            select(GiveawayPost.chat_id, GiveawayPost.message_id)
+            .join(Giveaway)
+            .where(GiveawayPost.giveaway_id == gid, GiveawayPost.pin_pending.is_(True),
+                   GiveawayPost.message_id.is_not(None), Giveaway.status == GiveawayStatus.running)
+        )).all()
+    for chat_id, mid in rows:
+        try:
+            await bot.pin_chat_message(chat_id=chat_id, message_id=mid, disable_notification=True)
+        except (TelegramAPIError, TimeoutError) as exc:
+            log.warning("抽奖 %s 在群 %s 置顶失败（%s）", gid, chat_id, type(exc).__name__)
+            continue
+        async with get_sessionmaker()() as session:
+            row = await session.get(GiveawayPost, (gid, chat_id))
+            row.pin_pending = False
+            await session.commit()
+
+
 async def publish_all(bot: Bot, gid: int) -> PublicationResult:
     """已成功记录的位置不会重发；全部失败则取消抽奖，部分失败可显式补发。"""
     loop = asyncio.get_running_loop()
@@ -110,8 +137,9 @@ async def publish_all(bot: Bot, gid: int) -> PublicationResult:
             )
             if not rows:
                 raise ValueError("该抽奖没有需要补发的自动发布记录")
-            gw.publishing = True
             pending = [(p.chat_id, p.label) for p in rows if p.message_id is None]
+            if pending:
+                gw.publishing = True
             await session.commit()
         for chat_id, _ in pending:
             async with get_sessionmaker()() as session:
@@ -137,6 +165,7 @@ async def publish_all(bot: Bot, gid: int) -> PublicationResult:
             async with get_sessionmaker()() as session:
                 row = await session.get(GiveawayPost, (gid, chat_id))
                 row.message_id = sent.message_id
+                row.pin_pending = getattr(sent.chat, "type", None) in {"group", "supergroup"}
                 row.send_error = None
                 gw = await session.get(Giveaway, gid)
                 if gw.chat_id is None:
@@ -145,6 +174,9 @@ async def publish_all(bot: Bot, gid: int) -> PublicationResult:
                 commit_key = gw.draw_commit or ""
                 await session.commit()
             _last_displayed_states[(commit_key, gid, chat_id, sent.message_id)] = (count, False)
+            if getattr(sent.chat, "type", None) == "channel":
+                await record_channel_post(bot, gid, chat_id, sent.message_id)
+        await _pin_group_posts(bot, gid)
         async with get_sessionmaker()() as session:
             gw = await claim_giveaway(session, gid, GiveawayStatus.running)
             rows = (
@@ -154,6 +186,8 @@ async def publish_all(bot: Bot, gid: int) -> PublicationResult:
             )
             count = sum(p.message_id is not None for p in rows)
             failed = tuple(p.label for p in rows if p.message_id is None)
+            pin_pending = tuple(p.label for p in rows if p.pin_pending)
+            unpins = await pending_unpin_groups(session, gid)
             if gw is None:
                 return PublicationResult(gid, count, failed)
             gw.publishing = False
@@ -165,7 +199,10 @@ async def publish_all(bot: Bot, gid: int) -> PublicationResult:
             from bot.services.giveaway import finalize_and_publish
 
             await finalize_and_publish(gid, bot)
-        return PublicationResult(gid, count, failed, canceled=count == 0)
+        return PublicationResult(
+            gid, count, failed, canceled=count == 0, pin_pending=pin_pending,
+            discussion_pending=tuple(p.label for p in rows if p.chat_id in unpins),
+        )
 
 
 async def publish_created(bot: Bot, giveaway: Giveaway) -> PublicationResult:
@@ -175,12 +212,31 @@ async def publish_created(bot: Bot, giveaway: Giveaway) -> PublicationResult:
         posts = (
             await session.scalars(select(GiveawayPost).where(GiveawayPost.giveaway_id == giveaway.id))
         ).all()
+        unpins = await pending_unpin_groups(session, giveaway.id)
     return PublicationResult(
         giveaway.id,
         sum(post.message_id is not None for post in posts),
         tuple(post.label for post in posts if post.message_id is None),
         canceled=giveaway.status == GiveawayStatus.canceled,
+        pin_pending=tuple(p.label for p in posts if p.pin_pending and giveaway.status == GiveawayStatus.running),
+        discussion_pending=tuple(p.label for p in posts if p.chat_id in unpins),
     )
+
+
+async def retry_publication(bot: Bot, gid: int) -> PublicationResult:
+    """Retry known failed discussion unpins, even after a results announcement."""
+    async with get_sessionmaker()() as session:
+        gw = await session.get(Giveaway, gid)
+        if gw is None:
+            raise ValueError("找不到这场抽奖。")
+        pending = await pending_unpin_groups(session, gid)
+        if gw.status != GiveawayStatus.running and not pending:
+            raise ValueError("抽奖已结束或取消，没有待处理的转发置顶。")
+    if pending:
+        await retry_discussion_unpins(bot, gid)
+    if gw.status == GiveawayStatus.running:
+        return await publish_all(bot, gid)
+    return await publish_created(bot, gw)
 
 
 async def _edit_post_count(

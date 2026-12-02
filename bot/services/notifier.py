@@ -13,10 +13,11 @@ from sqlalchemy import select
 
 from bot.callbacks.factories import ClaimCb
 from bot.db.base import get_sessionmaker
-from bot.db.models import GiveawayStatus, PointsAccount, User, WinnerLog
+from bot.db.models import Blacklist, Giveaway, GiveawayStatus, PointsAccount, User, WinnerLog
 from bot.db.repo import (
     GiveawayView,
     TierShortfall,
+    begin_winner_notification,
     get_giveaway_view,
     list_winners,
     mark_winner_notified,
@@ -24,6 +25,7 @@ from bot.db.repo import (
 )
 from bot.i18n import t
 from bot.prize_policy import CLAIM_WINDOW, SELF_SERVICE_MODES
+from bot.services.giveaway_pins import record_channel_post
 from bot.services.points import write
 from bot.services.prize import claim_deadline_notice, claim_window_notice
 from bot.settings import get_settings
@@ -40,11 +42,10 @@ def winner_delivery_lock(giveaway_id: int) -> asyncio.Lock:
     return _winner_delivery_locks.setdefault(giveaway_id, asyncio.Lock())
 
 
-async def _send_with_retry(bot: Bot, chat_id: int, text: str, **kwargs) -> None:
+async def _send_with_retry(bot: Bot, chat_id: int, text: str, **kwargs):
     for attempt in range(MAX_SEND_RETRIES + 1):
         try:
-            await bot.send_message(chat_id, text, **kwargs)
-            return
+            return await bot.send_message(chat_id, text, **kwargs)
         except TelegramRetryAfter as exc:
             if attempt >= MAX_SEND_RETRIES:
                 raise
@@ -93,13 +94,6 @@ def _build_announcement(
     return "\n".join(lines)
 
 
-async def _winner_langs(session, winner_ids: Sequence[int]) -> dict[int, str]:
-    if not winner_ids:
-        return {}
-    stmt = select(User).where(User.user_id.in_(list(winner_ids)))
-    return {u.user_id: u.lang for u in (await session.execute(stmt)).scalars().all() if u.lang}
-
-
 def _claim_keyboard(giveaway: GiveawayView, tier: str, lang: str) -> InlineKeyboardMarkup | None:
     """The "claim my prize" button, or None when the host delivers by hand.
 
@@ -126,7 +120,8 @@ def _claim_keyboard(giveaway: GiveawayView, tier: str, lang: str) -> InlineKeybo
 
 
 async def _notify_winner(
-    bot: Bot, giveaway: GiveawayView, winner: WinnerLog, lang: str, creator_username: str | None
+    bot: Bot, giveaway: GiveawayView, winner: WinnerLog, lang: str, creator_username: str | None,
+    *, only_unattempted: bool = False,
 ) -> bool:
     deadline = winner.drawn_at + CLAIM_WINDOW
     self_service = giveaway.prize_mode in SELF_SERVICE_MODES
@@ -146,6 +141,10 @@ async def _notify_winner(
     if self_service:
         lines.append(claim_deadline_notice(deadline, lang))
 
+    async with get_sessionmaker()() as session:
+        if not await begin_winner_notification(session, winner.id, only_unattempted=only_unattempted):
+            return False
+        await session.commit()
     error = None
     try:
         await _send_with_retry(
@@ -197,7 +196,6 @@ async def publish_winners(
         rows = [
             row for row in current if (row.user_id, row.tier_name) in drawn
         ]
-        winner_langs = await _winner_langs(session, [row.user_id for row in rows])
 
     # 1. public announcement, replied under the giveaway post
     announcement = _build_announcement(
@@ -223,60 +221,71 @@ async def publish_winners(
         giveaway.id, giveaway.chat_id, giveaway.message_id
     ):
         try:
-            await _send_with_retry(
+            sent = await _send_with_retry(
                 bot,
                 chat_id,
                 announcement,
                 reply_to_message_id=message_id,
             )
+            if sent and getattr(sent.chat, "type", None) == "channel":
+                await record_channel_post(bot, giveaway.id, chat_id, sent.message_id)
         except Exception:
             log.exception("publish_winners: send_message failed")
 
     # 2. private winner notifications, each with a persisted outcome
     for row in rows:
-        winner_lang = winner_langs.get(row.user_id) or default_lang
-        await _notify_winner(bot, giveaway, row, winner_lang, creator_username)
+        await _notify_winner(bot, giveaway, row, default_lang, creator_username)
 
 
-async def retry_pending(bot: Bot, giveaway_id: int) -> int:
+async def retry_pending(bot: Bot, giveaway_id: int, *, only_unattempted: bool = False) -> int:
     """Re-send DMs for winners whose delivery was never confirmed.
 
     Includes both unattempted and failed current winners. Returns the
     number of messages actually sent; superseded winners are never retried.
     """
     async with winner_delivery_lock(giveaway_id):
-        return await _retry_pending(bot, giveaway_id)
+        return await _retry_pending(bot, giveaway_id, only_unattempted=only_unattempted)
 
 
-async def _retry_pending(bot: Bot, giveaway_id: int) -> int:
+async def _retry_pending(bot: Bot, giveaway_id: int, *, only_unattempted: bool) -> int:
     async with get_sessionmaker()() as session:
         giveaway = await get_giveaway_view(session, giveaway_id)
         if giveaway is None or giveaway.status != GiveawayStatus.finished:
             return 0
-        rows = await pending_notifications(session, giveaway_id)
-        if not rows:
-            return 0
         creator = await session.get(User, giveaway.creator_id)
         creator_username = creator.username if creator else None
-        langs = await _winner_langs(session, [row.user_id for row in rows])
 
     default_lang = get_settings().default_lang
     sent = 0
-    for row in rows:
-        winner_lang = langs.get(row.user_id) or default_lang
-        sent += await _notify_winner(bot, giveaway, row, winner_lang, creator_username)
-    log.info("retry_pending: re-sent %d/%d winner DMs", sent, len(rows))
-    return sent
+    after_id = 0
+    while True:
+        async with get_sessionmaker()() as session:
+            rows = await pending_notifications(
+                session, giveaway_id, only_unattempted=only_unattempted, after_id=after_id, limit=64,
+            )
+        for row in rows:
+            sent += await _notify_winner(
+                bot, giveaway, row, default_lang, creator_username, only_unattempted=only_unattempted,
+            )
+        if len(rows) < 64:
+            return sent
+        after_id = rows[-1].id
 
 
 async def notify_guarantees(bot: Bot):
     # Lease a small batch. A restart resumes pending DMs; failed sends never
     # affect entitlements. /result and /claim work as soon as the draw commits.
     now = datetime.now(UTC)
-    due = select(PointsAccount).where(
-        PointsAccount.notify_after <= now, PointsAccount.deadline > now,
-        PointsAccount.claimed_at.is_(None)
-    ).order_by(PointsAccount.notify_after).limit(20)
+    eligible = select(PointsAccount).join(Giveaway).where(
+        Giveaway.status == GiveawayStatus.finished, Giveaway.publishing.is_(False),
+        PointsAccount.user_id.not_in(select(Blacklist.user_id)),
+        PointsAccount.claimed_at.is_(None),
+    )
+    due = (
+        eligible.where(PointsAccount.notify_after <= now, PointsAccount.deadline > now)
+        .order_by(PointsAccount.notify_after, PointsAccount.id)
+        .limit(20)
+    )
     async with get_sessionmaker()() as session:
         if not await session.scalar(due):
             return
@@ -286,6 +295,14 @@ async def notify_guarantees(bot: Bot):
             item.notify_after = now + timedelta(minutes=15)
     for item in items:
         gid, uid = item.giveaway_id, item.user_id
+        # A preceding send may have waited for Telegram's rate limit.
+        async with get_sessionmaker()() as session:
+            current = await session.scalar(eligible.with_only_columns(PointsAccount.id).where(
+                PointsAccount.id == item.id, PointsAccount.receipt == item.receipt,
+                PointsAccount.deadline > datetime.now(UTC),
+            ))
+        if current is None:
+            continue
         try:
             await _send_with_retry(bot, uid,
                 f"🎁 抽奖 #{gid} 已开奖，你的保底账户可以领取了。\n"
@@ -298,5 +315,5 @@ async def notify_guarantees(bot: Bot):
             continue
         async with write() as session:
             row = await session.get(PointsAccount, item.id)
-            if row.receipt == item.receipt:
+            if row and row.receipt == item.receipt:
                 row.notify_after = None

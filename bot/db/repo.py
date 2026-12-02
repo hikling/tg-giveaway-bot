@@ -15,6 +15,9 @@ from bot.db.models import (
     Giveaway,
     GiveawayStatus,
     Participant,
+    PoetryAttempt,
+    PointsAccount,
+    PrizeClaim,
     User,
     WinnerLog,
 )
@@ -128,12 +131,13 @@ async def get_user_lang(session: AsyncSession, user_id: int) -> str | None:
 
 
 async def get_user_names(session: AsyncSession, user_ids: Sequence[int]) -> dict[int, str]:
-    if not user_ids:
-        return {}
-    stmt = select(User).where(User.user_id.in_(list(user_ids)))
-    return {
-        u.user_id: u.username for u in (await session.execute(stmt)).scalars().all() if u.username
-    }
+    names = {}
+    for start in range(0, len(user_ids), 500):
+        stmt = select(User.user_id, User.username).where(
+            User.user_id.in_(user_ids[start:start + 500]), User.username.is_not(None)
+        )
+        names.update((uid, username) for uid, username in await session.execute(stmt) if username)
+    return names
 
 
 # --------------------------------------------------------------------------
@@ -354,14 +358,32 @@ async def delete_participations(session: AsyncSession, user_id: int) -> int:
     result = await session.execute(
         Participant.__table__.delete().where(Participant.user_id == user_id)
     )
+    # The paid seat may have been reserved even before the first correct answer.
+    from bot.services.points import refund
+
+    running = select(Giveaway.id).where(Giveaway.status == GiveawayStatus.running)
+    reservations = await session.scalars(
+        select(PointsAccount).where(
+            PointsAccount.user_id == user_id, PointsAccount.giveaway_id.in_(running),
+            PointsAccount.claimed_at.is_(None), PointsAccount.deadline.is_(None),
+        )
+    )
+    for item in reservations:
+        await refund(session, item)
+    await session.execute(
+        update(PoetryAttempt)
+        .where(PoetryAttempt.user_id == user_id, PoetryAttempt.giveaway_id.in_(running))
+        .values(nonce=None, expires_at=None, sent_at=None)
+    )
     return int(result.rowcount or 0)
 
 
 async def blacklist_ids(session: AsyncSession, ids: Sequence[int]) -> set[int]:
-    if not ids:
-        return set()
-    stmt = select(Blacklist.user_id).where(Blacklist.user_id.in_(list(ids)))
-    return set((await session.execute(stmt)).scalars().all())
+    banned = set()
+    for start in range(0, len(ids), 500):
+        stmt = select(Blacklist.user_id).where(Blacklist.user_id.in_(ids[start:start + 500]))
+        banned.update(await session.scalars(stmt))
+    return banned
 
 
 # --------------------------------------------------------------------------
@@ -417,25 +439,61 @@ async def mark_winner_notified(
         w.notify_error = (error or "")[:256] or None
 
 
-async def pending_notifications(session: AsyncSession, giveaway_id: int) -> Sequence[WinnerLog]:
-    """Current winners still eligible to receive a pending winner DM."""
+def _pending_notifications(*, only_unattempted: bool):
     stmt = (
         select(WinnerLog)
         .join(Giveaway, Giveaway.id == WinnerLog.giveaway_id)
         .where(
-            WinnerLog.giveaway_id == giveaway_id,
             Giveaway.status == GiveawayStatus.finished,
             Giveaway.publishing.is_(False),
             WinnerLog.replaced_at.is_(None),
-            or_(WinnerLog.notified_at.is_(None), WinnerLog.notified_ok.is_(False)),
             or_(
                 Giveaway.prize_mode.not_in(SELF_SERVICE_MODES),
                 WinnerLog.drawn_at > _now() - CLAIM_WINDOW,
             ),
         )
-        .order_by(WinnerLog.id)
     )
-    return (await session.execute(stmt)).scalars().all()
+    if only_unattempted:
+        return stmt.where(
+            WinnerLog.notified_at.is_(None), WinnerLog.notified_ok.is_not(True),
+            WinnerLog.notify_error.is_(None),
+            WinnerLog.user_id.not_in(select(Blacklist.user_id)),
+            ~select(PrizeClaim.id).where(
+                PrizeClaim.giveaway_id == WinnerLog.giveaway_id,
+                PrizeClaim.user_id == WinnerLog.user_id,
+            ).exists(),
+        )
+    return stmt.where(or_(WinnerLog.notified_at.is_(None), WinnerLog.notified_ok.is_(False)))
+
+
+async def unattempted_notification_giveaways(session: AsyncSession) -> list[int]:
+    stmt = _pending_notifications(only_unattempted=True)
+    return list(await session.scalars(stmt.with_only_columns(WinnerLog.giveaway_id).distinct()))
+
+
+async def pending_notifications(
+    session: AsyncSession, giveaway_id: int, *, only_unattempted: bool = False,
+    after_id: int = 0, limit: int | None = None,
+) -> Sequence[WinnerLog]:
+    stmt = _pending_notifications(only_unattempted=only_unattempted).where(
+        WinnerLog.giveaway_id == giveaway_id, WinnerLog.id > after_id,
+    ).order_by(WinnerLog.id).limit(limit)
+    return (await session.scalars(stmt)).all()
+
+
+async def begin_winner_notification(
+    session: AsyncSession, winner_id: int, *, only_unattempted: bool,
+) -> bool:
+    # A crash after Telegram accepts the DM leaves an ambiguous result. Only
+    # an explicit admin retry may send that particular notification again.
+    stmt = update(WinnerLog).where(WinnerLog.id == winner_id)
+    if only_unattempted:
+        eligible = _pending_notifications(only_unattempted=True).where(WinnerLog.id == winner_id)
+        stmt = stmt.where(WinnerLog.id.in_(eligible.with_only_columns(WinnerLog.id)))
+    result = await session.execute(stmt.values(
+        notified_at=_now(), notified_ok=False, notify_error="发送结果待确认",
+    ).execution_options(synchronize_session=False))
+    return result.rowcount == 1
 
 
 async def replace_tier_winners(session: AsyncSession, giveaway_id: int, tier_name: str) -> None:

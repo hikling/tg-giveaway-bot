@@ -14,8 +14,6 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from bot.callbacks.factories import PrizeDraftCb
 
-RESET_TEXTS = {"全部删除并重新添加", "全部删除", "清空奖品", "重新录入奖品"}
-ACCEPT_TEXTS = {"确认", "确认奖品", "确认本档奖品", "确认入库", "ok"}
 _locks: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 
 

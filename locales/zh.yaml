@@ -5,58 +5,32 @@ start:
     点击抽奖帖的「参加」，在私聊中选择诗句缺少的两个字。每题限时60秒，超时计错。答对即可报名，每人每场最多答错五次。
 
     发送 /help 查看命令列表。'
-  help: '📖 命令列表
+  help: |-
+    📖 命令列表
+    按示例发送带 / 的命令，编号换成实际的抽奖或用户编号。
 
+    🎁 抽奖与积分
+    /start 打开机器人　·　/help 查看帮助　·　/lang 查看语言
+    /me 查看报名　·　/points 查看积分　·　/myprizes 回看奖品
+    /result 8 查询中奖　·　/claim 8 领取奖品
+    /redeem 私聊兑换咕咕嘎嘎号（每个 20 积分，每天最多 3 个）
 
-    • /start — 欢迎
+    🃏 群内开桌
+    发「斗牛 1」或「炸金花 2」。数字是每人押的积分，可选 1 或 2。其他人点按钮入桌。
 
-    • /help — 本帮助
+    🛠 管理员操作
+    /pointsgroup on 开启积分　·　/pointsgroup off 关闭积分（发到目标群，私聊时在末尾加群编号）
+    /newgiveaway 新建抽奖　·　/list 查看进行中的抽奖　·　/cancel 8 取消抽奖
+    /reroll 8 一等奖 重抽　·　/gate 8 查看报名门槛
+    /republish 8 补发抽奖帖或重试置顶　·　/retry 8 补发中奖通知
+    /prizestatus 8 查看奖池　·　/addcodes 8 一等奖 补货　·　/reclaim 8 取回回收的奖品
+    /baodi 查看保底备货量　·　/pointsrelease 8 10 将 10 个空闲保底账户转入兑换池（私聊）
+    /pointsstock shop 录入兑换库存　·　/pointsstock 8 录入保底库存（私聊，账户从第二行起填写）
+    /addadmin 用户编号 添加管理员　·　/admins 查看管理员
+    /ban 用户编号 原因 拉黑（原因可省略）　·　/unban 用户编号 解封
 
-    • /points 或「积分」— 查看可用积分
-
-    • /redeem — 私聊兑换咕咕嘎嘎号，20 分一个，每天最多三个
-
-    • 牛牛 1、花花 2 — 在积分群开桌，每人押 1 或 2 分，赢家领总奖池的 90%
-
-    • /me — 我参与的抽奖
-
-    • /result 〈抽奖编号〉 — 私聊查询中奖结果
-
-
-    管理员命令 (仅管理员)
-
-    • /baodi — 私聊查询满 20 分的玩家人数和备货量
-
-    • /pointsgroup on 或 off — 在目标群启用或关闭积分
-
-    • /pointsstock — 私聊录入兑换或本场保底库存
-
-    • /pointsrelease — 私聊将已结束抽奖的空闲保底账户转入兑换库存
-
-    • /newgiveaway — 创建新抽奖
-
-    • /list — 全部进行中的抽奖
-
-    • /cancel 〈抽奖编号〉 — 取消抽奖
-
-    • /reroll 〈抽奖编号〉 〈奖项名〉 — 重抽已结束的奖项
-
-    • /retry 〈抽奖编号〉 — 重试未送达的中奖私信
-
-    • /reclaim 〈抽奖编号〉 — 主办方私聊取回逾期回收的独立码
-
-    • /ban 〈用户编号〉 [原因] — 拉黑用户(同时清除其报名记录)
-
-    • /unban 〈用户编号〉 — 解除拉黑
-
-    • /addadmin 〈用户编号〉 — 添加管理员
-
-
-    报名须答对古诗词选择题；累计错五次后不能参与本场抽奖。
-
-    支持同时要求加入频道与群组，支持定时或满人数开奖。每题限时60秒，超时计错。
-
-    /republish 〈抽奖编号〉 — 管理员补发未成功发布的抽奖帖。'
+    /confirm 确认奖品　·　/reset 清空草稿中的奖品　·　/cancel 退出草稿
+    新抽奖核对完毕后，发送 /publish 发布。
   me_empty: 你还没有参与过任何抽奖。
   me_header: '最近参与的抽奖(最多 {count} 条):'
   me_row: '• #{id} {title} — 状态:{status}'
@@ -167,7 +141,7 @@ prize:
   dm_failed: 奖品已存入你的领取记录。请打开机器人私聊，发送 /myprizes 查看。
   none_mode: 这场抽奖没有开启自助领奖。
   unknown: 找不到这场抽奖,可能已被删除。
-  claim_usage: 用法:/claim 〈抽奖编号〉
+  claim_usage: 用法：/claim 〈抽奖编号〉
   stock_alert: '⚠️ 抽奖 #{id} 的「{tier}」奖品已经发完,中奖者领不到。
 
     用 /addcodes {id} {tier} 补货。
@@ -193,8 +167,8 @@ prize:
   reclaim_empty: '抽奖 #{id} 暂无已回收的独立码可取回。'
   reclaim_caption: '抽奖 #{id} 的回收独立码，共 {count} 条。'
   reclaim_retry: '文件发送失败。请再次私聊发送 <code>/reclaim {id}</code> 下载。'
-  status_usage: 用法:/prizestatus 〈抽奖编号〉
-  addcodes_usage: 用法:/addcodes 〈抽奖编号〉 〈奖项名〉
+  status_usage: 用法：/prizestatus 〈抽奖编号〉
+  addcodes_usage: 用法：/addcodes 〈抽奖编号〉 〈奖项名〉
   addcodes_prompt: '请把「{tier}」本次要补充的奖品发来，系统会先统计数量供你核对，确认后才会入库。
 
     独立码每行一条，可分多条消息粘贴；共享文本整段算一份。
@@ -218,12 +192,12 @@ admin:
   list_empty: 当前没有进行中的抽奖。
   list_header: '🎁 进行中的抽奖,共 {count} 条:'
   list_row: '• #{id} {title} → {ends_at}(👥 {count})'
-  usage_cancel: 用法:/cancel 〈抽奖编号〉
-  usage_reroll: 用法:/reroll 〈抽奖编号〉 〈奖项名〉
-  usage_ban: 用法:/ban 〈用户编号〉 [原因]
-  usage_unban: 用法:/unban 〈用户编号〉
-  usage_addadmin: 用法:/addadmin 〈用户编号〉
-  usage_retry: 用法:/retry 〈抽奖编号〉
+  usage_cancel: 用法：/cancel 〈抽奖编号〉
+  usage_reroll: 用法：/reroll 〈抽奖编号〉 〈奖项名〉
+  usage_ban: 用法：/ban 〈用户编号〉 [原因]
+  usage_unban: 用法：/unban 〈用户编号〉
+  usage_addadmin: 用法：/addadmin 〈用户编号〉
+  usage_retry: 用法：/retry 〈抽奖编号〉
   retry_ok: '#{id}:成功补发 {count} 条中奖私信。'
   cancel_ok: '❌ 抽奖 #{id} 已取消。'
   cancel_missing: '#{id} 不在进行中,或不存在。'
@@ -233,6 +207,7 @@ admin:
   reroll_no_tier: '抽奖 #{id} 没有名为 {tier} 的奖项。'
   reroll_claimed: '#{id} / {tier}：已有奖品被领取，无法重抽。'
   reroll_empty: '#{id} / {tier}:已没有符合条件的参与者。'
+  reroll_processed: '这条重抽指令已经处理过，请查看抽奖结果。'
   ban_ok: 🚫 已拉黑 {user_id},并清除其 {n} 条报名记录。
   ban_ok_none: 🚫 已拉黑 {user_id},其名下没有有效报名记录。
   unban_ok: ✅ 已将 {user_id} 移出黑名单。
@@ -262,7 +237,7 @@ fsm:
 
     '
   duplicate_prizes_hint: 奖项名称不能重复，且每个名称不超过64字。
-  stock_save_failed: 奖品保存失败，尚未发布。草稿已保留，请稍后重新发送「确认」。
+  stock_save_failed: 奖品保存失败，尚未发布。草稿已保留，请稍后重新发送 /publish。
   bad_prizes: '无法解析。每行都需要是「名称:数量」，奖项名称不能重复且不超过64字，
 
     例如「游戏礼品卡: 2」。
@@ -274,28 +249,28 @@ fsm:
 
     私有频道：频道名称 | https://t.me/+邀请链接 | -1001234567890
 
-    发送 - 可跳过。机器人须为管理员并有发布消息权限。
+    发送 - 可跳过。机器人须是频道管理员，才能检查报名者是否已加入。
 
-    抽奖会自动发布到这里，不再另选发布位置。'
+    下一步可选择是否同时向频道发帖。'
   bad_channels: '以下频道无法使用，请检查类型、编号，并将机器人设为管理员：
 
     {channels}'
   enter_duration: '开奖条件（6/8），任选一种：
 
-    • 定时：30m、6h，或具体日期时间
+    • 定时：30分钟、6小时，或具体日期时间
 
     • 满人数：满100人
 
-    • 任一先到：6h或满100人
+    • 任一先到：6小时或满100人
 
     人数仅计算答题通过、成功报名的不同用户。'
-  bad_duration: 请填写未来的时间（如30m或2026-12-01 20:00）、满100人，或6h或满100人（任一先到）。人数必须为正整数。
+  bad_duration: 请填写未来的时间（如30分钟或2026-12-01 20:00）、满100人，或6小时或满100人（任一先到）。人数必须为正整数。
   enter_prizemode: '奖品怎么发?(7/8)
 
-    1 = 一人一码，0 = 由主办方联系发奖
+    发送「一人一码」或「主办方联系」。
 
     '
-  bad_prizemode: 请回答 1（一人一码）或 0（由主办方联系发奖）。
+  bad_prizemode: 请发送「一人一码」或「主办方联系」。
   enter_codes_unique: '请录入「{tier}」的奖品（8/8），一行一条，计划 {count} 名中奖者。
 
     自动忽略空行、去除本档重复内容。可分多条消息粘贴，系统累计统计，核对后点「确认本档奖品」。
@@ -333,11 +308,11 @@ fsm:
 
     {inventory}
 
-    将自动发布到上述全部频道和群组，共用同一场抽奖。
+    📤 发布位置：{destinations}
 
-    确认数量后发送「确认」发布。数量不对可点「全部删除并重新添加」，或发送 /cancel 放弃。'
+    核对数量后发送 /publish 发布。数量不对可点「全部删除并重新添加」，也可发送 /cancel 放弃。'
   saved: '✅ 抽奖已发布,保留本条消息可用于管理:'
-  publish_retry_saved: '抽奖 #{id} 已保存，发布结果尚未确认。发送「确认」继续同一场抽奖。'
+  publish_retry_saved: '抽奖 #{id} 已保存，发布结果尚未确认。发送 /publish 继续同一场抽奖。'
   enter_groups: '必加群组（5/8），每行一个：
 
     交流群 | https://t.me/群组名
@@ -346,7 +321,13 @@ fsm:
 
     发送 - 可跳过，但频道和群组至少填写一处。
 
-    机器人必须是管理员，抽奖会自动发布到所填群组。'
+    机器人须是群管理员，并有置顶消息权限。机器人会在所填群组发帖并置顶自己的抽奖帖。'
+  channel_post_hint: 默认勾选「同时发布到频道」。只想发到群里，请先取消勾选，再发送群组。所填频道仍是报名条件。
+  channel_post_on: 已开启频道发布。
+  channel_post_off: 已关闭频道发布，所填频道仍是报名条件。
+  channel_post_retry: 设置暂未更新，请再点一次。
+  channel_post_denied: '这些频道暂时无法发布：{channels}。请检查机器人的发帖权限，或取消勾选「同时发布到频道」后再发送群组。'
+  need_publish_group: 请填写至少一个发布群组，或先勾选「同时发布到频道」，再发送 - 跳过群组。
   bad_groups: '以下群组无法使用，请检查类型、编号，并将机器人设为管理员：
 
     {groups}'
@@ -355,9 +336,11 @@ fsm:
     交流群 | https://t.me/+邀请链接 | -1001234567890
 
     也兼容直接填写 @用户名。'
-  no_destinations: 请至少填写一个必加频道或群组，抽奖将自动发布到这些位置。
+  no_destinations: 请至少填写一个必加频道或群组，并选择有效的发布位置。
   publish_check_failed: 无法发布，请检查所填频道/群组及机器人的管理员和发送消息权限，修正后重新创建或重试。
   publish_all_failed: 所有频道和群组均发布失败，本场抽奖已取消。请检查机器人的发送消息权限后重新创建。
+  pin_pending: '📌 这些群的抽奖帖已发出，尚未置顶：{names}。请授予机器人置顶消息权限，再发送 /republish {id}。'
+  discussion_pending: '📌 这些群的频道转发还在置顶：{names}。请检查机器人置顶权限，再发送 /republish {id}。'
   publish_partial: '抽奖 #{id} 已发布至 {sent} 处。未发布位置：{names}。
 
     修复权限后，可发送 /republish {id} 补发；已发布位置不会重复发送。'
@@ -377,7 +360,7 @@ fsm:
   inventory_total: 已识别奖品内容合计：{count} 条
   inventory_row: • {tier}：已录入 {count} 条，计划 {needed} 名中奖者
   inventory_manual: 主办方自行发奖，未录入自动领奖内容。
-  confirm_hint: 请发送「确认」发布，或点击「全部删除并重新添加」重新录入奖品。发送 /cancel 放弃。
+  confirm_hint: 请发送 /publish 发布，或点击「全部删除并重新添加」重新录入奖品。发送 /cancel 放弃。
 poetry:
   question: '📝 抽奖 #{id} · 古诗词答题
 

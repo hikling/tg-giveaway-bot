@@ -60,6 +60,9 @@ _LIGHTWEIGHT_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("poetry_attempts", "expires_at", "DATETIME"),
     ("poetry_attempts", "sent_at", "DATETIME"),
     ("prize_codes", "withdrawn_at", "DATETIME"),
+    ("card_tables", "photo_post", "BOOLEAN NOT NULL DEFAULT 0"),
+    ("giveaway_posts", "pin_pending", "BOOLEAN NOT NULL DEFAULT 0"),
+    ("giveaway_channel_posts", "unpin_pending", "BOOLEAN NOT NULL DEFAULT 0"),
 )
 
 
@@ -152,6 +155,21 @@ async def _apply_lightweight_migrations(conn) -> None:
         log.info("migration: added %s.%s", table, column)
     await conn.exec_driver_sql(
         "CREATE INDEX IF NOT EXISTS ix_poetry_attempts_expires_at ON poetry_attempts (expires_at)"
+    )
+    await conn.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_prize_codes_code ON prize_codes (code)"
+    )
+    await conn.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_winner_logs_unattempted ON winner_logs (giveaway_id, id) "
+        "WHERE notified_at IS NULL AND replaced_at IS NULL"
+    )
+    await conn.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_card_tables_pending_notice ON card_tables (announced, active, id) "
+        "WHERE announced IS 0"
+    )
+    await conn.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_channel_post_pending_unpin ON giveaway_channel_posts (giveaway_id) "
+        "WHERE unpin_pending IS 1"
     )
 
 

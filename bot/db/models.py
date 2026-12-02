@@ -132,7 +132,11 @@ class WinnerLog(Base):
 
     giveaway: Mapped[Giveaway] = relationship(back_populates="winners")
 
-    __table_args__ = (Index("ix_winner_logs_current", "giveaway_id", "tier_name", "replaced_at"),)
+    __table_args__ = (
+        Index("ix_winner_logs_current", "giveaway_id", "tier_name", "replaced_at"),
+        Index("ix_winner_logs_unattempted", giveaway_id, id,
+              sqlite_where=notified_at.is_(None) & replaced_at.is_(None)),
+    )
 
 
 class PrizeCode(Base):
@@ -150,7 +154,7 @@ class PrizeCode(Base):
         ForeignKey("giveaways.id", ondelete="CASCADE"), index=True
     )
     tier_name: Mapped[str] = mapped_column(String(64))
-    code: Mapped[str] = mapped_column(Text)
+    code: Mapped[str] = mapped_column(Text, index=True)
     max_claims: Mapped[int] = mapped_column(Integer, default=1)
     claimed_count: Mapped[int] = mapped_column(Integer, default=0)
     withdrawn_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
@@ -230,6 +234,7 @@ class GiveawayPost(Base):
     chat_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     label: Mapped[str] = mapped_column(String(128))
     message_id: Mapped[int | None] = mapped_column(BigInteger)
+    pin_pending: Mapped[bool] = mapped_column(Boolean, default=False)
     send_error: Mapped[str | None] = mapped_column(String(128))
 
 
@@ -238,6 +243,29 @@ class GiveawayCreationRequest(Base):
 
     creator_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     request_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    giveaway_id: Mapped[int] = mapped_column(ForeignKey("giveaways.id", ondelete="CASCADE"))
+
+
+class GiveawayChannelPost(Base):
+    """Bot-sent channel posts and their verified copies in selected discussion groups."""
+
+    __tablename__ = "giveaway_channel_posts"
+    channel_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    message_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    giveaway_id: Mapped[int] = mapped_column(ForeignKey("giveaways.id", ondelete="CASCADE"))
+    group_id: Mapped[int | None] = mapped_column(BigInteger)
+    group_message_id: Mapped[int | None] = mapped_column(BigInteger)
+    unpin_pending: Mapped[bool] = mapped_column(Boolean, default=False)
+    __table_args__ = (
+        Index("ix_giveaway_channel_post_copy", "group_id", "group_message_id"),
+        Index("ix_channel_post_pending_unpin", "giveaway_id", sqlite_where=unpin_pending.is_(True)),
+    )
+
+
+class RerollRequest(Base):
+    __tablename__ = "reroll_requests"
+
+    request_key: Mapped[str] = mapped_column(String(96), primary_key=True)
     giveaway_id: Mapped[int] = mapped_column(ForeignKey("giveaways.id", ondelete="CASCADE"))
 
 
@@ -291,6 +319,7 @@ class CardTable(Base):
     chat_id: Mapped[int] = mapped_column(BigInteger)
     command_id: Mapped[int] = mapped_column(BigInteger)
     message_id: Mapped[int | None] = mapped_column(BigInteger)
+    photo_post: Mapped[bool] = mapped_column(Boolean, default=False)
     kind: Mapped[str] = mapped_column(String(8))
     stake: Mapped[int] = mapped_column(Integer)
     closes_at: Mapped[datetime] = mapped_column(UTCDateTime)
@@ -298,7 +327,10 @@ class CardTable(Base):
     result: Mapped[str | None] = mapped_column(Text)
     announced: Mapped[bool] = mapped_column(Boolean, default=False)
     retry_at: Mapped[datetime | None] = mapped_column(UTCDateTime, index=True)
-    __table_args__ = (UniqueConstraint("chat_id", "command_id"),)
+    __table_args__ = (
+        UniqueConstraint("chat_id", "command_id"),
+        Index("ix_card_tables_pending_notice", announced, active, id, sqlite_where=announced.is_(False)),
+    )
 
 
 

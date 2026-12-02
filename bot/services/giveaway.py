@@ -9,7 +9,13 @@ from aiogram import Bot
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.db.base import get_sessionmaker
-from bot.db.models import Giveaway, GiveawayCreationRequest, GiveawayPost, GiveawayStatus
+from bot.db.models import (
+    Giveaway,
+    GiveawayCreationRequest,
+    GiveawayPost,
+    GiveawayStatus,
+    RerollRequest,
+)
 from bot.db.prize_repo import add_codes as store_codes
 from bot.db.prize_repo import claimed_user_ids, has_claim
 from bot.db.repo import (
@@ -200,7 +206,7 @@ def _pick_tier(
 
 
 async def reroll_tier(
-    giveaway_id: int, tier_name: str, bot: Bot
+    giveaway_id: int, tier_name: str, bot: Bot, *, request_key: str | None = None,
 ) -> tuple[list[tuple[int, str]], TierShortfall | None]:
     """Re-draw one tier of a **finished** giveaway.
 
@@ -216,11 +222,11 @@ async def reroll_tier(
     * blacklisted users are excluded.
     """
     async with winner_delivery_lock(giveaway_id):
-        return await _reroll_tier(giveaway_id, tier_name, bot)
+        return await _reroll_tier(giveaway_id, tier_name, bot, request_key=request_key)
 
 
 async def _reroll_tier(
-    giveaway_id: int, tier_name: str, bot: Bot
+    giveaway_id: int, tier_name: str, bot: Bot, *, request_key: str | None,
 ) -> tuple[list[tuple[int, str]], TierShortfall | None]:
     sm = get_sessionmaker()
     async with sm() as session:
@@ -232,6 +238,8 @@ async def _reroll_tier(
             raise RerollError(existing.status.value)
         if gw.publishing:
             raise RerollError("running")
+        if request_key is not None and await session.get(RerollRequest, request_key):
+            raise RerollError("already_processed")
 
         count = _tier_count(gw.prize_tiers, tier_name)
         if count <= 0:
@@ -240,8 +248,8 @@ async def _reroll_tier(
             raise RerollError("claimed")
 
         participants = await list_participants(session, giveaway_id, verified_only=True)
-        if not participants:
-            return [], TierShortfall(tier=tier_name, requested=count, granted=0)
+        if request_key is not None:
+            session.add(RerollRequest(request_key=request_key, giveaway_id=giveaway_id))
 
         # Everyone already holding a live win, *including* the tier being
         # rerolled (its rows are about to be superseded).
@@ -264,6 +272,7 @@ async def _reroll_tier(
         )
 
         if not picked:
+            await session.commit()
             return [], shortfall
         await replace_tier_winners(session, giveaway_id, tier_name)
         picks = [(p.user_id, tier_name) for p in picked]

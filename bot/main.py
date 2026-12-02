@@ -10,10 +10,15 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiohttp import web
 
+from bot.draft_storage import DraftStorage
 from bot.i18n import load_locales
 from bot.settings import get_settings
 
 log = logging.getLogger("bot")
+
+# Keep incoming bursts queued at Telegram instead of creating unlimited
+# in-process tasks that all wait for SQLite's single writer.
+UPDATE_CONCURRENCY = 24
 
 
 def _setup_logging(level: str) -> None:
@@ -41,8 +46,7 @@ def _banner(settings) -> None:
     )
     log.info(" admins=%s", settings.admin_ids or "(none)")
     # The webhook path embeds WEBHOOK_SECRET; logging the full URL would
-    # write the secret into log files.  masked_webhook_url() keeps just
-    # enough to tell operators which secret is in use.
+    # write a bearer credential into log files.
     log.info(" webhook=%s", settings.masked_webhook_url())
     log.info("=" * 60)
 
@@ -82,7 +86,7 @@ async def main() -> None:
         token=settings.bot_token,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
-    dp = Dispatcher()
+    dp = Dispatcher(storage=DraftStorage())
     dp.include_router(build_router())
 
     scheduler = GiveawayScheduler(bot=bot, tz=settings.tz)
@@ -99,12 +103,13 @@ async def main() -> None:
     register_web_routes(app)
 
     async def on_startup(_app: web.Application) -> None:
+        await scheduler.restore_from_db(background=True)
         scheduler.start()
-        await scheduler.restore_from_db()
         await _configure_delivery(bot, settings)
         await configure_admin_menus(bot, settings)
 
     async def on_shutdown(_app: web.Application) -> None:
+        await scheduler.stop_recovery()
         if settings.webhook_base_url:
             try:
                 await bot.delete_webhook()
@@ -114,7 +119,7 @@ async def main() -> None:
         await bot.session.close()
 
     app.on_startup.append(on_startup)
-    app.on_shutdown.append(on_shutdown)
+    app.on_shutdown.insert(0, on_shutdown)
 
     runner = web.AppRunner(app, access_log=None)
     try:
@@ -127,10 +132,13 @@ async def main() -> None:
             _install_signal_handlers(stop)
             await stop.wait()
         else:
-            await dp.start_polling(bot, close_bot_session=False)
+            await dp.start_polling(
+                bot, close_bot_session=False, tasks_concurrency_limit=UPDATE_CONCURRENCY
+            )
     finally:
         # Also clean up if registration or binding the HTTP port fails.
         await runner.cleanup()
+        await scheduler.stop_recovery()
         scheduler.shutdown()
         await bot.session.close()
         from bot.db.base import get_engine
@@ -144,6 +152,7 @@ async def _configure_delivery(bot: Bot, settings) -> None:
         await bot.set_webhook(
             url=settings.webhook_url,
             secret_token=settings.webhook_secret,
+            max_connections=UPDATE_CONCURRENCY,
             drop_pending_updates=settings.drop_pending_updates,
         )
         log.info("webhook registered → %s", settings.masked_webhook_url())

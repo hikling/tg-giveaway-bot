@@ -124,9 +124,7 @@ class Settings(BaseSettings):
             return "(unset)"
         if not self.webhook_secret:
             return f"{self.webhook_base_url}/tg/<no-secret>"
-        head = self.webhook_secret[:2]
-        tail = self.webhook_secret[-2:]
-        return f"{self.webhook_base_url}/tg/{head}***{tail}"
+        return f"{self.webhook_base_url}/tg/<redacted>"
 
 
 @lru_cache

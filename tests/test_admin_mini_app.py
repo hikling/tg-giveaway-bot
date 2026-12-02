@@ -12,6 +12,7 @@ from urllib.parse import urlencode
 from uuid import uuid4
 
 import pytest_asyncio
+from aiogram.exceptions import TelegramBadRequest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from sqlalchemy import select
@@ -82,6 +83,7 @@ async def test_enabled_mini_app_serves_page_and_assets(mini_app):
     assert response.headers["Cache-Control"] == "no-store"
     page = await response.text()
     assert 'name="prize_mode" value="shared"' not in page
+    assert 'type="checkbox" name="publish_to_channels" checked' in page
     expected_assets = {
         "/admin/assets/app.css": {"text/css"},
         "/admin/assets/app.js": {"application/javascript", "text/javascript"},
@@ -104,6 +106,55 @@ async def test_disabled_mini_app_preserves_health_route():
         assert response.status == 200 and await response.text() == "ok"
         assert (await client.get("/admin/")).status == 404
         assert (await client.get("/admin/api/access")).status == 404
+
+
+async def test_reroll_retries_from_web_and_bot_only_replace_once(mini_app, sessionmaker, new_giveaway):
+    from aiogram.filters import CommandObject
+
+    from bot.db.repo import list_winners
+    from bot.handlers.admin_manage import build_admin_manage_router
+
+    gid = await new_giveaway()
+    async with sessionmaker() as session:
+        gw = await session.get(Giveaway, gid)
+        gw.status = GiveawayStatus.finished
+        for uid in range(10, 14):
+            await add_participant(session, giveaway_id=gid, user_id=uid, username=None)
+        await log_winners(session, gid, [(10, "Steam card")])
+        await session.commit()
+
+    client, bot, scheduler = mini_app
+    path = f"/admin/api/giveaways/{gid}/actions"
+    payload = {"action": "reroll", "tier": "Steam card"}
+    assert (await client.post(path, headers=admin_headers(), json=payload)).status == 400
+    payload["request_id"] = str(uuid4())
+    results = await asyncio.gather(*(
+        client.post(path, headers=admin_headers(), json=payload) for _ in range(2)
+    ))
+    assert all(response.status == 200 for response in results)
+    messages = [(await response.json())["message"] for response in results]
+    assert sum("已处理" in message for message in messages) == 1
+    assert len(bot.sent) == 1
+
+    reroll = next(
+        handler.callback for handler in build_admin_manage_router().message.handlers
+        if handler.callback.__name__ == "on_reroll"
+    )
+    message = SimpleNamespace(
+        from_user=SimpleNamespace(id=ADMIN_ID), chat=SimpleNamespace(id=-123, type="group"),
+        answer=AsyncMock(), message_id=12,
+    )
+    scheduler.schedule_group_message_deletion = Mock()
+    cmd = CommandObject(command="reroll", args=f"{gid} Steam card")
+    await asyncio.gather(reroll(message, cmd, bot, scheduler), reroll(message, cmd, bot, scheduler))
+    assert len(bot.sent) == 2
+    assert any("已经处理" in call.args[0] for call in message.answer.await_args_list)
+    message.message_id += 1
+    await reroll(message, cmd, bot, scheduler)
+    assert len(bot.sent) == 3
+    async with sessionmaker() as session:
+        assert len(await list_winners(session, gid, include_replaced=True)) == 4
+        assert len(await list_winners(session, gid)) == 1
 
 
 async def test_signed_identity_is_required_and_current_admin_membership_is_checked(
@@ -184,7 +235,10 @@ async def test_create_preview_retry_and_republish_use_same_giveaway(mini_app, se
     assert all(response.status == 200 for response in responses)
     created, replay = [await response.json() for response in responses]
     gid = created["id"]
-    assert created == replay == {"id": gid, "sent": 1, "failed": ["交流群"], "canceled": False}
+    assert created == replay == {
+        "id": gid, "sent": 1, "failed": ["交流群"], "pin_pending": [],
+        "discussion_pending": [], "canceled": False,
+    }
     assert [chat_id for chat_id, _, _ in bot.sent] == [-100111]
     async with sessionmaker() as session:
         assert [gw.id for gw in await session.scalars(select(Giveaway))] == [gid]
@@ -206,6 +260,66 @@ async def test_create_preview_retry_and_republish_use_same_giveaway(mini_app, se
     )
     assert response.status == 200 and (await response.json())["count"] == 2
     assert [chat_id for chat_id, _, _ in bot.sent] == [-100111, -100222]
+
+
+async def test_channel_membership_without_channel_publish_and_separate_pin_retry(mini_app):
+    client, bot, _ = mini_app
+    headers = admin_headers()
+    draft = {
+        "title": "群内抽奖", "channels": "官方频道 | https://t.me/news",
+        "groups": "交流群 | https://t.me/+invite | -100222", "publish_to_channels": False,
+        "condition": "2h", "prize_mode": "none", "tiers": [{"name": "奖品", "count": 1}],
+    }
+    member = bot.get_chat_member
+
+    async def get_chat_member(ref, uid):
+        if uid == BOT_ID and ref == "@news":
+            return SimpleNamespace(status="administrator", can_post_messages=False)
+        return await member(ref, uid)
+
+    bot.get_chat_member = get_chat_member
+    send = bot.send_message
+
+    async def send_message(chat_id, text, **kwargs):
+        message = await send(chat_id, text, **kwargs)
+        message.chat.type = (await bot.get_chat(chat_id)).type
+        return message
+
+    bot.send_message = send_message
+    bot.pin_chat_message = AsyncMock(side_effect=TelegramBadRequest("pinChatMessage", "no permission"))
+    create_url = "/admin/api/create"
+
+    request = {**draft, "request_id": str(uuid4())}
+    for path, body in [(create_url + "/preview", draft), (create_url, request)]:
+        rejected = await client.post(path, headers=headers, json={**body, "groups": ""})
+        assert rejected.status == 400 and "群组" in (await rejected.json())["error"]
+    assert not bot.sent
+
+    response = await client.post(create_url + "/preview", headers=headers, json=draft)
+    assert response.status == 200, await response.text()
+    preview = await response.json()
+    assert preview["destinations"] == ["交流群"]
+    assert preview["channels"] == ["官方频道"]
+    assert "https://t.me/news" in preview["post_preview"]
+
+    response = await client.post(create_url, headers=headers, json=request)
+    assert response.status == 200, await response.text()
+    result = await response.json()
+    assert result["pin_pending"] == ["交流群"]
+    assert result["sent"] == 1 and not result["failed"]
+    detail_url = f"/admin/api/giveaways/{result['id']}"
+    detail = await (await client.get(detail_url, headers=headers)).json()
+    assert detail["channels"] == ["官方频道"] and detail["groups"] == ["交流群"]
+    assert [(post["name"], post["sent"], post["pin_pending"]) for post in detail["posts"]] == [
+        ("交流群", True, True)
+    ]
+    bot.pin_chat_message.side_effect = None
+    retry = await client.post(detail_url + "/actions", headers=headers, json={"action": "republish"})
+    assert retry.status == 200, await retry.text()
+    posts = (await (await client.get(detail_url, headers=headers)).json())["posts"]
+    assert len(posts) == 1 and not posts[0]["pin_pending"]
+    assert [chat for chat, _, _ in bot.sent] == [-100222]
+    assert bot.pin_chat_message.await_count == 2
 
 
 async def test_existing_giveaway_can_be_restocked_and_canceled(mini_app, new_giveaway):

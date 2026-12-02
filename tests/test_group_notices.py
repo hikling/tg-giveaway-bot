@@ -9,7 +9,7 @@ import pytest
 from aiogram import Bot, Dispatcher
 from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
-from aiogram.methods import DeleteMessage, SendMessage
+from aiogram.methods import DeleteMessage, PinChatMessage, SendMessage
 from aiogram.types import Chat, Message, Update, User
 
 from bot.db.models import Giveaway, GiveawayPost, GiveawayStatus
@@ -174,14 +174,16 @@ async def test_group_republish_keeps_the_giveaway_post(sessionmaker, new_giveawa
     reply = Message(message_id=10, date=now, chat=_GROUP)
 
     async with Bot("777000:fake-token") as bot:
-        requests = AsyncMock(side_effect=[post, reply])
+        requests = AsyncMock(side_effect=[post, True, reply])
         bot.session.make_request = requests
         scheduler = GiveawayScheduler(bot)
 
         await _feed_message(bot, scheduler, _GROUP, f"/republish {gid}")
 
-        assert requests.await_count == 2
-        assert requests.await_args_list[0].args[1].reply_markup is not None
+        publish, pin, notice = [call.args[1] for call in requests.await_args_list]
+        assert isinstance(publish, SendMessage) and publish.reply_markup is not None
+        assert pin == PinChatMessage(chat_id=_GROUP.id, message_id=post.message_id, disable_notification=True)
+        assert isinstance(notice, SendMessage) and notice.chat_id == _GROUP.id
         assert [job.kwargs["message_id"] for job in scheduler._scheduler.get_jobs()] == [8, 10]
 
 

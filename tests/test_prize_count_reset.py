@@ -24,6 +24,9 @@ from bot.utils.prize_input import normalize_codes, parse_input
 from tests.test_named_multi_publish import PostingBot
 
 ADMIN = 424242
+CONFIRM = CommandObject(command="confirm")
+PUBLISH = CommandObject(command="publish")
+RESET = CommandObject(command="reset")
 
 
 class Message:
@@ -90,7 +93,8 @@ async def setup_creation(*, tiers=None):
 
 async def input_codes(state, text, *, stock=False):
     message = Message(text)
-    await handler("step_codes", stock=stock)(message, state)
+    command = {"/confirm": CONFIRM, "/reset": RESET}.get(text)
+    await handler("step_codes", stock=stock)(message, state, command=command)
     return message
 
 
@@ -195,10 +199,10 @@ async def test_reset_is_available_on_final_confirmation_and_keeps_owner(sessionm
 async def test_reset_text_on_final_confirmation_does_not_publish(sessionmaker):
     state = await setup_creation()
     await input_codes(state, "OLD")
-    await input_codes(state, "确认奖品")
-    message = Message("全部删除并重新添加")
+    await input_codes(state, "/confirm")
+    message = Message("/reset")
     bot = SimpleNamespace(get_chat=AsyncMock())
-    await handler("step_confirm")(message, state, bot, SimpleNamespace(schedule=Mock()))
+    await handler("step_confirm")(message, state, bot, SimpleNamespace(schedule=Mock()), command=RESET)
     bot.get_chat.assert_not_awaited()
     assert (await state.get_data())["codes_buffer"] == []
     assert await state.get_state() == GiveawayDraft.waiting_codes.state
@@ -239,7 +243,7 @@ async def test_other_admin_and_nonadmin_cannot_use_owner_buttons(sessionmaker, a
 async def test_confirm_summary_escapes_tier_name_once(sessionmaker):
     state = await setup_creation(tiers=[{"name": "R&D <奖品>", "count": 1}])
     await input_codes(state, "A")
-    message = await input_codes(state, "确认奖品")
+    message = await input_codes(state, "/confirm")
     text = message.responses[-1][0]
     assert "R&amp;D &lt;奖品&gt;" in text
     assert "&amp;amp;" not in text and "<奖品>" not in text
@@ -248,15 +252,18 @@ async def test_confirm_summary_escapes_tier_name_once(sessionmaker):
 async def test_replacement_codes_only_are_saved_and_publish_once(sessionmaker):
     state = await setup_creation()
     await input_codes(state, "OLD")
-    await input_codes(state, "全部删除并重新添加")
+    await input_codes(state, "/reset")
     await input_codes(state, "NEW-1\nNEW-1\nNEW-2")
-    await input_codes(state, "确认奖品")
+    await input_codes(state, "/confirm")
     bot = PostingBot()
     bot.set_member("@news", 777000, "administrator")
     schedule = SimpleNamespace(schedule=Mock())
+    repeated_confirmation = Message("/confirm")
+    await handler("step_confirm")(repeated_confirmation, state, bot, schedule, command=CONFIRM)
+    assert "/publish" in repeated_confirmation.responses[-1][0] and not bot.sent
     await asyncio.gather(
-        handler("step_confirm")(Message("确认"), state, bot, schedule),
-        handler("step_confirm")(Message("确认"), state, bot, schedule),
+        handler("step_confirm")(Message("/publish"), state, bot, schedule, command=PUBLISH),
+        handler("step_confirm")(Message("/publish"), state, bot, schedule, command=PUBLISH),
     )
     stock = await rows(sessionmaker)
     assert [p.code for p in stock] == ["NEW-1", "NEW-2"]
@@ -267,14 +274,14 @@ async def test_replacement_codes_only_are_saved_and_publish_once(sessionmaker):
 
 
 async def test_confirm_retry_reuses_saved_giveaway_after_publish_receipt_fails(
-    sessionmaker, monkeypatch
+    sessionmaker, admin, monkeypatch
 ):
     from bot.handlers import admin_create
     from bot.services.publication import publish_created
 
     state = await setup_creation()
     await input_codes(state, "A\nB")
-    await input_codes(state, "确认奖品")
+    confirmation = await input_codes(state, "/confirm")
     bot = PostingBot()
     bot.set_member("@news", 777000, "administrator")
     scheduler = SimpleNamespace(schedule=Mock())
@@ -285,10 +292,14 @@ async def test_confirm_retry_reuses_saved_giveaway_after_publish_receipt_fails(
 
     with monkeypatch.context() as patch:
         patch.setattr(admin_create, "publish_created", lose_first_receipt)
-        first = Message("确认")
-        await handler("step_confirm")(first, state, bot, scheduler)
+        first = Message("/publish")
+        await handler("step_confirm")(first, state, bot, scheduler, command=PUBLISH)
     assert "同一场抽奖" in first.responses[-1][0]
-    await handler("step_confirm")(Message("确认"), state, bot, scheduler)
+    # A delayed click on the bot-authored confirmation must also find the saved draft.
+    await click(state, button(confirmation, "reset"))
+    assert await state.get_state() == GiveawayDraft.waiting_confirm.state
+    assert (await state.get_data())["codes_buffer"] == [["一等奖", ["A", "B"]]]
+    await handler("step_confirm")(Message("/publish"), state, bot, scheduler, command=PUBLISH)
 
     assert await state.get_state() is None
     assert len(bot.sent) == 1
@@ -296,6 +307,25 @@ async def test_confirm_retry_reuses_saved_giveaway_after_publish_receipt_fails(
     async with sessionmaker() as session:
         assert await session.scalar(select(func.count()).select_from(Giveaway)) == 1
     scheduler.schedule.assert_called_once()
+
+
+@pytest.mark.parametrize("step", ["step_prizemode", "step_confirm"])
+async def test_overlong_post_returns_to_editing_before_any_stock_is_saved(sessionmaker, step):
+    state = await setup_creation()
+    # 2048 supplementary characters fit in the Python string but alone use all 4096 UTF-16 units.
+    await state.update_data(description="🎁" * 2048)
+    if step == "step_prizemode":
+        await state.set_state(GiveawayDraft.waiting_prizemode)
+        message = Message("一人一码")
+        await handler(step)(message, state)
+    else:
+        await state.set_state(GiveawayDraft.waiting_confirm)
+        message = Message("/publish")
+        await handler(step)(message, state, PostingBot(), SimpleNamespace(schedule=Mock()), command=PUBLISH)
+    assert "4096" in message.responses[-1][0]
+    assert await state.get_state() == GiveawayDraft.waiting_description.state
+    async with sessionmaker() as session:
+        assert await session.scalar(select(func.count()).select_from(Giveaway)) == 0
 
 
 async def test_prepared_topup_cannot_be_confirmed_after_cancellation(sessionmaker, new_giveaway):
@@ -313,7 +343,7 @@ async def test_prepared_topup_cannot_be_confirmed_after_cancellation(sessionmake
         giveaway.status = GiveawayStatus.canceled
         await session.commit()
 
-    result = await input_codes(state, "确认入库", stock=True)
+    result = await input_codes(state, "/confirm", stock=True)
     assert "无法补充" in result.responses[-1][0]
     assert await rows(sessionmaker) == []
 
@@ -325,7 +355,7 @@ async def test_inventory_save_failure_rolls_back_entire_creation_and_keeps_draft
 
     state = await setup_creation()
     await input_codes(state, "A\nB")
-    await input_codes(state, "确认奖品")
+    await input_codes(state, "/confirm")
     original = giveaway.store_codes
 
     async def fail(*args, **kwargs):
@@ -335,8 +365,8 @@ async def test_inventory_save_failure_rolls_back_entire_creation_and_keeps_draft
     monkeypatch.setattr(giveaway, "store_codes", fail)
     bot = PostingBot()
     bot.set_member("@news", 777000, "administrator")
-    message = Message("确认")
-    await handler("step_confirm")(message, state, bot, SimpleNamespace(schedule=Mock()))
+    message = Message("/publish")
+    await handler("step_confirm")(message, state, bot, SimpleNamespace(schedule=Mock()), command=PUBLISH)
     assert "草稿已保留" in message.responses[-1][0]
     assert await state.get_state() == GiveawayDraft.waiting_confirm.state
     assert not await rows(sessionmaker)
@@ -384,7 +414,7 @@ async def test_shared_replenishment_preserves_multiline_as_one_row(sessionmaker,
     state = await stock_draft(gid)
     review = await input_codes(state, "共享第一行\n共享第二行", stock=True)
     assert "1 份共享文本" in review.responses[-1][0]
-    await input_codes(state, "确认入库", stock=True)
+    await input_codes(state, "/confirm", stock=True)
     records = await rows(sessionmaker, gid)
     assert len(records) == 1 and records[0].code == "共享第一行\n共享第二行"
     assert records[0].max_claims > 1
@@ -411,7 +441,7 @@ async def test_replenishment_failure_preserves_pending_input(
     await input_codes(state, "A", stock=True)
     monkeypatch.setattr(prizes, "add_codes", AsyncMock(side_effect=RuntimeError("disk")))
     with pytest.raises(RuntimeError):
-        await input_codes(state, "确认入库", stock=True)
+        await input_codes(state, "/confirm", stock=True)
     assert (await state.get_data())["stock_pending"] == ["A"]
     assert await state.get_state() == AddCodesDraft.waiting_review.state
 

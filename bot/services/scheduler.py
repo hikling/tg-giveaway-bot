@@ -12,10 +12,11 @@ from sqlalchemy import select
 
 from bot.db.base import get_sessionmaker
 from bot.db.models import Giveaway, GiveawayStatus
-from bot.db.repo import list_running_giveaways
+from bot.db.repo import list_running_giveaways, unattempted_notification_giveaways
 
 log = logging.getLogger("bot.services.scheduler")
 _GROUP_MESSAGE_LIFETIME = timedelta(seconds=10)
+_RESTORE_RETRY_SECONDS = 30
 
 
 def _as_utc(value: datetime, giveaway_id: int) -> datetime:
@@ -44,6 +45,7 @@ class GiveawayScheduler:
         self._tz = tz
         self._scheduler = AsyncIOScheduler(timezone=tz)
         self._shutdown_requested = False
+        self._recovery_task: asyncio.Task | None = None
 
     def start(self) -> None:
         from bot.services.poetry import expire_due_questions
@@ -78,13 +80,15 @@ class GiveawayScheduler:
             coalesce=True,
             max_instances=1,
         )
-        from bot.services.cards import tick
+        from bot.services.cards import announce_pending, settle_due
         from bot.services.notifier import notify_guarantees
         from bot.services.points import expire_reservations
         self._scheduler.add_job(notify_guarantees, "interval", seconds=5, kwargs={"bot": self._bot},
                                 max_instances=1, coalesce=True, id="points-notices")
-        self._scheduler.add_job(tick, "interval", seconds=1, kwargs={"bot": self._bot},
+        self._scheduler.add_job(settle_due, "interval", seconds=1,
                                 max_instances=1, coalesce=True, id="card-tables")
+        self._scheduler.add_job(announce_pending, "interval", seconds=2, kwargs={"bot": self._bot},
+                                max_instances=1, coalesce=True, id="card-announcements")
         self._scheduler.add_job(expire_reservations, "interval", seconds=30,
                                 max_instances=1, coalesce=True, id="points-expiry")
         self._shutdown_requested = False
@@ -100,30 +104,75 @@ class GiveawayScheduler:
         except Exception:
             log.exception("scheduler shutdown failed")
 
-    async def restore_from_db(self) -> None:
-        sm = get_sessionmaker()
-        async with sm() as session:
+    async def restore_from_db(self, *, background: bool = False) -> None:
+        from bot.services.cards import settle_due
+
+        # Refund old tables exactly once before admitting new updates. Retrying
+        # the slower Telegram recovery below must never cancel a newly opened table.
+        await settle_due(restart=True)
+        async with get_sessionmaker()() as session:
             running = await list_running_giveaways(session)
+            unfinished_notices = set(await unattempted_notification_giveaways(session))
         log.info("restoring %d running giveaway(s)", len(running))
-        from bot.services.cards import tick
+        for gw in running:
+            self.schedule(gw.id, gw.end_at, gw.draw_mode)
+        pending = [gw.id for gw in running if gw.publishing or gw.draw_mode in {"count", "either"}]
+        pending.extend(sorted(unfinished_notices))
+        if background:
+            self._recovery_task = asyncio.create_task(
+                self._restore_giveaways(pending, unfinished_notices, retry=True)
+            )
+        else:
+            await self._restore_giveaways(pending, unfinished_notices, retry=False)
+
+    async def _restore_giveaways(self, pending: list[int], unfinished_notices: set[int], *, retry: bool) -> None:
         from bot.services.giveaway import restore_count_draw
+        from bot.services.notifier import retry_pending
         from bot.services.poetry import expire_due_questions
         from bot.services.points import expire_reservations
-        from bot.services.publication import refresh_running_post_counts
-        await tick(self._bot, restart=True)
-        await expire_reservations()
-        for gw in running:
-            if gw.publishing:
-                from bot.services.publication import publish_all
+        from bot.services.publication import publish_all, refresh_running_post_counts
 
-                result = await publish_all(self._bot, gw.id)
-                if result.canceled:
-                    continue
-            self.schedule(gw.id, gw.end_at, gw.draw_mode)
-            if gw.draw_mode in {"count", "either"}:
-                await restore_count_draw(gw.id, self._bot)
-        await expire_due_questions(self._bot)
-        await refresh_running_post_counts(self._bot)
+        while pending:
+            failed = []
+            for gid in pending:
+                try:
+                    if gid in unfinished_notices:
+                        await retry_pending(self._bot, gid, only_unattempted=True)
+                        continue
+                    async with get_sessionmaker()() as session:
+                        gw = await session.get(Giveaway, gid)
+                    if not gw or gw.status != GiveawayStatus.running:
+                        continue
+                    if gw.publishing:
+                        await publish_all(self._bot, gid)
+                    if gw.draw_mode in {"count", "either"}:
+                        await restore_count_draw(gid, self._bot)
+                except Exception:
+                    if not retry:
+                        raise
+                    log.exception("恢复抽奖 %s 失败，将重试", gid)
+                    failed.append(gid)
+            pending = failed
+            if pending:
+                await asyncio.sleep(_RESTORE_RETRY_SECONDS)
+        # These tasks also have regular jobs, so a failed early run is retried.
+        for func, args in (
+            (expire_reservations, ()),
+            (expire_due_questions, (self._bot,)),
+            (refresh_running_post_counts, (self._bot,)),
+        ):
+            try:
+                await func(*args)
+            except Exception:
+                if not retry:
+                    raise
+                log.exception("恢复任务 %s 失败，将由定时任务重试", func.__name__)
+
+    async def stop_recovery(self) -> None:
+        if self._recovery_task is not None:
+            self._recovery_task.cancel()
+            await asyncio.gather(self._recovery_task, return_exceptions=True)
+            self._recovery_task = None
 
     async def finalize_overdue(self) -> None:
         """Retry due time draws that a failed or missed one-off job left open."""

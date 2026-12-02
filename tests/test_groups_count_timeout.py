@@ -113,6 +113,7 @@ async def test_creation_checks_chat_type_and_admin_privileges():
         ("100人", "count", 100),
         ("满100人参加开奖", "count", 100),
         ("1h", "time", None),
+        ("30分钟或满100人", "either", 100),
         ("1h或满100人", "either", 100),
         ("满100人或者1h", "either", 100),
     ],
@@ -426,6 +427,7 @@ async def test_many_missing_memberships_do_not_overflow_telegram_alert(
 
 
 async def test_creator_sets_channel_group_and_count_condition_then_publishes(sessionmaker):
+    from aiogram.filters import CommandObject
     from aiogram.fsm.context import FSMContext
     from aiogram.fsm.storage.base import StorageKey
     from aiogram.fsm.storage.memory import MemoryStorage
@@ -474,7 +476,9 @@ async def test_creator_sets_channel_group_and_count_condition_then_publishes(ses
     summary = confirm.answer.await_args.args[0]
     assert "必加群组" in summary and "满 100 人" in summary and "9999" not in summary
     scheduler = SimpleNamespace(schedule=Mock())
-    await handlers["step_confirm"](message("确认"), state, bot, scheduler)
+    await handlers["step_confirm"](
+        message("/publish"), state, bot, scheduler, command=CommandObject(command="publish")
+    )
     async with sessionmaker() as session:
         games = await list_running_giveaways(session)
         assert len(games) == 1
@@ -483,7 +487,9 @@ async def test_creator_sets_channel_group_and_count_condition_then_publishes(ses
         assert games[0].draw_mode == "count" and games[0].target_participants == 100
     post = bot.sent[-1][1]
     assert "必加群组" in post and "满 100 人" in post and "60 秒" in post
-    assert "9999" not in post and "invite" in post
+    # Count-only draws must hide the placeholder date. A random draw-commit hash
+    # can legitimately contain four consecutive nines.
+    assert "9999-01-01" not in post and "invite" in post
     assert await state.get_state() is None
 
 

@@ -827,7 +827,7 @@ textarea { resize: vertical; }
     cursor: pointer;
     transition: border-color 140ms ease, background-color 140ms ease;
 }
-.choice-card input[type="radio"] {
+.choice-card input[type="radio"], .choice-card input[type="checkbox"] {
     width: 18px;
     height: 18px;
     min-height: 0;

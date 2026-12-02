@@ -171,7 +171,7 @@ async def test_timeout_and_recovery(sessionmaker, seats, restart):
         assert total == (398 if seats == 2 and not restart else 400)
 
 
-async def test_dispatch_text_query_and_admin_report(sessionmaker):
+async def test_dispatch_points_command_and_admin_report(sessionmaker):
     from aiogram import Bot, Dispatcher
     from aiogram.types import Chat, Message, Update, User
 
@@ -196,9 +196,10 @@ async def test_dispatch_text_query_and_admin_report(sessionmaker):
             await dp.feed_update(bot, Update(update_id=i, message=msg))
 
         await feed(1, group, text="/pointsgroup on")
-        await feed(2, group, text="积分")
+        await feed(2, group, text="/points")
         assert "0 分" in bot.session.make_request.await_args.args[1].text
         await feed(3, group, text="🌻")
+        await feed(30, group, text="1️⃣ 2⃣")
         await feed(
             4,
             group,
@@ -214,7 +215,7 @@ async def test_dispatch_text_query_and_admin_report(sessionmaker):
         async with sessionmaker() as s:
             assert await points.balance(s, user.id) == 0
         await feed(6, group, text="今天好")
-        await feed(7, group, text="积分")
+        await feed(7, group, text="/points")
         assert "1 分" in bot.session.make_request.await_args.args[1].text
         async with points.write() as s:
             await fund(s, user.id, 590)

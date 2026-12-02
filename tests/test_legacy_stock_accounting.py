@@ -1,0 +1,114 @@
+import asyncio
+from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
+
+import pytest
+
+from bot.callbacks.factories import GuaranteeCb
+from bot.db.models import Giveaway, GiveawayStatus, PointsAccount, PrizeClaim, PrizeCode
+from bot.db.repo import ban_user, delete_participations, log_winners
+from bot.services import delivery, points, prize
+from tests.test_poetry import cq, handler
+
+
+async def record_old_delivery(session, gid, code, uid=91):
+    # An old claim can exist even when the stock counter was not updated.
+    stock = PrizeCode(giveaway_id=gid, tier_name="Steam card", code=code)
+    session.add(stock)
+    await session.flush()
+    session.add(PrizeClaim(giveaway_id=gid, user_id=uid, tier_name="Steam card", code_id=stock.id))
+
+
+async def test_used_regular_code_cannot_be_redeemed_or_reserved_from_old_points_stock(
+    sessionmaker, new_giveaway,
+):
+    gid = await new_giveaway(prize_mode="unique")
+    async with points.write() as s:
+        for code, dest, uid in [("old-shop", None, 91), ("old-bonus", gid, 92)]:
+            await record_old_delivery(s, gid, code, uid)
+            s.add(PointsAccount(giveaway_id=dest, code=code))
+        await points.change(s, 12, points.PRICE, "fund", "测试")
+    with pytest.raises(points.RuleError, match="库存"):
+        await points.redeem(12, 1)
+    with pytest.raises(points.RuleError, match="名额"):
+        async with points.write() as s:
+            await points.reserve(s, gid, 12)
+    async with sessionmaker() as s:
+        assert await points.balance(s, 12) == points.PRICE
+
+
+@pytest.mark.parametrize("spare", [True, False])
+async def test_paid_legacy_reservation_replaced_or_refunded_once(
+    sessionmaker, new_giveaway, spare,
+):
+    gid = await new_giveaway(prize_mode="unique")
+    async with points.write() as s:
+        await points.change(s, 12, points.PRICE, "fund", "测试")
+        await points.load_stock(s, gid, ["old-bonus", "replacement"] if spare else ["old-bonus"])
+        await points.reserve(s, gid, 12)
+        item = await points.reservation(s, gid, 12)
+        item.deadline = datetime.now(UTC) + timedelta(hours=1)
+        (await s.get(Giveaway, gid)).status = GiveawayStatus.finished
+        await record_old_delivery(s, gid, item.code)
+        await log_winners(s, gid, [(12, "Steam card")])
+        s.add(PrizeCode(giveaway_id=gid, tier_name="Steam card", code="normal-win"))
+    result = await delivery.decide(12, 42, accepted=True, gid=gid, tier_index=-1)
+    assert "old-bonus" not in result.text and "normal-win" in result.text
+    assert ("replacement" if spare else "已退回 20 积分") in result.text
+    with pytest.raises(points.RuleError):
+        await delivery.decide(12, 42, accepted=True, gid=gid, tier_index=-1)
+    async with sessionmaker() as s:
+        assert await points.balance(s, 12) == (0 if spare else points.PRICE)
+        item = await points.reservation(s, gid, 12)
+        if spare:
+            assert item.code == "replacement" and item.claimed_at
+        else:
+            assert not item
+
+
+async def test_cross_giveaway_regular_dedup_handles_old_and_new_rows(sessionmaker, new_giveaway):
+    first = await new_giveaway(prize_mode="unique")
+    second = await new_giveaway(prize_mode="unique")
+    assert await prize.add_codes(first, "Steam card", ["same"]) == 1
+    assert await prize.add_codes(second, "Steam card", ["same", "different"]) == 1
+    async with points.write() as s:
+        s.add(PrizeCode(giveaway_id=second, tier_name="Steam card", code="same"))
+        for gid, uid in [(first, 1), (second, 2)]:
+            (await s.get(Giveaway, gid)).status = GiveawayStatus.finished
+            await log_winners(s, gid, [(uid, "Steam card")])
+    outcomes = await asyncio.gather(
+        prize.claim(first, 1, "Steam card"), prize.claim(second, 2, "Steam card"),
+    )
+    assert [result.code for result in outcomes] == ["same", "different"]
+
+
+async def test_ban_refunds_unfinished_paid_registration_once(sessionmaker, new_giveaway, bot):
+    gid = await new_giveaway(prize_mode="unique")
+    async with points.write() as s:
+        await points.change(s, 12, points.PRICE, "fund", "测试")
+        await points.load_stock(s, gid, ["bonus"])
+    await handler("on_join")(cq(bot, 12), GuaranteeCb(giveaway_id=gid))
+    async with points.write() as s:
+        assert await points.balance(s, 12) == 0
+        await ban_user(s, 12)
+        for _ in range(2):
+            assert await delete_participations(s, 12) == 0
+        assert await points.balance(s, 12) == points.PRICE
+        assert await points.reservation(s, gid, 12) is None
+
+
+async def test_rejected_paid_registration_releases_writer_before_telegram_reply(
+    sessionmaker, new_giveaway, bot,
+):
+    gid = await new_giveaway(prize_mode="unique")
+    query = cq(bot, 12)
+
+    async def reply(*args, **kwargs):
+        async with points.write() as s:
+            await points.change(s, 34, 10, "other-account", "测试")
+
+    query.answer = AsyncMock(side_effect=reply)
+    await asyncio.wait_for(handler("on_join")(query, GuaranteeCb(giveaway_id=gid)), timeout=3)
+    query.answer.assert_awaited_once()
+    async with sessionmaker() as s:
+        assert await points.balance(s, 34) == 10

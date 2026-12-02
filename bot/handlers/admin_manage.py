@@ -133,13 +133,16 @@ def build_admin_manage_router() -> Router:
             return
         tier = parts[1].strip()
         try:
-            picks, shortfall = await gw_service.reroll_tier(gid, tier, bot)
+            picks, shortfall = await gw_service.reroll_tier(
+                gid, tier, bot, request_key=f"tg:{message.chat.id}:{message.message_id}"
+            )
         except gw_service.RerollError as exc:
             key = {
                 "running": "admin.reroll_running",
                 "canceled": "admin.reroll_canceled",
                 "no_such_tier": "admin.reroll_no_tier",
                 "claimed": "admin.reroll_claimed",
+                "already_processed": "admin.reroll_processed",
             }.get(str(exc), "admin.reroll_empty")
             await answer_notice(message, t(key, lang, id=gid, tier=esc(tier)), scheduler)
             return
@@ -229,27 +232,27 @@ def build_admin_manage_router() -> Router:
     async def on_republish(
         message: Message, command: CommandObject, bot: Bot, scheduler: GiveawayScheduler
     ) -> None:
-        from bot.services.publication import publish_all
+        from bot.services.publication import retry_publication
 
         gid = _int_arg(command.args or "")
         if gid is None:
             await answer_notice(message, "用法：/republish 〈抽奖编号〉", scheduler)
             return
         try:
-            result = await publish_all(bot, gid)
+            result = await retry_publication(bot, gid)
         except ValueError:
             await answer_notice(message, "抽奖不存在、已结束或已取消，无法补发。", scheduler)
             return
-        await answer_notice(
-            message,
-            t(
-                "fsm.publish_partial",
-                id=gid,
-                sent=result.sent,
-                names="、".join(result.failed) or "无",
-            ),
-            scheduler,
-        )
+        response = f"抽奖 #{gid} 已发布至 {result.sent} 处。"
+        if result.failed:
+            response += "\n未发布位置：" + esc("、".join(result.failed))
+        if result.pin_pending:
+            response += "\n已发布、待置顶：" + esc("、".join(result.pin_pending))
+        if result.discussion_pending:
+            response += "\n频道转发仍待取消置顶：" + esc("、".join(result.discussion_pending))
+        if result.pin_pending or result.discussion_pending:
+            response += f"。请检查机器人置顶权限，再发送 /republish {gid}。"
+        await answer_notice(message, response, scheduler)
 
     @router.message(Command("retry"))
     async def on_retry(

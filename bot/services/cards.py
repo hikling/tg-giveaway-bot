@@ -8,9 +8,11 @@ import secrets
 from datetime import UTC, datetime, timedelta
 from html import escape
 from itertools import combinations
+from pathlib import Path
+from weakref import WeakValueDictionary
 
-from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError
+from aiogram.types import FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup
 from sqlalchemy import or_, select
 
 from bot.db.base import get_sessionmaker
@@ -19,9 +21,29 @@ from bot.db.repo import is_blacklisted
 from bot.services.points import RuleError, change, fmt, write
 
 log = logging.getLogger(__name__)
-_publish_lock = asyncio.Lock()
+_publish_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
 RANKS = "23456789TJQKA"
 SUITS = "♦♣♥♠"
+JOIN_LABEL = "🪑 参加本局"
+GAME_NAMES = {"牛牛": "牛牛", "花花": "炸金花"}
+_ASSETS = Path(__file__).resolve().parents[1] / "assets" / "cards"
+_PHOTOS = {"牛牛": _ASSETS / "niuniu.jpg", "花花": _ASSETS / "zhajinhua.jpg"}
+_photo_ids: dict[tuple[int, str], str] = {}
+
+
+def _player_name(name: str) -> str:
+    # One short line per player keeps even an eight-player result inside a photo caption.
+    return escape(" ".join(name.split())[:28] or "玩家", quote=False)
+
+
+def opening_caption(kind: str, tid: int, stake: int, host: str, seats: int) -> str:
+    return (
+        f"<b>{GAME_NAMES[kind]}开桌了</b> · 第 {tid} 桌\n"
+        f"发起人　{_player_name(host)}\n\n"
+        f"🪙 每人 <b>{stake} 积分</b>　　🪑 已入座 <b>{seats}/8</b>\n"
+        "满 8 人立即开牌，60 秒时满 2 人自动开牌。\n"
+        "仅 1 人则退分。赢家获奖池 90%，抽水 10%。"
+    )
 
 
 def card_label(c):
@@ -61,11 +83,12 @@ def evaluate(kind, cards):
 
 async def seat(s, table, uid, name):
     if any(p[0] == uid for p in table.players):
-        return
+        return False
     if await is_blacklisted(s, uid):
         raise RuleError("当前无法参加。")
     await change(s, uid, -table.stake, f"seat:{table.id}:{uid}", "牌桌下注")
     table.players = [*table.players, [uid, name[:40]]]
+    return True
 
 
 async def open_table(chat, msg, kind, stake, uid, name):
@@ -112,7 +135,7 @@ async def settle(s, table, *, cancel=False):
             hand = deck[i * size : (i + 1) * size]
             score, label = evaluate(table.kind, hand)
             scores.append(score)
-            lines.append(f"{escape(name)}　{' '.join(map(card_label, hand))}　{label}")
+            lines.append(f"{_player_name(name)}　{' '.join(map(card_label, hand))}　{label}")
         uid, name = players[max(range(len(players)), key=scores.__getitem__)]
         pot = table.stake * len(players)
         fee = pot // 10
@@ -120,14 +143,20 @@ async def settle(s, table, *, cancel=False):
         await change(s, uid, payout, f"win:{table.id}", "牌桌赢家到账")
         lines += [
             f"奖池 {fmt(pot)} 分 · 抽水 {fmt(fee)} 分",
-            f"🏆 {escape(name)} 到账 {fmt(payout)} 分，净赢 {fmt(payout - table.stake)} 分",
+            f"🏆 {_player_name(name)} 到账 {fmt(payout)} 分，净赢 {fmt(payout - table.stake)} 分",
         ]
         result = "\n".join(lines)
     table.active = None
-    table.result = f"🃏 {table.kind} #{table.id}\n{result}"
+    table.result = f"🃏 <b>{GAME_NAMES[table.kind]}结算</b> · 第 {table.id} 桌\n{result}"
 
 
-async def join_table(chat, tid, uid, name):
+async def close_group_table(s, chat):
+    table = await s.scalar(select(CardTable).where(CardTable.active == 1, CardTable.chat_id == chat))
+    if table:
+        await settle(s, table, cancel=True)
+
+
+async def join_table(chat, tid, uid, name, *, message_id=None):
     async with write() as s:
         table = await s.get(CardTable, tid)
         if (
@@ -137,13 +166,51 @@ async def join_table(chat, tid, uid, name):
             or table.closes_at <= datetime.now(UTC)
         ):
             raise RuleError("本桌已停止报名。")
-        await seat(s, table, uid, name)
+        if message_id is not None and table.message_id != message_id:
+            raise RuleError("请稍后在本桌最新的开桌消息中参加。")
+        if not await seat(s, table, uid, name):
+            return False
         if len(table.players) == 8:
             await settle(s, table)
+        return True
+
+
+async def _send_opening(bot, table: CardTable, caption: str, markup: InlineKeyboardMarkup):
+    key = (bot.id, table.kind)
+    cached = _photo_ids.get(key)
+    try:
+        try:
+            sent = await bot.send_photo(
+                table.chat_id,
+                cached or FSInputFile(_PHOTOS[table.kind]),
+                caption=caption,
+                reply_markup=markup,
+            )
+        except TelegramBadRequest as exc:
+            if not cached or "file identifier" not in str(exc).lower():
+                raise
+            _photo_ids.pop(key, None)
+            sent = await bot.send_photo(
+                table.chat_id,
+                FSInputFile(_PHOTOS[table.kind]),
+                caption=caption,
+                reply_markup=markup,
+            )
+    except (TelegramForbiddenError, TelegramBadRequest) as exc:
+        error = str(exc).lower()
+        if (
+            "chat_send_photos_forbidden" not in error
+            and "not enough rights to send photos" not in error
+        ):
+            raise
+        return await bot.send_message(table.chat_id, caption, reply_markup=markup), False
+    if sent.photo:
+        _photo_ids[key] = sent.photo[-1].file_id
+    return sent, True
 
 
 async def publish(bot, tid):
-    async with _publish_lock:
+    async with _publish_locks.setdefault(tid, asyncio.Lock()):
         async with get_sessionmaker()() as s:
             table = await s.get(CardTable, tid)
         if not table or table.announced:
@@ -151,44 +218,68 @@ async def publish(bot, tid):
         markup = None
         body = table.result
         if table.active:
-            body = (
-                f"🃏 {table.kind} #{tid}　每人 {fmt(table.stake)} 分\n"
-                f"已入桌 {len(table.players)}/8 · 满员立即开牌，未满等 60 秒\n"
-                "赢家获奖池 90%，抽水 10%。同点按 ♠♥♣♦ 定胜负。"
+            body = opening_caption(
+                table.kind, tid, table.stake // 10, table.players[0][1], len(table.players)
             )
             markup = InlineKeyboardMarkup(
                 inline_keyboard=[
-                    [InlineKeyboardButton(text="🎮 参加本局", callback_data=f"cards:{tid}")]
+                    [InlineKeyboardButton(text=JOIN_LABEL, callback_data=f"cards:{tid}")]
                 ]
             )
         mid = table.message_id
+        photo = table.photo_post
         if mid:
             try:
-                await bot.edit_message_text(
-                    body, chat_id=table.chat_id, message_id=mid, reply_markup=markup
-                )
+                if photo:
+                    await bot.edit_message_caption(
+                        chat_id=table.chat_id, message_id=mid, caption=body, reply_markup=markup
+                    )
+                else:
+                    await bot.edit_message_text(
+                        body, chat_id=table.chat_id, message_id=mid, reply_markup=markup
+                    )
             except TelegramBadRequest as exc:
-                if "message is not modified" not in str(exc).lower():
-                    if "message to edit not found" not in str(exc).lower():
-                        raise
+                error = str(exc).lower()
+                if "message to edit not found" in error:
                     mid = None
+                elif "message is not modified" not in error:
+                    raise
         if not mid:
-            sent = await bot.send_message(table.chat_id, body, reply_markup=markup)
+            if table.active:
+                try:
+                    sent, photo = await _send_opening(bot, table, body, markup)
+                except (TelegramAPIError, TimeoutError, OSError):
+                    # A timed-out upload may still appear in Telegram. Close its
+                    # table atomically so a late button can never debit anyone.
+                    async with write() as s:
+                        fresh = await s.get(CardTable, tid)
+                        if fresh.active and not fresh.message_id:
+                            await settle(s, fresh, cancel=True)
+                    raise
+            else:
+                sent, photo = await bot.send_message(table.chat_id, body), False
             mid = sent.message_id
         async with write() as s:
             fresh = await s.get(CardTable, tid)
+            if fresh.active and not fresh.message_id:
+                fresh.closes_at = datetime.now(UTC) + timedelta(minutes=1)
             fresh.message_id = mid
+            fresh.photo_post = photo
             if table.result:
                 fresh.announced = True
 
 
-async def tick(bot, *, restart=False):
+async def settle_due(*, restart=False):
     async with get_sessionmaker()() as s:
         active = await s.scalar(select(CardTable).where(CardTable.active == 1))
     if active and (restart or active.closes_at <= datetime.now(UTC)):
         async with write() as s:
             table = await s.get(CardTable, active.id)
-            await settle(s, table, cancel=restart or not table.message_id)
+            if restart or table.closes_at <= datetime.now(UTC):
+                await settle(s, table, cancel=restart or not table.message_id)
+
+
+async def announce_pending(bot):
     async with get_sessionmaker()() as s:
         pending = list(
             await s.scalars(
@@ -210,3 +301,8 @@ async def tick(bot, *, restart=False):
                 table = await s.get(CardTable, tid)
                 table.retry_at = datetime.now(UTC) + timedelta(minutes=5)
             log.warning("牌桌 %s 结算公告发送失败", tid)
+
+
+async def tick(bot, *, restart=False):
+    await settle_due(restart=restart)
+    await announce_pending(bot)

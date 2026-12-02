@@ -19,7 +19,9 @@ from bot.utils.ids import parse_id
 
 GROUP = F.chat.type.in_({"group", "supergroup"})
 PRIVATE = F.chat.type == "private"
-GAME = re.compile(r"^(牛牛|花花)\s+([12])$")
+GAME = re.compile(r"(斗牛|炸金花)\s*([12])\s*(?:积分|分)?")
+GAME_PREFIX = re.compile(r"^(?:斗牛|炸金花)(?:\s|[0-9]|$)")
+KEYCAP_EMOJI = re.compile(r"[0-9#*]\ufe0f?\u20e3")
 
 
 def button(label, data):
@@ -65,10 +67,10 @@ def build_points_router():
         elif len(args) == 1 and m.chat.type in {"group", "supergroup"}:
             chat = m.chat.id
         else:
-            await m.answer("使用 /pointsgroup on 或 off，私聊时在末尾加群的数字 ID。")
+            await m.answer("在目标群发送 /pointsgroup on 或 /pointsgroup off。私聊时在末尾加上群编号。")
             return
         if args[0] not in {"on", "off"}:
-            await m.answer("请选择 on 或 off。")
+            await m.answer("请使用 /pointsgroup on 开启积分，或 /pointsgroup off 关闭积分。")
             return
         async with points.write() as s:
             row = await s.get(PointsGroup, chat)
@@ -76,6 +78,7 @@ def build_points_router():
                 s.add(PointsGroup(chat_id=chat))
             elif args[0] == "off" and row is not None:
                 await s.delete(row)
+                await cards.close_group_table(s, chat)
         await m.answer(f"群 {chat} 积分功能已" + ("开启。" if args[0] == "on" else "关闭。"))
 
     @router.message(PRIVATE, Command("baodi"), IsAdmin())
@@ -91,7 +94,7 @@ def build_points_router():
         gid = parse_id(target)
         if (target != "shop" and not gid) or len(lines) < 2:
             await m.answer(
-                "首行 /pointsstock shop（兑换）或 /pointsstock 抽奖编号（本场保底），随后每行一个账户。"
+                "第一行写 /pointsstock shop 或 /pointsstock 抽奖编号，从第二行起每行填一个账户。"
             )
             return
         try:
@@ -144,7 +147,6 @@ def build_points_router():
         await shop(m, m.from_user.id)
 
     @router.message(Command("points"))
-    @router.message(F.text == "积分")
     async def wallet(m: Message):
         if not m.from_user or m.from_user.is_bot or m.sender_chat:
             return
@@ -186,28 +188,36 @@ def build_points_router():
             return
         tid = int(cq.data.split(":")[1])
         try:
-            await cards.join_table(cq.message.chat.id, tid, cq.from_user.id, cq.from_user.full_name)
+            joined = await cards.join_table(
+                cq.message.chat.id, tid, cq.from_user.id, cq.from_user.full_name,
+                message_id=cq.message.message_id,
+            )
         except points.RuleError as e:
             await cq.answer(str(e), show_alert=True)
             return
-        await cq.answer("已参加本局。")
-        await cards.publish(cq.bot, tid)
+        if not joined:
+            await cq.answer("你已经在本桌了。")
+            return
+        try:
+            await cq.answer("已参加本局。")
+        finally:
+            await cards.publish(cq.bot, tid)
 
     @router.message(GROUP, StateFilter(None), F.text, ~F.text.startswith("/"))
     async def speech(m: Message):
         if not m.from_user or m.from_user.is_bot or m.sender_chat or m.forward_origin or m.via_bot:
             return
         body = m.text.strip()
-        if re.match(r"^(牛牛|花花)(?:\s|$)", body):
+        if GAME_PREFIX.match(body):
             match = GAME.fullmatch(body)
             if not match:
-                await m.reply("开桌请发「牛牛 1」「牛牛 2」「花花 1」或「花花 2」。")
+                await m.reply("发送「斗牛 1」或「炸金花 2」开桌，每人可押 1 或 2 分。")
                 return
             try:
                 tid = await cards.open_table(
                     m.chat.id,
                     m.message_id,
-                    match[1],
+                    "牛牛" if match[1] == "斗牛" else "花花",
                     int(match[2]),
                     m.from_user.id,
                     m.from_user.full_name,
@@ -216,9 +226,7 @@ def build_points_router():
                 await m.reply(str(e))
                 return
             await cards.publish(m.bot, tid)
-        elif (
-            body and not body.startswith("/") and body != "积分" and any(c.isalnum() for c in body)
-        ):
+        elif not body.startswith("/") and any(c.isalnum() for c in KEYCAP_EMOJI.sub("", body)):
             await points.credit_speech(m.chat.id, m.from_user.id, m.date)
 
     return router

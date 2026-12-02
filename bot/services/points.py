@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import secrets
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta, timezone
+from functools import lru_cache
 
 from sqlalchemy import func, select, text
 
@@ -18,8 +20,8 @@ from bot.db.models import (
     PointsEntry,
     PointsGroup,
     PointsWallet,
-    PrizeCode,
 )
+from bot.db.prize_repo import code_delivered_as_regular_prize, new_unique_codes
 from bot.db.repo import claim_giveaway, is_blacklisted
 from bot.prize_policy import CLAIM_WINDOW
 from bot.utils.prize_input import normalize_codes
@@ -27,6 +29,8 @@ from bot.utils.prize_input import normalize_codes
 PRICE = 200
 DAILY_LIMIT = 3
 BEIJING = timezone(timedelta(hours=8))
+SPEECH_CACHE_SIZE = 32768
+EXPIRY_BATCH_SIZE = 64
 
 
 class RuleError(ValueError):
@@ -75,14 +79,35 @@ def speech_key(uid, when):
     return f"speech:{uid}:{day_start(when).date()}"
 
 
+@lru_cache(maxsize=1)
+def _credited_speech(sessionmaker) -> OrderedDict[str, None]:
+    # A replacement database starts cold. Only committed credits enter this cache.
+    return OrderedDict()
+
+
 async def credit_speech(chat, uid, when):
     key = speech_key(uid, when)
-    async with get_sessionmaker()() as s:
-        if not await s.get(PointsGroup, chat) or await s.get(PointsEntry, key):
+    sm = get_sessionmaker()
+    cache = _credited_speech(sm)
+    if key in cache:
+        cache.move_to_end(key)
+        return
+    async with sm() as s:
+        enabled, credited, banned = (await s.execute(select(
+            select(PointsGroup.chat_id).where(PointsGroup.chat_id == chat).exists(),
+            select(PointsEntry.key).where(PointsEntry.key == key).exists(),
+            select(Blacklist.user_id).where(Blacklist.user_id == uid).exists(),
+        ))).one()
+    if not credited:
+        if not enabled or banned:
             return
-    async with write() as s:
-        if await s.get(PointsGroup, chat) and not await is_blacklisted(s, uid):
+        async with write() as s:
+            if not await s.get(PointsGroup, chat) or await is_blacklisted(s, uid):
+                return
             await change(s, uid, 10, key, "每日文字发言")
+    cache[key] = None
+    if len(cache) > SPEECH_CACHE_SIZE:
+        cache.popitem(last=False)
 
 
 async def eligible_count(s):
@@ -119,17 +144,16 @@ async def load_stock(s, gid, codes):
     codes = normalize_codes(codes)
     if not codes or any(len(code) > 2000 for code in codes):
         raise RuleError("请每行填写一个账户，每条最多 2000 字。")
-    existing = set(await s.scalars(select(PointsAccount.code).where(PointsAccount.code.in_(codes))))
-    existing.update(await s.scalars(select(PrizeCode.code).where(PrizeCode.code.in_(codes))))
-    for code in codes:
-        if code not in existing:
-            s.add(PointsAccount(code=code, giveaway_id=gid))
-    return len(codes) - len(existing)
+    new_codes = await new_unique_codes(s, gid, codes)
+    for code in new_codes:
+        s.add(PointsAccount(code=code, giveaway_id=gid))
+    return len(new_codes)
 
 
 def available(gid):
     return select(PointsAccount).where(
-        PointsAccount.giveaway_id == gid, PointsAccount.user_id.is_(None)
+        PointsAccount.giveaway_id == gid, PointsAccount.user_id.is_(None),
+        PointsAccount.claimed_at.is_(None), ~code_delivered_as_regular_prize(PointsAccount.code),
     )
 
 
@@ -203,10 +227,10 @@ async def refund_failed(s, gid, uid):
 
 async def close_pool(s, gid, valid):
     deadline = datetime.now(UTC) + CLAIM_WINDOW
-    items = await s.scalars(select(PointsAccount).where(PointsAccount.giveaway_id == gid))
+    items = await s.scalars(select(PointsAccount).where(
+        PointsAccount.giveaway_id == gid, PointsAccount.user_id.is_not(None)
+    ))
     for item in items:
-        if item.user_id is None:
-            continue
         if item.user_id in valid:
             item.deadline = deadline
             item.notify_after = datetime.now(UTC)
@@ -217,16 +241,20 @@ async def close_pool(s, gid, valid):
 async def expire_reservations():
     due = select(PointsAccount).where(
         PointsAccount.claimed_at.is_(None), PointsAccount.deadline <= datetime.now(UTC)
-    )
+    ).order_by(PointsAccount.deadline, PointsAccount.id)
     async with get_sessionmaker()() as s:
-        if not await s.scalar(due.limit(1)):
+        if not await s.scalar(due.with_only_columns(PointsAccount.id).limit(1)):
             return
-    async with write() as s:
-        for item in list(await s.scalars(due)):
-            await refund(s, item)
+    while True:
+        async with write() as s:
+            items = list(await s.scalars(due.limit(EXPIRY_BATCH_SIZE)))
+            for item in items:
+                await refund(s, item)
+        if len(items) < EXPIRY_BATCH_SIZE:
+            return
 
 
-async def collect(s, gid, uid):
+async def _collect_guarantee(s, gid, uid):
     """Call under the finished giveaway lock; never disclose an unearned reservation."""
     item = await reservation(s, gid, uid)
     if not item or not item.deadline:
@@ -236,9 +264,19 @@ async def collect(s, gid, uid):
         if now >= item.deadline:
             await refund(s, item)
             return None
+        if await s.scalar(select(code_delivered_as_regular_prize(item.code))):
+            replacement = await s.scalar(available(gid).order_by(PointsAccount.id).limit(1))
+            if replacement is None:
+                await refund(s, item)
+                return ["保底账户库存异常，已退回 20 积分。"]
+            receipt, deadline = item.receipt, item.deadline
+            item.user_id = item.receipt = item.deadline = item.notify_after = None
+            await s.flush()
+            replacement.user_id, replacement.receipt, replacement.deadline = uid, receipt, deadline
+            item = replacement
         item.claimed_at = now
         item.notify_after = None
-    return item.code
+    return ["🎁 保底账户", item.code]
 
 
 async def claim_bundle(gid, uid):
@@ -253,10 +291,9 @@ async def collect_bundle(s, gid, uid):
     gw = await claim_giveaway(s, gid, GiveawayStatus.finished)
     if not gw or gw.publishing or await is_blacklisted(s, uid):
         return None
-    code = await collect(s, gid, uid)
-    if not code:
+    lines = await _collect_guarantee(s, gid, uid)
+    if not lines:
         return None
-    lines = ["🎁 保底账户", code]
     awards = await prize_repo.current_winner_claims(s, gid, uid)
     tier = next(iter(awards), None)
     if tier is not None:

@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from sqlalchemy import case, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from bot.db.models import Giveaway, GiveawayStatus, PointsAccount, PrizeClaim, PrizeCode, WinnerLog
 from bot.db.repo import claim_giveaway, is_blacklisted
@@ -75,20 +76,36 @@ class WinnerClaim:
         return self.drawn_at + CLAIM_WINDOW
 
 
+def _used_stock(row):
+    claim = select(PrizeClaim.id).where(PrizeClaim.code_id == row.id).exists()
+    return (row.claimed_count > 0) | claim
+
+
+def code_delivered_as_regular_prize(code):
+    """Older releases could put the same code in a regular and a points pool."""
+    return select(PrizeCode.id).where(PrizeCode.code == code, _used_stock(PrizeCode)).exists()
+
+
 async def new_unique_codes(
-    session: AsyncSession, giveaway_id: int, codes: list[str]
+    session: AsyncSession, giveaway_id: int | None, codes: list[str]
 ) -> list[str]:
-    """Keep independent codes that aren't already stocked in this giveaway."""
+    """Prevent duplicate allocation across regular, guarantee and redemption pools."""
     normalized = normalize_codes(codes)
-    if not normalized:
-        return []
-    stocked = set(
-        await session.scalars(select(PrizeCode.code).where(PrizeCode.giveaway_id == giveaway_id))
+    blocked = _used_stock(PrizeCode) | (
+        PrizeCode.withdrawn_at.is_(None) & (Giveaway.status != GiveawayStatus.canceled)
     )
-    stocked.update(await session.scalars(
-        select(PointsAccount.code).where(PointsAccount.code.in_(normalized))
-    ))
-    return [code for code in normalized if code not in stocked]
+    if giveaway_id is not None:
+        blocked |= PrizeCode.giveaway_id == giveaway_id
+    existing = set()
+    for start in range(0, len(normalized), 500):
+        batch = normalized[start:start + 500]
+        existing.update(await session.scalars(
+            select(PrizeCode.code).join(Giveaway).where(PrizeCode.code.in_(batch), blocked)
+        ))
+        existing.update(await session.scalars(
+            select(PointsAccount.code).where(PointsAccount.code.in_(batch))
+        ))
+    return [code for code in normalized if code not in existing]
 
 
 async def add_codes(
@@ -155,23 +172,29 @@ async def add_codes(
 
 
 def _claimable_unique_codes(giveaway_id: int):
-    """Only the first stocked copy of each unused code is available."""
-    claimed_code_ids = select(PrizeClaim.code_id).where(PrizeClaim.giveaway_id == giveaway_id)
-    unavailable = select(PrizeCode.code).where(
-        PrizeCode.giveaway_id == giveaway_id,
-        (PrizeCode.claimed_count > 0)
-        | PrizeCode.id.in_(claimed_code_ids)
-        | PrizeCode.withdrawn_at.is_not(None),
+    """Legacy duplicate rows must not issue a second copy or undo a withdrawal."""
+    other = aliased(PrizeCode)
+    # A later import into a different giveaway may reuse an explicitly returned code.
+    already_withdrawn = other.withdrawn_at.is_not(None) & (
+        (other.giveaway_id == PrizeCode.giveaway_id) | (other.withdrawn_at >= PrizeCode.created_at)
     )
-    return (
-        select(func.min(PrizeCode.id))
-        .where(
-            PrizeCode.giveaway_id == giveaway_id,
-            PrizeCode.claimed_count == 0,
-            PrizeCode.claimed_count < PrizeCode.max_claims,
-            PrizeCode.code.not_in(unavailable),
-        )
-        .group_by(PrizeCode.code)
+    earlier_stock = (
+        (other.id < PrizeCode.id) & other.withdrawn_at.is_(None)
+        & (Giveaway.status != GiveawayStatus.canceled)
+    )
+    conflict = (
+        select(other.id)
+        .join(Giveaway, Giveaway.id == other.giveaway_id)
+        .where(other.code == PrizeCode.code, _used_stock(other) | already_withdrawn | earlier_stock)
+        .correlate(PrizeCode)
+        .exists()
+    )
+    return select(PrizeCode.id).where(
+        PrizeCode.giveaway_id == giveaway_id,
+        PrizeCode.withdrawn_at.is_(None),
+        PrizeCode.claimed_count < PrizeCode.max_claims,
+        ~conflict,
+        ~select(PointsAccount.id).where(PointsAccount.code == PrizeCode.code).exists(),
     )
 
 
@@ -359,6 +382,23 @@ async def claim_code(
             PrizeCode.claimed_count == 0,
             PrizeCode.id.in_(_claimable_unique_codes(giveaway_id)),
         )
+    else:
+        # Historical shared prizes can still be delivered to multiple winners.
+        # Never hand out an account allocated to a separate exclusive pool.
+        exclusive = aliased(PrizeCode)
+        exclusive_conflict = (
+            select(exclusive.id).join(Giveaway, Giveaway.id == exclusive.giveaway_id)
+            .where(
+                exclusive.code == PrizeCode.code, Giveaway.prize_mode == "unique",
+                _used_stock(exclusive) | (
+                    (exclusive.id < PrizeCode.id) & exclusive.withdrawn_at.is_(None)
+                    & (Giveaway.status != GiveawayStatus.canceled)
+                ),
+            )
+            .correlate(PrizeCode).exists()
+        )
+        points_conflict = select(PointsAccount.id).where(PointsAccount.code == PrizeCode.code).exists()
+        available = available.where(~exclusive_conflict, ~points_conflict)
     row = await session.scalar(available.order_by(PrizeCode.id).limit(1))
     if row is None:
         return ClaimOutcome(CLAIM_EMPTY)

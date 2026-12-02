@@ -6,14 +6,17 @@ from uuid import uuid4
 
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatType
-from aiogram.filters import Command, StateFilter
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+from aiogram.filters import Command, CommandObject, StateFilter
+from aiogram.filters.callback_data import CallbackData
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from bot.callbacks.factories import PrizeDraftCb
 from bot.db.models import Giveaway, GiveawayStatus
 from bot.filters.admin import IsAdmin
+from bot.filters.draft_input import STOCK_CONTROL, draft_input
 from bot.handlers.common import answer_notice, lang_of
 from bot.i18n import t
 from bot.keyboards.admin import admin_giveaway_panel
@@ -23,13 +26,12 @@ from bot.services.channels import (
     resolve_publication_targets,
     validate_channels,
 )
-from bot.services.publication import publish_created
+from bot.services.publication import publish_created, render_running_post
 from bot.services.scheduler import GiveawayScheduler
 from bot.settings import get_settings
-from bot.utils.esc import Raw, esc_list
+from bot.utils.esc import Raw, esc_list, telegram_text_length
+from bot.utils.ids import MAX_DB_ID
 from bot.utils.prize_input import (
-    ACCEPT_TEXTS,
-    RESET_TEXTS,
     parse_input,
     review_controls,
     serialize_draft,
@@ -58,6 +60,34 @@ class GiveawayDraft(StatesGroup):
     waiting_confirm = State()
 
 
+class ChannelPostCb(CallbackData, prefix="chpost"):
+    token: str
+    enabled: bool
+
+
+def _channel_post_controls(token: str, enabled: bool) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+        text=("☑️" if enabled else "⬜") + " 同时发布到频道",
+        callback_data=ChannelPostCb(token=token, enabled=not enabled).pack(),
+    )]])
+
+
+async def _post_fits(message: Message, state: FSMContext, data: dict, mode: str) -> bool:
+    # Use the production template, reserving room for the final ID, count and commitment.
+    draft = Giveaway(
+        id=MAX_DB_ID, title=data.get("title", ""), description=data.get("description", ""),
+        prize_tiers=data["prizes"], prize_mode=mode, required_channels=data.get("channels", []),
+        required_groups=data.get("groups", []), end_at=datetime.fromisoformat(data["end_at_iso"]),
+        draw_mode=data.get("draw_mode", "time"), target_participants=data.get("target_participants"),
+        status=GiveawayStatus.running, draw_commit="0" * 64,
+    )
+    if telegram_text_length(render_running_post(draft, MAX_DB_ID)) <= 4096:
+        return True
+    await state.set_state(GiveawayDraft.waiting_description)
+    await message.answer("抽奖帖超过 4096 字。请重新发送较短的说明（发送 - 可跳过），再精简奖项或必加群组。")
+    return False
+
+
 async def _show_confirmation(message: Message, state: FSMContext, lang: str) -> None:
     data = await state.get_data()
     end_at = datetime.fromisoformat(data["end_at_iso"])
@@ -68,6 +98,12 @@ async def _show_confirmation(message: Message, state: FSMContext, lang: str) -> 
         if data.get("prize_mode") != "none"
         else None
     )
+    publish_channels = data.get("channels") and data.get("publish_to_channels", True)
+    destinations = []
+    if publish_channels:
+        destinations.append("上述必加频道")
+    if data.get("groups"):
+        destinations.append("上述必加群组")
     await message.answer(
         t(
             "fsm.confirm",
@@ -84,6 +120,7 @@ async def _show_confirmation(message: Message, state: FSMContext, lang: str) -> 
             ),
             prizemode=t(f"fsm.mode_{data.get('prize_mode', 'none')}", lang),
             inventory=_inventory_summary(data, lang),
+            destinations="、".join(destinations) or "未选择",
         ),
         reply_markup=controls,
     )
@@ -129,7 +166,7 @@ def _inventory_summary(data: dict, lang: str) -> str:
 async def _reset_all_codes(message: Message, state: FSMContext, lang: str) -> None:
     data = await state.get_data()
     if (request_id := data.get("request_id")) and (
-        await gw_service.get_creation(message.from_user.id, request_id)
+        await gw_service.get_creation(state.key.user_id, request_id)
     ):
         await message.answer(t("fsm.confirm_hint", lang))
         return
@@ -205,10 +242,14 @@ async def _save_draft(
         await state.set_state(GiveawayDraft.waiting_channels)
         await message.answer(t("fsm.no_destinations", lang))
         return None
+    mode = str(data.get("prize_mode") or "none")
+    if not await _post_fits(message, state, data, mode):
+        return None
     # 发布前重新检查权限并解析真实编号，相同目标的用户名/编号只发布一次。
     try:
         targets = await resolve_publication_targets(
-            bot, data["channels"], data.get("groups", [])
+            bot, data["channels"], data.get("groups", []),
+            publish_to_channels=data.get("publish_to_channels", True),
         )
     except ValueError as exc:
         await message.answer(t("fsm.publish_check_failed", lang) + "\n" + esc_list([str(exc)]))
@@ -216,7 +257,6 @@ async def _save_draft(
     except Exception:
         await message.answer(t("fsm.publish_check_failed", lang))
         return None
-    mode = str(data.get("prize_mode") or "none")
     try:
         gw = await gw_service.create(
             creator_id=message.from_user.id,
@@ -248,7 +288,7 @@ def build_admin_create_router() -> Router:
     router = Router(name="admin_create")
     router.message.filter(IsAdmin())
 
-    @router.message(Command("cancel"), StateFilter(GiveawayDraft))
+    @router.message(Command("cancel", magic=~F.args), StateFilter(GiveawayDraft))
     @serialize_draft
     async def on_cancel(message: Message, state: FSMContext, scheduler: GiveawayScheduler) -> None:
         await state.clear()
@@ -268,7 +308,7 @@ def build_admin_create_router() -> Router:
         await state.set_state(GiveawayDraft.waiting_title)
         await message.answer(t("fsm.enter_title", lang))
 
-    @router.message(GiveawayDraft.waiting_title)
+    @router.message(GiveawayDraft.waiting_title, draft_input)
     async def step_title(message: Message, state: FSMContext) -> None:
         lang = await lang_of(message.from_user.id)
         title = (message.text or "").strip()
@@ -279,7 +319,7 @@ def build_admin_create_router() -> Router:
         await state.set_state(GiveawayDraft.waiting_description)
         await message.answer(t("fsm.enter_description", lang))
 
-    @router.message(GiveawayDraft.waiting_description)
+    @router.message(GiveawayDraft.waiting_description, draft_input)
     async def step_description(message: Message, state: FSMContext) -> None:
         lang = await lang_of(message.from_user.id)
         text = (message.text or "").strip()
@@ -288,7 +328,7 @@ def build_admin_create_router() -> Router:
         await state.set_state(GiveawayDraft.waiting_prizes)
         await message.answer(t("fsm.enter_prizes", lang))
 
-    @router.message(GiveawayDraft.waiting_prizes)
+    @router.message(GiveawayDraft.waiting_prizes, draft_input)
     async def step_prizes(message: Message, state: FSMContext) -> None:
         lang = await lang_of(message.from_user.id)
         prizes = parse_prizes(message.text or "")
@@ -303,7 +343,8 @@ def build_admin_create_router() -> Router:
         await state.set_state(GiveawayDraft.waiting_channels)
         await message.answer(t("fsm.enter_channels", lang))
 
-    @router.message(GiveawayDraft.waiting_channels)
+    @router.message(GiveawayDraft.waiting_channels, draft_input)
+    @serialize_draft
     async def step_channels(message: Message, state: FSMContext, bot: Bot) -> None:
         lang = await lang_of(message.from_user.id)
         try:
@@ -315,15 +356,52 @@ def build_admin_create_router() -> Router:
             # A channel the bot cannot read would make membership checks
             # fail closed for everybody (TelegramAPIError -> "not a member"),
             # so the giveaway could never be won. Catch it at creation.
-            missing = await validate_channels(bot, channels, expected_type="channel")
+            missing = await validate_channels(
+                bot, channels, expected_type="channel", require_post_permission=False,
+            )
             if missing:
                 await message.answer(t("fsm.bad_channels", lang, channels=esc_list(missing)))
                 return
-        await state.update_data(channels=channels)
+        token = uuid4().hex
+        await state.update_data(channels=channels, publish_to_channels=True, channel_post_token=token)
         await state.set_state(GiveawayDraft.waiting_groups)
-        await message.answer(t("fsm.enter_groups", lang))
+        prompt = t("fsm.enter_groups", lang)
+        if channels:
+            prompt += "\n\n" + t("fsm.channel_post_hint", lang)
+        await message.answer(prompt, reply_markup=_channel_post_controls(token, True) if channels else None)
 
-    @router.message(GiveawayDraft.waiting_groups)
+    @router.callback_query(ChannelPostCb.filter())
+    @serialize_draft
+    async def set_channel_post(cq: CallbackQuery, callback_data: ChannelPostCb, state: FSMContext) -> None:
+        if not await IsAdmin()(cq):
+            await cq.answer(t("common.not_admin"), show_alert=True)
+            return
+        uid = cq.from_user.id
+        message = cq.message
+        data = await state.get_data()
+        if (
+            not isinstance(message, Message) or message.chat.type != ChatType.PRIVATE or message.chat.id != uid
+            or state.key.user_id != uid or await state.get_state() != GiveawayDraft.waiting_groups.state
+            or data.get("channel_post_token") != callback_data.token or not data.get("channels")
+        ):
+            await cq.answer(t("prize.draft_stale"), show_alert=True)
+            return
+        enabled = callback_data.enabled
+        markup = _channel_post_controls(callback_data.token, enabled)
+        try:
+            await message.edit_reply_markup(reply_markup=markup)
+        except TelegramBadRequest as exc:
+            if "message is not modified" not in str(exc).lower():
+                await cq.answer(t("fsm.channel_post_retry"), show_alert=True)
+                return
+        except TelegramAPIError:
+            await cq.answer(t("fsm.channel_post_retry"), show_alert=True)
+            return
+        await state.update_data(publish_to_channels=enabled)
+        await cq.answer(t("fsm.channel_post_on" if enabled else "fsm.channel_post_off"))
+
+    @router.message(GiveawayDraft.waiting_groups, draft_input)
+    @serialize_draft
     async def step_groups(message: Message, state: FSMContext, bot: Bot) -> None:
         lang = await lang_of(message.from_user.id)
         try:
@@ -339,11 +417,19 @@ def build_admin_create_router() -> Router:
         if not groups and not data.get("channels"):
             await message.answer(t("fsm.no_destinations", lang))
             return
+        if not groups and not data.get("publish_to_channels", True):
+            await message.answer(t("fsm.need_publish_group", lang))
+            return
+        if data.get("channels") and data.get("publish_to_channels", True):
+            missing = await validate_channels(bot, data["channels"], expected_type="channel")
+            if missing:
+                await message.answer(t("fsm.channel_post_denied", lang, channels="\n".join(missing)))
+                return
         await state.update_data(groups=groups)
         await state.set_state(GiveawayDraft.waiting_duration)
         await message.answer(t("fsm.enter_duration", lang))
 
-    @router.message(GiveawayDraft.waiting_duration)
+    @router.message(GiveawayDraft.waiting_duration, draft_input)
     async def step_duration(message: Message, state: FSMContext) -> None:
         lang = await lang_of(message.from_user.id)
         tz = get_settings().tz
@@ -358,17 +444,19 @@ def build_admin_create_router() -> Router:
         await state.set_state(GiveawayDraft.waiting_prizemode)
         await message.answer(t("fsm.enter_prizemode", lang))
 
-    @router.message(GiveawayDraft.waiting_prizemode)
+    @router.message(GiveawayDraft.waiting_prizemode, draft_input)
     @serialize_draft
     async def step_prizemode(message: Message, state: FSMContext) -> None:
         lang = await lang_of(message.from_user.id)
         text = (message.text or "").strip().lower()
-        if text in {"0", "none", "no", "n", "off", "否", "不"}:
+        if text in {"0", "none", "no", "n", "off", "否", "不", "主办方联系", "人工发奖"}:
             mode = "none"
-        elif text in {"1", "unique", "code", "codes", "独立码", "码"}:
+        elif text in {"1", "unique", "code", "codes", "一人一码", "独立码", "码"}:
             mode = "unique"
         else:
             await message.answer(t("fsm.bad_prizemode", lang))
+            return
+        if not await _post_fits(message, state, await state.get_data(), mode):
             return
         await state.update_data(
             prize_mode=mode,
@@ -383,9 +471,10 @@ def build_admin_create_router() -> Router:
         await state.set_state(GiveawayDraft.waiting_codes)
         await _ask_codes(message, state, lang)
 
-    @router.message(StateFilter(GiveawayDraft.waiting_codes, GiveawayDraft.waiting_codes_review))
+    @router.message(StateFilter(GiveawayDraft.waiting_codes, GiveawayDraft.waiting_codes_review), STOCK_CONTROL)
+    @router.message(StateFilter(GiveawayDraft.waiting_codes, GiveawayDraft.waiting_codes_review), draft_input)
     @serialize_draft
-    async def step_codes(message: Message, state: FSMContext) -> None:
+    async def step_codes(message: Message, state: FSMContext, command: CommandObject | None = None) -> None:
         current = await state.get_state()
         if current not in {
             GiveawayDraft.waiting_codes.state,
@@ -394,13 +483,13 @@ def build_admin_create_router() -> Router:
             return
         lang = await lang_of(message.from_user.id)
         raw = (message.text or "").strip()
-        if raw in RESET_TEXTS:
+        if command and command.command == "reset":
             await _reset_all_codes(message, state, lang)
             return
-        if current == GiveawayDraft.waiting_codes_review.state and raw.lower() in ACCEPT_TEXTS:
+        if command and current == GiveawayDraft.waiting_codes_review.state:
             await _accept_codes(message, state, lang)
             return
-        if not raw:
+        if command or not raw:
             await message.answer(t("fsm.bad_codes", lang))
             return
         data = await state.get_data()
@@ -436,22 +525,23 @@ def build_admin_create_router() -> Router:
             await _accept_codes(cq.message, state, "zh")
         await cq.answer()
 
-    @router.message(GiveawayDraft.waiting_confirm)
+    @router.message(GiveawayDraft.waiting_confirm, Command("publish", "reset", "confirm", magic=~F.args))
+    @router.message(GiveawayDraft.waiting_confirm, draft_input)
     @serialize_draft
     async def step_confirm(
         message: Message,
         state: FSMContext,
         bot: Bot,
         scheduler: GiveawayScheduler,
+        command: CommandObject | None = None,
     ) -> None:
         if await state.get_state() != GiveawayDraft.waiting_confirm.state:
             return
         lang = await lang_of(message.from_user.id)
-        text = (message.text or "").strip()
-        if text in RESET_TEXTS:
+        if command and command.command == "reset":
             await _reset_all_codes(message, state, lang)
             return
-        if text.lower() not in {"确认", "ok"}:
+        if command is None or command.command != "publish":
             await message.answer(t("fsm.confirm_hint", lang))
             return
 
@@ -488,6 +578,10 @@ def build_admin_create_router() -> Router:
                     names="、".join(result.failed),
                 )
             )
+        if result.pin_pending:
+            await message.answer(t("fsm.pin_pending", lang, id=gw.id, names="、".join(result.pin_pending)))
+        if result.discussion_pending:
+            await message.answer(t("fsm.discussion_pending", lang, id=gw.id, names="、".join(result.discussion_pending)))
 
         # Admin controls stay in the admin chat on purpose: the public post
         # only carries the join button.

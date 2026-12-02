@@ -110,12 +110,11 @@
             <section id="step-locations" class="panel form-section">
                 <div class="section-title-row">
                     <h3><span class="step-badge">2</span>发布位置与报名条件</h3>
-                    <span class="hint">单选或多选皆可</span>
                 </div>
-                <p class="hint" id="location-guide">支持只选 1 个频道或 1 个群组，也支持同时添加多个频道和群组（每行一处）；参与者须全部加入才能报名。</p>
+                <p class="hint" id="location-guide">参与者须加入下方填写的所有频道和群组才能报名。</p>
 
                 <div class="field-group">
-                    <span class="field-label">发布范围</span>
+                    <span class="field-label">报名须加入</span>
                     <div class="segmented-radios three">
                         <label class="segmented-item">
                             <input type="radio" name="location_scope" value="both" checked>
@@ -140,6 +139,13 @@
                     <div id="channels-saved" class="saved-picks" hidden></div>
                     <textarea id="create-channels" name="channels" rows="2" placeholder="官方频道 | https://t.me/your_channel" aria-describedby="location-guide private-guide"></textarea>
                     <div class="parsed-chips" id="channels-preview"></div>
+                    <label class="choice-card">
+                        <input type="checkbox" name="publish_to_channels" checked aria-describedby="channel-post-hint">
+                        <span class="choice-body">
+                            <strong>同时发布到频道</strong>
+                            <span class="hint" id="channel-post-hint">取消勾选后，频道仅用于报名校验。请至少填写一个发布群组。</span>
+                        </span>
+                    </label>
                 </div>
 
                 <div id="groups-field" class="field-group">
