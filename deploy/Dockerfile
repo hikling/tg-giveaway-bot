@@ -9,7 +9,8 @@ ENV PYTHONUNBUFFERED=1 \
 WORKDIR /app
 
 COPY requirements.txt ./
-RUN pip install -r requirements.txt
+RUN python -m pip install --upgrade 'pip>=26.2,<27' \
+    && python -m pip install -r requirements.txt
 
 COPY bot ./bot
 COPY locales ./locales

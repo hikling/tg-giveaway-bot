@@ -13,6 +13,7 @@ from bot.db.models import (
     AdminUser,
     Blacklist,
     Giveaway,
+    GiveawayPost,
     GiveawayStatus,
     Participant,
     PoetryAttempt,
@@ -191,6 +192,18 @@ async def get_giveaway(session: AsyncSession, giveaway_id: int) -> Giveaway | No
 async def get_giveaway_view(session: AsyncSession, giveaway_id: int) -> GiveawayView | None:
     gw = await session.get(Giveaway, giveaway_id)
     return GiveawayView.of(gw) if gw else None
+
+
+async def giveaway_post_locations(
+    session: AsyncSession, gid: int, legacy_chat: int | None, legacy_message: int | None
+) -> list[tuple[int, int]]:
+    rows = await session.execute(select(GiveawayPost.chat_id, GiveawayPost.message_id).where(
+        GiveawayPost.giveaway_id == gid, GiveawayPost.message_id.is_not(None)
+    ))
+    locations = dict(rows.tuples().all())
+    if legacy_chat and legacy_message:
+        locations.setdefault(legacy_chat, legacy_message)
+    return list(locations.items())
 
 
 async def list_running_giveaways(session: AsyncSession) -> Sequence[Giveaway]:

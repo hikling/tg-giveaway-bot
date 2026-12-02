@@ -14,7 +14,7 @@ from sqlalchemy import select
 from bot.callbacks.factories import ClaimCb
 from bot.db import prize_repo
 from bot.db.base import get_engine, init_db
-from bot.db.models import Giveaway, GiveawayStatus, PrizeClaim, PrizeCode
+from bot.db.models import Giveaway, GiveawayStatus, PointsAccount, PrizeClaim, PrizeCode
 from bot.db.prize_repo import CLAIM_ALREADY, CLAIM_EMPTY, CLAIM_EXPIRED, CLAIM_INELIGIBLE, CLAIM_OK
 from bot.db.repo import add_participant, ban_user, list_winners, log_winners, replace_tier_winners
 from bot.handlers.prize import build_prize_admin_router, build_prize_router
@@ -570,9 +570,41 @@ async def test_expired_undrawn_and_publishing_prizes_never_leak_through_claim_or
         code = await session.scalar(select(PrizeCode).where(PrizeCode.giveaway_id == gid_pub))
         code.claimed_count = 1
         session.add(PrizeClaim(giveaway_id=gid_pub, user_id=WINNER, tier_name=TIER, code_id=code.id))
+        now = datetime.now(UTC)
+        for gid in (gid_undrawn, gid_pub):
+            session.add(PointsAccount(
+                giveaway_id=gid, user_id=WINNER, code=f"invalid-bonus-{gid}",
+                claimed_at=now, deadline=now + timedelta(hours=1),
+            ))
         await session.commit()
 
     history = _message(WINNER)
     await _handler("on_myprizes")(history, bot, Mock())
     history.answer.assert_awaited_once_with(t("prize.myprizes_empty"))
     assert bot.sent == []
+
+
+async def test_prize_history_preserves_only_claims_inside_the_draw_window(
+    bot, sessionmaker, due_giveaway
+):
+    drawn_at = datetime.now(UTC) - timedelta(days=3)
+    for label, claimed_at in (
+        ("early", drawn_at - timedelta(seconds=1)),
+        ("late", drawn_at + CLAIM_WINDOW),
+        ("valid", drawn_at + timedelta(minutes=1)),
+    ):
+        gid = await due_giveaway(prize_mode="unique")
+        await _record_winners(sessionmaker, gid, [(WINNER, TIER)], drawn_at=drawn_at)
+        async with sessionmaker.begin() as session:
+            code = PrizeCode(giveaway_id=gid, tier_name=TIER, code=f"{label}-regular", claimed_count=1)
+            session.add(code)
+            await session.flush()
+            session.add_all([
+                PrizeClaim(giveaway_id=gid, user_id=WINNER, tier_name=TIER, code_id=code.id, claimed_at=claimed_at),
+                PointsAccount(giveaway_id=gid, user_id=WINNER, code=f"{label}-bonus",
+                              claimed_at=claimed_at, deadline=drawn_at + CLAIM_WINDOW),
+            ])
+    await _handler("on_myprizes")(_message(WINNER), bot, Mock())
+    [(chat, text, _)] = bot.sent
+    assert chat == WINNER and "valid-regular" in text and "valid-bonus" in text
+    assert "early-" not in text and "late-" not in text

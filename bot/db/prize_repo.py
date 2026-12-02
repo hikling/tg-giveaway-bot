@@ -81,6 +81,16 @@ def _used_stock(row):
     return (row.claimed_count > 0) | claim
 
 
+def _claimed_count():
+    claims = (
+        select(func.count(PrizeClaim.id))
+        .where(PrizeClaim.code_id == PrizeCode.id)
+        .correlate(PrizeCode)
+        .scalar_subquery()
+    )
+    return case((claims > PrizeCode.claimed_count, claims), else_=PrizeCode.claimed_count)
+
+
 def code_delivered_as_regular_prize(code):
     """Older releases could put the same code in a regular and a points pool."""
     return select(PrizeCode.id).where(PrizeCode.code == code, _used_stock(PrizeCode)).exists()
@@ -133,16 +143,8 @@ async def add_codes(
         codes = normalize_codes(codes)
         if codes:
             # Honor old claim rows even when an earlier version left the stock counter at zero.
-            claim_count = (
-                select(func.count(PrizeClaim.id))
-                .where(PrizeClaim.code_id == PrizeCode.id)
-                .correlate(PrizeCode)
-                .scalar_subquery()
-            )
-            used = (PrizeCode.claimed_count > 0) | (claim_count > 0)
-            consumed = case(
-                (claim_count > PrizeCode.claimed_count, claim_count), else_=PrizeCode.claimed_count
-            )
+            consumed = _claimed_count()
+            used = _used_stock(PrizeCode)
             await session.execute(
                 delete(PrizeCode).where(
                     PrizeCode.giveaway_id == giveaway_id,
@@ -274,10 +276,11 @@ async def stock_by_tier(session: AsyncSession, giveaway_id: int) -> dict[str, Ti
     if giveaway is None:
         return {}
     recoverable_tiers: set[str] = set()
+    claimed = _claimed_count()
     total = func.sum(PrizeCode.max_claims)
     if giveaway.prize_mode == "unique":
         available = case((PrizeCode.id.in_(_claimable_unique_codes(giveaway_id)), 1), else_=0)
-        total = func.sum(PrizeCode.claimed_count + available)
+        total = func.sum(claimed + available)
         if giveaway.status == GiveawayStatus.finished and not giveaway.publishing:
             recoverable_tiers = set(
                 await session.scalars(_recoverable_tiers(giveaway_id, datetime.now(UTC)))
@@ -287,7 +290,7 @@ async def stock_by_tier(session: AsyncSession, giveaway_id: int) -> dict[str, Ti
             select(
                 PrizeCode.tier_name,
                 total,
-                func.sum(PrizeCode.claimed_count),
+                func.sum(claimed),
                 func.count(PrizeCode.withdrawn_at),
             )
             .where(PrizeCode.giveaway_id == giveaway_id)
@@ -374,6 +377,8 @@ async def claim_code(
     if winner.claimed or await has_claim(session, giveaway_id=giveaway_id, user_id=user_id):
         return ClaimOutcome(CLAIM_ALREADY)
     now = datetime.now(UTC)
+    if now < winner.drawn_at:
+        return ClaimOutcome(CLAIM_INELIGIBLE)
     if winner.deadline <= now:
         return ClaimOutcome(CLAIM_EXPIRED)
 
@@ -443,6 +448,19 @@ async def claim_code(
 
 async def my_prizes(session: AsyncSession, user_id: int) -> list[PrizeView]:
     """Everything this user has already claimed, newest first."""
+    awarded_at = (
+        select(WinnerLog.drawn_at)
+        .where(
+            WinnerLog.giveaway_id == PrizeClaim.giveaway_id,
+            WinnerLog.user_id == PrizeClaim.user_id,
+            WinnerLog.tier_name == PrizeClaim.tier_name,
+            WinnerLog.drawn_at <= PrizeClaim.claimed_at,
+            or_(WinnerLog.replaced_at.is_(None), PrizeClaim.claimed_at < WinnerLog.replaced_at),
+        )
+        .order_by(WinnerLog.drawn_at.desc())
+        .limit(1)
+        .scalar_subquery()
+    )
     rows = (
         await session.execute(
             select(
@@ -451,6 +469,7 @@ async def my_prizes(session: AsyncSession, user_id: int) -> list[PrizeView]:
                 PrizeClaim.tier_name,
                 PrizeCode.code,
                 PrizeClaim.claimed_at,
+                awarded_at.label("awarded_at"),
             )
             .join(PrizeCode, PrizeCode.id == PrizeClaim.code_id)
             .join(Giveaway, Giveaway.id == PrizeClaim.giveaway_id)
@@ -461,18 +480,6 @@ async def my_prizes(session: AsyncSession, user_id: int) -> list[PrizeView]:
                 Giveaway.prize_mode.in_(SELF_SERVICE_MODES),
                 PrizeCode.giveaway_id == PrizeClaim.giveaway_id,
                 PrizeCode.tier_name == PrizeClaim.tier_name,
-                select(WinnerLog.id)
-                .where(
-                    WinnerLog.giveaway_id == PrizeClaim.giveaway_id,
-                    WinnerLog.user_id == PrizeClaim.user_id,
-                    WinnerLog.tier_name == PrizeClaim.tier_name,
-                    WinnerLog.drawn_at <= PrizeClaim.claimed_at,
-                    or_(
-                        WinnerLog.replaced_at.is_(None),
-                        PrizeClaim.claimed_at < WinnerLog.replaced_at,
-                    ),
-                )
-                .exists(),
             )
             .order_by(PrizeClaim.claimed_at.desc(), PrizeClaim.id.desc())
         )
@@ -485,5 +492,6 @@ async def my_prizes(session: AsyncSession, user_id: int) -> list[PrizeView]:
             code=code,
             claimed_at=claimed_at,
         )
-        for gid, title, tier, code, claimed_at in rows
+        for gid, title, tier, code, claimed_at, drawn_at in rows
+        if drawn_at is not None and claimed_at < drawn_at + CLAIM_WINDOW
     ]

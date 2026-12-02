@@ -43,7 +43,7 @@ async def test_slash_commands_dispatch_permissions_groups_stock_and_drafts(
             )
             await dispatcher.feed_update(bot, Update(update_id=mid, message=message))
 
-        for retired_text in ("帮助", "积分", "领奖 123", "新建抽奖", "兑换入库\n已停用"):
+        for retired_text in ("帮助", "我的积分", "领奖 123", "新建抽奖", "兑换入库\n已停用"):
             await send(retired_text)
         await send("开启积分", group)
         await send("/pointsgroup on", group, player)
@@ -74,6 +74,8 @@ async def test_slash_commands_dispatch_permissions_groups_stock_and_drafts(
         assert (await state.get_state()).endswith(":waiting_title")
         await send("/list")
         assert (await state.get_state()).endswith(":waiting_title")
+        await send("积分")
+        assert (await state.get_data())["title"] == "积分"
         await send("/cancel")
         assert await state.get_state() is None
         await send(f"/addcodes {gid} Steam card")

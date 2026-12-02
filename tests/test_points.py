@@ -20,9 +20,10 @@ async def fund(s, uid, units=200):
 
 
 async def test_cross_group_daily_credit(sessionmaker):
-    async with points.write() as s:
-        s.add_all([PointsGroup(chat_id=-1), PointsGroup(chat_id=-2)])
     when = datetime(2026, 12, 1, 15, 59, tzinfo=UTC)
+    async with points.write() as s:
+        s.add_all([PointsGroup(chat_id=chat, enabled_at=when) for chat in (-1, -2)])
+    assert await points.check_in(-1, 33, when - timedelta(seconds=1)) is None
     await asyncio.gather(*(points.check_in(-1 - i % 2, 33, when) for i in range(8)))
     assert await points.check_in(-3, 33, when + timedelta(minutes=1)) is None
     async with sessionmaker() as s:
@@ -217,6 +218,8 @@ async def test_dispatch_points_command_and_admin_report(sessionmaker):
 
         await feed(2, group, text="/points")
         assert "0 分" in bot.session.make_request.await_args.args[1].text
+        await feed(201, group, actor=pre_only, text="积分")
+        assert bot.session.make_request.await_args.args[1].text == "💰 当前可用积分：0 分"
 
         await feed(3, group, actor=member, text="🌻")
         await feed(30, group, actor=member, text="1️⃣ 2⃣")
@@ -256,6 +259,8 @@ async def test_dispatch_points_command_and_admin_report(sessionmaker):
         await feed(64, group, text="/points7d 2.5")
         award_notice = bot.session.make_request.await_args.args[1].text
         assert "1 位成员" in award_notice and "2.5 分" in award_notice
+        await feed(202, group, actor=member, text="积分")
+        assert bot.session.make_request.await_args.args[1].text == "💰 当前可用积分：3.5 分"
         async with sessionmaker() as s:
             assert await points.balance(s, member.id) == 35
             assert await points.balance(s, pre_only.id) == 0

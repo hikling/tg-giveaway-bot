@@ -12,10 +12,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy import select, update
 
 from bot.callbacks.factories import JoinCb
 from bot.db import repo
-from bot.db.models import GiveawayStatus
+from bot.db.models import GiveawayAnnouncement, GiveawayPost, GiveawayStatus
 from bot.db.repo import (
     add_participant,
     count_participants,
@@ -30,7 +31,7 @@ from bot.main import UPDATE_CONCURRENCY, _configure_delivery
 from bot.prize_policy import CLAIM_WINDOW
 from bot.services import giveaway as gw_service
 from bot.services.channels import missing_channels, validate_channels
-from bot.services.notifier import retry_pending, winner_delivery_lock
+from bot.services.notifier import retry_announcements, retry_pending, winner_delivery_lock
 from bot.services.scheduler import GiveawayScheduler
 from bot.settings import Settings
 from bot.utils.esc import telegram_text_length
@@ -63,6 +64,50 @@ async def test_concurrent_draws_produce_one_result(sessionmaker, due_giveaway, b
     async with sessionmaker() as session:
         assert len(await list_winners(session, gid)) == 1
     assert len([m for m in bot.sent if m[0] == 1001]) == 1
+
+
+async def test_draw_announcement_recovers_after_commit_and_retries_only_failed_destination(
+    sessionmaker, due_giveaway, bot, monkeypatch
+):
+    gid = await due_giveaway()
+    async with sessionmaker() as session:
+        await add_participant(session, giveaway_id=gid, user_id=1001, username="winner")
+        session.add_all([
+            GiveawayPost(giveaway_id=gid, chat_id=-101, label="频道", message_id=31),
+            GiveawayPost(giveaway_id=gid, chat_id=-102, label="群组", message_id=32),
+        ])
+        await session.commit()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(gw_service, "publish_draw", AsyncMock(side_effect=RuntimeError("interrupted")))
+        with pytest.raises(RuntimeError, match="interrupted"):
+            await gw_service.finalize_and_publish(gid, bot)
+    assert bot.sent == []
+
+    original_send = bot.send_message
+
+    async def first_delivery(chat_id, text, **kwargs):
+        if chat_id == -102:
+            raise TimeoutError
+        await original_send(chat_id, text, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(bot, "send_message", first_delivery)
+        await retry_announcements(bot)
+    async with sessionmaker.begin() as session:
+        assert (await get_giveaway(session, gid)).status == GiveawayStatus.finished
+        assert len(await list_winners(session, gid)) == 1
+        pending = list(await session.scalars(select(GiveawayAnnouncement)))
+        assert [row.chat_id for row in pending] == [-102]
+        await session.execute(update(GiveawayAnnouncement).values(retry_at=datetime.now(UTC)))
+
+    await asyncio.gather(retry_announcements(bot), retry_announcements(bot))
+    await gw_service.finalize_and_publish(gid, bot)
+    assert {chat for chat, _, _ in bot.sent} == {-101, -102} and len(bot.sent) == 2
+    assert all(f"/result {gid}" in text and kw["allow_sending_without_reply"] for _, text, kw in bot.sent)
+    async with sessionmaker() as session:
+        assert len(await list_winners(session, gid)) == 1
+        assert not list(await session.scalars(select(GiveawayAnnouncement)))
 
 
 async def test_overdue_draw_scan_recovers_a_failed_one_off_draw(

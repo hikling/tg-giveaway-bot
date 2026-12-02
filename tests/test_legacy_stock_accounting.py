@@ -29,6 +29,8 @@ async def test_used_regular_code_blocks_guarantee_but_not_independent_shop(
         s.add(ShopAccount(code="old-shop"))
         s.add(PointsAccount(giveaway_id=gid, code="old-bonus"))
         await points.change(s, 12, points.PRICE * 2, "fund", "测试")
+    inventory = (await prize.stock(gid))["Steam card"]
+    assert (inventory.total, inventory.claimed, inventory.remaining) == (2, 2, 0)
     with pytest.raises(points.RuleError, match="名额"):
         async with points.write() as s:
             await points.reserve(s, gid, 12)

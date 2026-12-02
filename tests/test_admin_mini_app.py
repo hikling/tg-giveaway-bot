@@ -28,6 +28,7 @@ from bot.db.repo import (
     remove_admin,
 )
 from bot.prize_policy import CLAIM_WINDOW
+from bot.services import points
 from bot.services import prize as prize_service
 from bot.settings import Settings
 from bot.web.routes import register_web_routes
@@ -346,6 +347,53 @@ async def test_existing_giveaway_can_be_restocked_and_canceled(mini_app, new_giv
     scheduler.cancel.assert_called_once_with(gid)
     response = await client.get(path, headers=headers)
     assert (await response.json())["status"] == "canceled"
+
+
+async def test_shop_stock_admin_auth_and_atomic_validation(mini_app):
+    client, _, _ = mini_app
+    path = "/admin/api/shop-stock"
+    for headers, expected in [({}, 401), (admin_headers(NON_ADMIN_ID), 403)]:
+        assert (await client.get(path, headers=headers)).status == expected
+        response = await client.post(path, headers=headers, json={"codes": "private-code"})
+        assert response.status == expected
+        assert "private-code" not in await response.text()
+
+    for codes in ["\n  \n", "private-code\n" + "x" * 2001]:
+        response = await client.post(path, headers=admin_headers(), json={"codes": codes})
+        assert response.status == 400
+        assert "private-code" not in await response.text()
+    response = await client.get(path, headers=admin_headers())
+    assert response.status == 200 and response.headers["Cache-Control"] == "no-store"
+    assert await response.json() == {"available": 0, "redeemed": 0, "total": 0}
+
+
+async def test_shop_stock_retries_and_redemption_use_only_the_independent_pool(mini_app, new_giveaway):
+    client, _, _ = mini_app
+    path = "/admin/api/shop-stock"
+    headers = admin_headers()
+    gid = await new_giveaway(prize_mode="unique")
+    await prize_service.add_codes(gid, "Steam card", ["regular-code"])
+    async with points.write() as session:
+        await points.load_stock(session, gid, ["bonus-code"])
+        await points.change(session, 30, points.PRICE, "test-fund", "测试")
+    assert (await (await client.get(path, headers=headers)).json())["total"] == 0
+
+    payload = {"codes": "regular-code\n\n bonus-code \nregular-code"}
+    replies = await asyncio.gather(*(client.post(path, headers=headers, json=payload) for _ in range(2)))
+    assert all(reply.status == 200 for reply in replies)
+    rows = [await reply.json() for reply in replies]
+    assert sorted((row["added"], row["skipped"]) for row in rows) == [(0, 3), (2, 1)]
+    assert all((row["available"], row["redeemed"], row["total"]) == (2, 0, 2) for row in rows)
+    assert all("regular-code" not in str(row) and "bonus-code" not in str(row) for row in rows)
+
+    assert await points.redeem(30, 6) == "regular-code"
+    retry = await client.post(path, headers=headers, json=payload)
+    assert retry.status == 200 and (await retry.json())["added"] == 0
+    response = await client.get(path, headers=headers)
+    assert await response.json() == {"available": 1, "redeemed": 1, "total": 2}
+    assert (await prize_service.stock(gid))["Steam card"].remaining == 1
+    async with points.write() as session:
+        assert (await session.scalar(points.available(gid))).code == "bonus-code"
 
 
 async def test_add_admin_grants_app_entry_in_their_private_chat(mini_app):

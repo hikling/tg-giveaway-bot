@@ -231,10 +231,13 @@ def build_points_router():
         await shop(m, m.from_user.id)
 
     @router.message(Command("points"))
-    async def wallet(m: Message, scheduler: GiveawayScheduler):
+    @router.message(GROUP | PRIVATE, StateFilter(None), F.text.strip() == "积分", ~F.forward_origin, ~F.via_bot)
+    async def wallet(m: Message, scheduler: GiveawayScheduler, command: CommandObject | None = None):
         if not m.from_user or m.from_user.is_bot or m.sender_chat:
             return
         private = m.chat.type == "private"
+        if not private and command is None:
+            scheduler.schedule_group_message_deletion(m.chat.id, m.message_id)
         async with get_sessionmaker()() as s:
             response = await points.wallet_text(s, m.from_user.id, private)
         if private:

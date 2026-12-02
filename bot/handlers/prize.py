@@ -24,7 +24,7 @@ from bot.filters.draft_input import STOCK_CONTROL, draft_input
 from bot.handlers.common import answer_notice, lang_of
 from bot.i18n import t
 from bot.keyboards.delivery import delivery_keyboard
-from bot.prize_policy import SELF_SERVICE_MODES
+from bot.prize_policy import CLAIM_WINDOW, SELF_SERVICE_MODES
 from bot.services import delivery, points
 from bot.services import prize as prize_service
 from bot.services.scheduler import GiveawayScheduler
@@ -107,7 +107,8 @@ def _winner_result(giveaway: Giveaway, awards: dict[str, WinnerClaim]) -> str:
 
     now = datetime.now(UTC)
     open_deadlines = [
-        award.deadline for award in awards.values() if not award.claimed and award.deadline > now
+        award.deadline for award in awards.values()
+        if not award.claimed and award.drawn_at <= now < award.deadline
     ]
     if open_deadlines:
         lines.append(t("result.claim", id=giveaway.id))
@@ -248,14 +249,22 @@ def build_prize_router() -> Router:
             guarantees = list(
                 await session.scalars(
                     select(PointsAccount)
+                    .join(Giveaway)
                     .where(
-                        PointsAccount.giveaway_id.is_not(None),
+                        Giveaway.status == GiveawayStatus.finished,
+                        Giveaway.publishing.is_(False),
+                        Giveaway.prize_mode == "unique",
                         PointsAccount.user_id == uid,
                         PointsAccount.claimed_at.is_not(None),
+                        PointsAccount.deadline.is_not(None),
                     )
                     .order_by(PointsAccount.claimed_at.desc())
                 )
             )
+            guarantees = [
+                item for item in guarantees
+                if item.deadline - CLAIM_WINDOW <= item.claimed_at < item.deadline
+            ]
             shop_items = list(
                 await session.scalars(
                     select(ShopAccount)

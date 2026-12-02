@@ -34,7 +34,7 @@ from bot.db.repo import (
     replace_tier_winners,
     set_giveaway_message,
 )
-from bot.services.notifier import publish_winners, winner_delivery_lock
+from bot.services.notifier import publish_winners, queue_announcement, winner_delivery_lock
 from bot.services.points import close_pool, load_stock
 from bot.utils.antiabuse import draw_indices, make_commit
 from bot.utils.prize_input import normalize_codes
@@ -278,17 +278,14 @@ async def _reroll_tier(
         picks = [(p.user_id, tier_name) for p in picked]
         await log_winners(session, giveaway_id, picks)
         view = GiveawayView.of(gw)
+        await queue_announcement(
+            session, view, len(picks), reason="reroll",
+            shortfalls=[shortfall] if shortfall is not None else [],
+            reveal_round=round_no, pool_digest=digest,
+        )
         await session.commit()
 
-    await publish_winners(
-        bot,
-        view,
-        winners=picks,
-        reason="reroll",
-        shortfalls=[shortfall] if shortfall is not None else [],
-        reveal_round=round_no,
-        pool_digest=digest,
-    )
+    await publish_winners(bot, view, picks)
     return picks, shortfall
 
 
@@ -296,8 +293,6 @@ async def _reroll_tier(
 class DrawResult:
     giveaway: GiveawayView
     winners: list[tuple[int, str]]
-    shortfalls: list[TierShortfall]
-    digest: str
 
 
 async def _draw_locked(session: AsyncSession, gw: Giveaway) -> DrawResult:
@@ -323,7 +318,9 @@ async def _draw_locked(session: AsyncSession, gw: Giveaway) -> DrawResult:
             shortfalls.append(shortfall)
     await close_pool(session, gw.id, {p.user_id for p in participants} - banned)
     await log_winners(session, gw.id, picks)
-    return DrawResult(GiveawayView.of(gw), picks, shortfalls, _pool_digest(participants))
+    view = GiveawayView.of(gw)
+    await queue_announcement(session, view, len(picks), shortfalls=shortfalls, pool_digest=_pool_digest(participants))
+    return DrawResult(view, picks)
 
 
 async def draw_if_full(session: AsyncSession, gid: int) -> DrawResult | None:
@@ -345,13 +342,7 @@ async def draw_if_full(session: AsyncSession, gid: int) -> DrawResult | None:
 
 async def publish_draw(bot: Bot, result: DrawResult) -> None:
     """Publish a committed result while holding its winner delivery lock."""
-    await publish_winners(
-        bot,
-        result.giveaway,
-        winners=result.winners,
-        shortfalls=result.shortfalls,
-        pool_digest=result.digest,
-    )
+    await publish_winners(bot, result.giveaway, result.winners)
 
 
 async def finalize_and_publish(giveaway_id: int, bot: Bot) -> None:

@@ -39,6 +39,8 @@ async def _feed_message(bot: Bot, scheduler: GiveawayScheduler, chat: Chat, text
         (ChatType.SUPERGROUP, "/lang", "仅支持中文"),
         (ChatType.SUPERGROUP, "/me", "参与过"),
         (ChatType.SUPERGROUP, "/points", "当前可用积分"),
+        (ChatType.SUPERGROUP, "积分", "当前可用积分：0 分"),
+        (ChatType.PRIVATE, "积分", "当前可用积分：0 分"),
         (ChatType.SUPERGROUP, "/claim", "用法"),
         (ChatType.SUPERGROUP, "/myprizes", "私聊"),
         (ChatType.SUPERGROUP, "/list", "没有进行中的抽奖"),
@@ -89,7 +91,7 @@ async def test_command_and_reply_expire_after_fifteen_seconds_in_groups(
         ]
 
 
-@pytest.mark.parametrize("text", ["普通聊天", "/unknown", "/help@another_bot", "/list"])
+@pytest.mark.parametrize("text", ["普通聊天", "积分怎么用", "/unknown", "/help@another_bot", "/list"])
 async def test_group_ignores_messages_that_match_no_handler(sessionmaker, monkeypatch, text):
     monkeypatch.setattr(admin_filter, "get_settings", lambda: SimpleNamespace(admin_ids=[]))
     async with Bot("777000:fake-token") as bot:

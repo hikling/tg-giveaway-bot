@@ -15,7 +15,7 @@ from sqlalchemy import select
 
 from bot.db.base import get_sessionmaker
 from bot.db.models import Giveaway, GiveawayPost, GiveawayStatus
-from bot.db.repo import claim_giveaway, count_participants
+from bot.db.repo import claim_giveaway, count_participants, giveaway_post_locations
 from bot.keyboards.participate import participate_keyboard
 from bot.prize_policy import CLAIM_WINDOW_HOURS
 from bot.services.channels import linked_requirement
@@ -78,21 +78,7 @@ async def post_locations(
     gid: int, legacy_chat: int | None = None, legacy_message: int | None = None
 ) -> list[tuple[int, int]]:
     async with get_sessionmaker()() as session:
-        rows = (
-            (
-                await session.execute(
-                    select(GiveawayPost).where(
-                        GiveawayPost.giveaway_id == gid, GiveawayPost.message_id.is_not(None)
-                    )
-                )
-            )
-            .scalars()
-            .all()
-        )
-        result = {p.chat_id: p.message_id for p in rows}
-    if legacy_chat and legacy_message:
-        result.setdefault(legacy_chat, legacy_message)
-    return list(result.items())
+        return await giveaway_post_locations(session, gid, legacy_chat, legacy_message)
 
 
 async def _pin_group_posts(bot: Bot, gid: int) -> None:

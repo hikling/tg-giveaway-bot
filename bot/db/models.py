@@ -238,6 +238,18 @@ class GiveawayPost(Base):
     send_error: Mapped[str | None] = mapped_column(String(128))
 
 
+class GiveawayAnnouncement(Base):
+    """An undelivered public draw announcement for one destination."""
+
+    __tablename__ = "giveaway_announcements"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    giveaway_id: Mapped[int] = mapped_column(ForeignKey("giveaways.id", ondelete="CASCADE"), index=True)
+    chat_id: Mapped[int] = mapped_column(BigInteger)
+    reply_to_message_id: Mapped[int] = mapped_column(BigInteger)
+    body: Mapped[str] = mapped_column(Text)
+    retry_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utcnow, index=True)
+
+
 class GiveawayCreationRequest(Base):
     __tablename__ = "giveaway_creation_requests"
 

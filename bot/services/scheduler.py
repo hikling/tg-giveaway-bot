@@ -81,8 +81,12 @@ class GiveawayScheduler:
             max_instances=1,
         )
         from bot.services.cards import announce_pending, settle_due
-        from bot.services.notifier import notify_guarantees
+        from bot.services.notifier import notify_guarantees, retry_announcements
         from bot.services.points import expire_reservations
+        self._scheduler.add_job(
+            retry_announcements, "interval", seconds=15, kwargs={"bot": self._bot},
+            max_instances=1, coalesce=True, id="giveaway-announcements",
+        )
         self._scheduler.add_job(notify_guarantees, "interval", seconds=5, kwargs={"bot": self._bot},
                                 max_instances=1, coalesce=True, id="points-notices")
         self._scheduler.add_job(settle_due, "interval", seconds=1,

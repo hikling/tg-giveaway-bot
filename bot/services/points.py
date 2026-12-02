@@ -162,8 +162,9 @@ async def check_in(chat: int, uid: int, when: datetime) -> tuple[bool, int] | No
         group = await s.get(PointsGroup, chat)
         if not group or await is_blacklisted(s, uid):
             return None
-        if group.enabled_at is None or when >= group.enabled_at:
-            await _upsert_group_speech(s, chat, uid, when)
+        if group.enabled_at is not None and when < group.enabled_at:
+            return None
+        await _upsert_group_speech(s, chat, uid, when)
         added = await change(s, uid, 10, key, "每日签到")
         total = await balance(s, uid)
     _remember_speech(_recorded_speech(sm), (chat, uid), when)
@@ -363,7 +364,9 @@ async def refund_failed(s, gid, uid):
 async def close_pool(s, gid, valid):
     deadline = datetime.now(UTC) + CLAIM_WINDOW
     items = await s.scalars(select(PointsAccount).where(
-        PointsAccount.giveaway_id == gid, PointsAccount.user_id.is_not(None)
+        PointsAccount.giveaway_id == gid,
+        PointsAccount.user_id.is_not(None),
+        PointsAccount.claimed_at.is_(None),
     ))
     for item in items:
         if item.user_id in valid:
@@ -396,8 +399,12 @@ async def _collect_guarantee(s, gid, uid):
     item = await reservation(s, gid, uid)
     if not item or not item.deadline:
         return None
+    if item.claimed_at and not item.deadline - CLAIM_WINDOW <= item.claimed_at < item.deadline:
+        return None
     if not item.claimed_at:
         now = datetime.now(UTC)
+        if now < item.deadline - CLAIM_WINDOW:
+            return None
         if now >= item.deadline:
             await refund(s, item)
             return None
@@ -426,7 +433,7 @@ async def collect_bundle(s, gid, uid):
     from bot.db import prize_repo
 
     gw = await claim_giveaway(s, gid, GiveawayStatus.finished)
-    if not gw or gw.publishing or await is_blacklisted(s, uid):
+    if not gw or gw.publishing or gw.prize_mode != "unique" or await is_blacklisted(s, uid):
         return None
     lines = await _collect_guarantee(s, gid, uid)
     if not lines:

@@ -53,7 +53,7 @@ def register_web_routes(app: web.Application) -> None:
     app.router.add_get("/healthz", healthz)
     settings = app.get("settings")
     if settings is not None and settings.mini_app_base_url:
-        from bot.web import admin_create, admin_manage
+        from bot.web import admin_create, admin_manage, admin_shop
         from bot.web.admin_common import admin_endpoint
 
         app["admin_create_lock"] = asyncio.Lock()
@@ -74,4 +74,6 @@ def register_web_routes(app: web.Application) -> None:
         )
         app.router.add_get("/admin/api/access", admin_endpoint(admin_manage.access_details))
         app.router.add_post("/admin/api/access", admin_endpoint(admin_manage.access_action))
+        app.router.add_get("/admin/api/shop-stock", admin_endpoint(admin_shop.shop_stock))
+        app.router.add_post("/admin/api/shop-stock", admin_endpoint(admin_shop.restock))
     log.info("web routes registered: /healthz")

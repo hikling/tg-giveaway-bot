@@ -12,7 +12,7 @@ from bot.db import prize_repo
 from bot.db.models import DeliveryDecision, Giveaway, GiveawayStatus
 from bot.db.repo import is_blacklisted
 from bot.i18n import t
-from bot.prize_policy import CLAIM_WINDOW_HOURS, SELF_SERVICE_MODES
+from bot.prize_policy import CLAIM_WINDOW, CLAIM_WINDOW_HOURS, SELF_SERVICE_MODES
 from bot.services import points, prize
 
 
@@ -47,10 +47,16 @@ async def claim_offer(s: AsyncSession, gid: int, uid: int, tier_index: int | Non
         tiers = [selected]
 
     now = datetime.now(UTC)
-    has_guarantee = bool(bonus and bonus.deadline and not bonus.claimed_at and bonus.deadline > now)
+    has_guarantee = bool(
+        bonus and bonus.deadline and not bonus.claimed_at
+        and bonus.deadline - CLAIM_WINDOW <= now < bonus.deadline
+    )
     awards = await prize_repo.current_winner_claims(s, gid, uid)
     held = [tier["name"] for tier in tiers if tier.get("name") in awards]
-    open_tiers = [name for name in held if not awards[name].claimed and awards[name].deadline > now]
+    open_tiers = [
+        name for name in held
+        if not awards[name].claimed and awards[name].drawn_at <= now < awards[name].deadline
+    ]
     if has_guarantee or open_tiers:
         return ClaimOffer(gw.creator_id, open_tiers, has_guarantee)
     if any(awards[name].claimed for name in held) or (bonus and bonus.claimed_at):

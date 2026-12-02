@@ -44,7 +44,7 @@ async def test_concurrent_daily_speech_repeats_across_groups_reconcile(sessionma
     users = 80
     now = datetime.now(UTC)
     async with points.write() as session:
-        session.add_all([PointsGroup(chat_id=-1), PointsGroup(chat_id=-2)])
+        session.add_all([PointsGroup(chat_id=chat, enabled_at=now) for chat in (-1, -2)])
     limit = asyncio.Semaphore(24)
 
     async def speak(uid, group):

@@ -412,7 +412,7 @@ function showPageError(error, retry) {
 async function openPage(page, id) {
     const version = ++navigationVersion;
     announce("");
-    const topLevel = page === "list" || page === "access";
+    const topLevel = page === "list" || page === "access" || page === "shop-stock";
     navigation.hidden = !topLevel;
     for (const tab of navigation.querySelectorAll("button")) {
         tab.setAttribute("aria-pressed", String(tab.dataset.page === page));
@@ -424,6 +424,9 @@ async function openPage(page, id) {
     try {
         if (page === "list") {
             renderList(id);
+        } else if (page === "shop-stock") {
+            const stock = await api("/shop-stock");
+            if (version === navigationVersion) renderShopStock(stock);
         } else if (page === "access") {
             const data = await api("/access");
             if (version === navigationVersion) renderAccess(data);
@@ -993,6 +996,62 @@ function countUniqueLines(raw) {
         }
     }
     return out;
+}
+
+function renderShopStock(initial) {
+    const heading = sectionHeading("积分兑换奖池");
+    const totals = element("div");
+    totals.setAttribute("aria-live", "polite");
+    function showCounts(stock) {
+        totals.replaceChildren(stats([
+            ["可兑换", stock.available, "data-number"],
+            ["已兑换", stock.redeemed, "data-number"],
+            ["累计入库", stock.total, "data-number"],
+        ], "shop-stats"));
+    }
+    showCounts(initial);
+    const refresh = button("刷新库存", "quiet compact", () => {
+        withButton(refresh, "刷新中…", async () => showCounts(await api("/shop-stock")));
+    }, "refresh");
+    heading.append(refresh);
+
+    const form = element("form", undefined, "stack");
+    form.autocomplete = "off";
+    const label = element("label", "兑换账户，每行一个", "field-group");
+    const codes = element("textarea");
+    codes.rows = 5;
+    codes.required = true;
+    codes.spellcheck = false;
+    codes.setAttribute("autocapitalize", "none");
+    codes.setAttribute("aria-describedby", "shop-stock-hint");
+    label.append(codes);
+    const hint = element("p", "空行和兑换池内的重复账户会自动跳过。", "hint");
+    hint.id = "shop-stock-hint";
+    const errorBox = element("p", "", "form-error");
+    errorBox.hidden = true;
+    errorBox.tabIndex = -1;
+    errorBox.setAttribute("role", "alert");
+    const submit = button("确认补货", "primary");
+    submit.type = "submit";
+    form.append(label, hint, errorBox, submit);
+    form.addEventListener("submit", event => {
+        event.preventDefault();
+        withButton(submit, "正在入库…", async () => {
+            if (!codes.value.trim()) throw new Error("请先填写至少一个兑换账户。");
+            codes.readOnly = true;
+            try {
+                const result = await api("/shop-stock", {codes: codes.value});
+                codes.value = "";
+                showCounts(result);
+                const skipped = result.skipped ? `，跳过 ${result.skipped} 个重复账户` : "";
+                announce(`本次入库 ${result.added} 个${skipped}。`);
+            } finally {
+                codes.readOnly = false;
+            }
+        }, errorBox);
+    });
+
+    content.replaceChildren(heading, panel("库存数量", totals), panel("兑换池补货", form));
 }
 
 function renderStock(giveaway) {

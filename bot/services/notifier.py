@@ -9,16 +9,27 @@ from weakref import WeakValueDictionary
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
-from sqlalchemy import select
+from sqlalchemy import delete, func, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from bot.callbacks.factories import ClaimCb
 from bot.db.base import get_sessionmaker
-from bot.db.models import Blacklist, Giveaway, GiveawayStatus, PointsAccount, User, WinnerLog
+from bot.db.models import (
+    Blacklist,
+    Giveaway,
+    GiveawayAnnouncement,
+    GiveawayStatus,
+    PointsAccount,
+    User,
+    WinnerLog,
+)
 from bot.db.repo import (
     GiveawayView,
     TierShortfall,
     begin_winner_notification,
     get_giveaway_view,
+    giveaway_post_locations,
     list_winners,
     mark_winner_notified,
     pending_notifications,
@@ -94,6 +105,91 @@ def _build_announcement(
     return "\n".join(lines)
 
 
+async def queue_announcement(
+    session: AsyncSession,
+    giveaway: GiveawayView,
+    winner_count: int,
+    *,
+    shortfalls: Sequence[TierShortfall],
+    pool_digest: str,
+    reason: str = "draw",
+    reveal_round: int | None = None,
+) -> None:
+    locations = await giveaway_post_locations(
+        session, giveaway.id, giveaway.chat_id, giveaway.message_id
+    )
+    if not locations:
+        return
+    body = _build_announcement(
+        giveaway, winner_count, shortfalls=shortfalls, reason=reason,
+        reveal_round=reveal_round, pool_digest=pool_digest, lang=get_settings().default_lang,
+    )
+    session.add_all(
+        GiveawayAnnouncement(giveaway_id=giveaway.id, chat_id=chat_id, reply_to_message_id=mid, body=body)
+        for chat_id, mid in locations
+    )
+
+
+def _due_announcements():
+    earlier = aliased(GiveawayAnnouncement)
+    return select(GiveawayAnnouncement).where(
+        GiveawayAnnouncement.retry_at <= datetime.now(UTC),
+        ~select(earlier.id).where(
+            earlier.giveaway_id == GiveawayAnnouncement.giveaway_id,
+            earlier.chat_id == GiveawayAnnouncement.chat_id,
+            earlier.id < GiveawayAnnouncement.id,
+        ).exists(),
+    )
+
+
+async def _publish_announcements(bot: Bot, gid: int) -> None:
+    from bot.services.publication import refresh_giveaway_post_count
+
+    async with get_sessionmaker()() as session:
+        rows = (await session.scalars(_due_announcements().where(
+            GiveawayAnnouncement.giveaway_id == gid,
+        ).order_by(GiveawayAnnouncement.id))).all()
+    try:
+        await refresh_giveaway_post_count(bot, gid, allow_finished=True)
+    except Exception:
+        log.exception("抽奖 %s 原帖更新失败", gid)
+
+    for row in rows:
+        try:
+            sent = await bot.send_message(
+                row.chat_id, row.body, reply_to_message_id=row.reply_to_message_id,
+                allow_sending_without_reply=True,
+            )
+        except (TelegramAPIError, TimeoutError, OSError) as exc:
+            delay = max(60, exc.retry_after) if isinstance(exc, TelegramRetryAfter) else 60
+            async with get_sessionmaker().begin() as session:
+                await session.execute(update(GiveawayAnnouncement).where(
+                    GiveawayAnnouncement.id == row.id,
+                ).values(retry_at=datetime.now(UTC) + timedelta(seconds=delay)))
+            log.warning("抽奖 %s 公告待重试，位置 %s（%s）", gid, row.chat_id, type(exc).__name__)
+            continue
+        async with get_sessionmaker().begin() as session:
+            await session.execute(delete(GiveawayAnnouncement).where(GiveawayAnnouncement.id == row.id))
+        if sent and getattr(sent.chat, "type", None) == "channel":
+            await record_channel_post(bot, gid, row.chat_id, sent.message_id)
+
+
+async def retry_announcements(bot: Bot) -> None:
+    async with get_sessionmaker()() as session:
+        gid = GiveawayAnnouncement.giveaway_id
+        due = _due_announcements().with_only_columns(gid).group_by(gid)
+        ids = list(await session.scalars(due.order_by(func.min(GiveawayAnnouncement.retry_at)).limit(32)))
+    for gid in ids:
+        lock = winner_delivery_lock(gid)
+        if lock.locked():
+            continue
+        async with lock:
+            try:
+                await _publish_announcements(bot, gid)
+            except Exception:
+                log.exception("恢复抽奖 %s 公告失败", gid)
+
+
 def _claim_keyboard(giveaway: GiveawayView, tier: str, lang: str) -> InlineKeyboardMarkup | None:
     """The "claim my prize" button, or None when the host delivers by hand.
 
@@ -166,11 +262,6 @@ async def publish_winners(
     bot: Bot,
     giveaway: GiveawayView,
     winners: Sequence[tuple[int, str]],
-    *,
-    shortfalls: Sequence[TierShortfall] = (),
-    reason: str = "draw",
-    reveal_round: int | None = None,
-    pool_digest: str | None = None,
 ) -> None:
     """Announce and notify a committed draw while holding its delivery lock.
 
@@ -197,40 +288,13 @@ async def publish_winners(
             row for row in current if (row.user_id, row.tier_name) in drawn
         ]
 
-    # 1. public announcement, replied under the giveaway post
-    announcement = _build_announcement(
-        giveaway,
-        len(winners),
-        shortfalls=shortfalls,
-        reason=reason,
-        reveal_round=reveal_round,
-        pool_digest=pool_digest,
-        lang=default_lang,
-    )
-
-    from bot.services.publication import (
-        cancel_post_count_sync,
-        post_locations,
-        refresh_giveaway_post_count,
-    )
+    from bot.services.publication import cancel_post_count_sync
 
     cancel_post_count_sync(giveaway.id)
-    await refresh_giveaway_post_count(bot, giveaway.id, allow_finished=True)
-
-    for chat_id, message_id in await post_locations(
-        giveaway.id, giveaway.chat_id, giveaway.message_id
-    ):
-        try:
-            sent = await _send_with_retry(
-                bot,
-                chat_id,
-                announcement,
-                reply_to_message_id=message_id,
-            )
-            if sent and getattr(sent.chat, "type", None) == "channel":
-                await record_channel_post(bot, giveaway.id, chat_id, sent.message_id)
-        except Exception:
-            log.exception("publish_winners: send_message failed")
+    try:
+        await _publish_announcements(bot, giveaway.id)
+    except Exception:
+        log.exception("抽奖 %s 公告发布失败，未完成的位置将重试", giveaway.id)
 
     # 2. private winner notifications, each with a persisted outcome
     for row in rows:
