@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from markupsafe import Markup, escape
 
 from bot.utils.esc import Raw
@@ -106,6 +107,18 @@ def linked_requirement(raw: str) -> Markup:
 
 def linked_requirements(values: Sequence[str]) -> Raw:
     return Raw("\n".join(str(linked_requirement(raw)) for raw in values) or "无")
+
+
+def requirement_buttons(
+    channels: Sequence[str], action_button: InlineKeyboardButton
+) -> InlineKeyboardMarkup:
+    rows = []
+    for raw in channels:
+        url = requirement_url(raw)
+        if url:
+            rows.append([InlineKeyboardButton(text=f"📢 加入 {display_requirement(raw)}", url=url)])
+    rows.append([action_button])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 async def missing_channels(bot: Bot, user_id: int, channels: Sequence[str]) -> tuple[str, ...]:

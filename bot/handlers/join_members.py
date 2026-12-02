@@ -5,9 +5,9 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextlib import suppress
-from weakref import WeakValueDictionary
+from datetime import UTC, datetime
 
-from aiogram import Bot, Router
+from aiogram import Bot, F, Router
 from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import JOIN_TRANSITION, ChatMemberUpdatedFilter
@@ -16,19 +16,28 @@ from aiogram.types import (
     CallbackQuery,
     ChatMemberUpdated,
     InlineKeyboardButton,
-    InlineKeyboardMarkup,
     Message,
 )
 
-from bot.services.channels import linked_requirements, missing_channels
+from bot.services.channels import linked_requirements, missing_channels, requirement_buttons
 from bot.services.join_gate import gate_access, get_rule
-from bot.services.join_members import clear_restriction, get_restriction, restrict_joined_member
+from bot.services.join_members import (
+    VERIFY_WINDOW,
+    attach_join_message,
+    clear_restriction,
+    consume_join_message,
+    expire_unverified_member,
+    get_restriction,
+    member_lock,
+    remember_join_message,
+    restrict_joined_member,
+    set_prompt_message,
+)
 from bot.services.scheduler import GiveawayScheduler
 from bot.utils.esc import user_mention
 from bot.utils.ids import DatabaseId
 
 log = logging.getLogger(__name__)
-_checks: WeakValueDictionary[tuple[int, int], asyncio.Lock] = WeakValueDictionary()
 
 
 class JoinMemberCb(CallbackData, prefix="join_member"):
@@ -44,8 +53,27 @@ async def _missing(bot: Bot, user_id: int, channels: list[str]) -> tuple[str, ..
         return tuple(channels)
 
 
+def _verify_button(user_id: int, until_timestamp: int) -> InlineKeyboardButton:
+    return InlineKeyboardButton(
+        text="验证频道并恢复发言",
+        callback_data=JoinMemberCb(user_id=user_id, until_timestamp=until_timestamp).pack(),
+    )
+
+
 def build_join_members_router() -> Router:
     router = Router(name="join_members")
+
+    @router.message(F.chat.type == ChatType.SUPERGROUP, F.new_chat_members)
+    async def on_new_chat_members(message: Message) -> None:
+        chat_id = message.chat.id
+        if await get_rule(chat_id) is None:
+            return
+        for joined in message.new_chat_members or ():
+            if joined.is_bot:
+                continue
+            async with member_lock(chat_id, joined.id):
+                if not await attach_join_message(chat_id, joined.id, message.message_id):
+                    remember_join_message(chat_id, joined.id, message.message_id)
 
     @router.chat_member(ChatMemberUpdatedFilter(JOIN_TRANSITION))
     async def on_member_join(
@@ -61,17 +89,19 @@ def build_join_members_router() -> Router:
             return
 
         try:
-            lock = _checks.setdefault((chat_id, user.id), asyncio.Lock())
-            async with lock, gate_access(chat_id).approval():
+            async with member_lock(chat_id, user.id), gate_access(chat_id).approval():
                 rule = await get_rule(chat_id)
                 if rule is None or not rule.channels:
                     return
                 mention = user_mention(user.id, user.full_name)
                 missing = await _missing(bot, user.id, rule.channels)
                 if not missing:
+                    consume_join_message(chat_id, user.id)
                     record = await get_restriction(chat_id, user.id)
                     if record is not None and await clear_restriction(bot, record) is None:
                         return
+                    if scheduler is not None:
+                        scheduler.cancel_join_verification(chat_id, user.id)
                     sent = await bot.send_message(
                         chat_id, f"✅ {mention} 频道验证通过。", request_timeout=4,
                     )
@@ -82,16 +112,13 @@ def build_join_members_router() -> Router:
                 until = await restrict_joined_member(bot, chat_id, user.id)
                 if until is None:
                     return
-                button = InlineKeyboardButton(
-                    text="验证频道并恢复发言",
-                    callback_data=JoinMemberCb(user_id=user.id, until_timestamp=until).pack(),
-                )
+                markup = requirement_buttons(missing, _verify_button(user.id, until))
                 try:
-                    await bot.send_message(
+                    sent = await bot.send_message(
                         chat_id,
-                        f"🔐 {mention}，请加入以下频道，再点击下方按钮恢复发言。\n\n"
+                        f"🔐 {mention}，请在 60 秒内点击下方按钮加入频道，再点「验证频道并恢复发言」，超时将移出群组。\n\n"
                         f"{linked_requirements(missing)}",
-                        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[button]]),
+                        reply_markup=markup,
                         link_preview_options={"is_disabled": True},
                         request_timeout=4,
                     )
@@ -102,6 +129,20 @@ def build_join_members_router() -> Router:
                     if record is not None:
                         await clear_restriction(bot, record)
                     raise
+                prompt_id = getattr(sent, "message_id", None)
+                if prompt_id is not None:
+                    old_prompt_id = await set_prompt_message(chat_id, user.id, until, prompt_id)
+                    if old_prompt_id and old_prompt_id != prompt_id:
+                        with suppress(TelegramAPIError, TimeoutError):
+                            await bot.delete_message(chat_id, old_prompt_id, request_timeout=4)
+                record = await get_restriction(chat_id, user.id)
+                deadline = (
+                    record.expires_at
+                    if record is not None and record.expires_at is not None
+                    else datetime.now(UTC) + VERIFY_WINDOW
+                )
+                if scheduler is not None:
+                    scheduler.schedule_join_verification(chat_id, user.id, deadline)
         except (TelegramAPIError, TimeoutError) as exc:
             log.warning("群组 %s 的进群后验证未完成（%s）", chat_id, type(exc).__name__)
 
@@ -125,35 +166,50 @@ def build_join_members_router() -> Router:
             return
 
         chat_id = message.chat.id
-        lock = _checks.setdefault((chat_id, uid), asyncio.Lock())
+        lock = member_lock(chat_id, uid)
         if lock.locked():
             await query.answer("正在核对频道，请稍候。", show_alert=True)
             return
 
+        expired = False
         try:
             async with lock, gate_access(chat_id).approval():
                 record = await get_restriction(chat_id, uid)
                 if record is None or record.until_timestamp != callback_data.until_timestamp:
                     await query.answer("这条验证已失效。", show_alert=True)
                     return
-                rule = await get_rule(chat_id)
-                if rule is not None:
-                    missing = await _missing(bot, uid, rule.channels)
-                    if missing:
-                        await query.answer("还有频道未通过验证，请加入后重试。", show_alert=True)
-                        with suppress(TelegramAPIError, TimeoutError):
-                            await bot.edit_message_text(
-                                text=f"🔐 {user_mention(uid, query.from_user.full_name)}，请加入以下频道，再点验证。\n\n"
-                                f"{linked_requirements(missing)}",
-                                chat_id=chat_id, message_id=message.message_id,
-                                reply_markup=message.reply_markup, link_preview_options={"is_disabled": True},
-                                request_timeout=4,
+                if record.expires_at is not None and record.expires_at <= datetime.now(UTC):
+                    expired = True
+                else:
+                    rule = await get_rule(chat_id)
+                    if rule is not None:
+                        missing = await _missing(bot, uid, rule.channels)
+                        if missing:
+                            await query.answer("还有频道未通过验证，请加入后重试。", show_alert=True)
+                            markup = requirement_buttons(
+                                missing, _verify_button(uid, callback_data.until_timestamp)
                             )
-                        return
-                lifted = await clear_restriction(bot, record)
+                            with suppress(TelegramAPIError, TimeoutError):
+                                await bot.edit_message_text(
+                                    text=f"🔐 {user_mention(uid, query.from_user.full_name)}，请在 60 秒内点击下方按钮加入频道并完成验证。\n\n"
+                                    f"{linked_requirements(missing)}",
+                                    chat_id=chat_id, message_id=message.message_id,
+                                    reply_markup=markup, link_preview_options={"is_disabled": True},
+                                    request_timeout=4,
+                                )
+                            return
+                    lifted = await clear_restriction(bot, record)
+                    if lifted is not None and scheduler is not None:
+                        scheduler.cancel_join_verification(chat_id, uid)
         except (TelegramAPIError, TimeoutError) as exc:
             log.warning("群组 %s 的频道验证重试失败（%s）", chat_id, type(exc).__name__)
             lifted = None
+
+        if expired:
+            with suppress(TelegramAPIError, TimeoutError):
+                await query.answer("验证已超时（超过 60 秒），将被移出群组。", show_alert=True)
+            await expire_unverified_member(bot, chat_id, uid, force=True, scheduler=scheduler)
+            return
 
         if lifted is None:
             await query.answer("暂时无法恢复发言，请稍后重试。", show_alert=True)

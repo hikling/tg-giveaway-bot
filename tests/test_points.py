@@ -178,10 +178,18 @@ async def test_timeout_and_recovery(sessionmaker, seats, restart):
         table = await s.get(CardTable, gid)
         table.message_id = 123
         table.closes_at = datetime.now(UTC) - timedelta(seconds=1)
-    bot = SimpleNamespace(edit_message_text=AsyncMock())
+    bot = SimpleNamespace(
+        edit_message_text=AsyncMock(),
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=124)),
+        delete_message=AsyncMock(),
+    )
     await cards.tick(bot, restart=restart)
     await cards.tick(bot)
-    bot.edit_message_text.assert_awaited_once()
+    if seats == 2 and not restart:
+        bot.send_message.assert_awaited_once()
+        bot.delete_message.assert_awaited_once_with(chat_id=-1, message_id=123)
+    else:
+        bot.edit_message_text.assert_awaited_once()
     async with sessionmaker() as s:
         total = sum([await points.balance(s, i) for i in (1, 2)])
         assert total == (398 if seats == 2 and not restart else 400)

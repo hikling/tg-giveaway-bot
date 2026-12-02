@@ -64,6 +64,9 @@ _LIGHTWEIGHT_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("giveaway_posts", "pin_pending", "BOOLEAN NOT NULL DEFAULT 0"),
     ("giveaway_channel_posts", "unpin_pending", "BOOLEAN NOT NULL DEFAULT 0"),
     ("points_groups", "enabled_at", "DATETIME"),
+    ("join_gate_restrictions", "expires_at", "DATETIME"),
+    ("join_gate_restrictions", "prompt_message_id", "BIGINT"),
+    ("join_gate_restrictions", "join_message_id", "BIGINT"),
 )
 
 
@@ -175,6 +178,9 @@ async def _apply_lightweight_migrations(conn) -> None:
     await conn.exec_driver_sql(
         "CREATE INDEX IF NOT EXISTS ix_channel_post_pending_unpin ON giveaway_channel_posts (giveaway_id) "
         "WHERE unpin_pending IS 1"
+    )
+    await conn.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_join_gate_restrictions_expires_at ON join_gate_restrictions (expires_at)"
     )
     # 迁移旧版保存在 points_accounts 中用于积分兑换（giveaway_id IS NULL）的账户到独立兑换表。
     await conn.exec_driver_sql(

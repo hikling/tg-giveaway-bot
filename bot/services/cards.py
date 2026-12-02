@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
+from collections.abc import Sequence
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from html import escape
 from itertools import combinations
@@ -19,6 +21,7 @@ from bot.db.base import get_sessionmaker
 from bot.db.models import CardTable, PointsGroup
 from bot.db.repo import is_blacklisted
 from bot.services.points import RuleError, change, fmt, write
+from bot.utils.esc import user_mention
 
 log = logging.getLogger(__name__)
 _publish_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
@@ -30,19 +33,38 @@ _PHOTO = Path(__file__).resolve().parents[1] / "assets" / "cards" / "niuniu.jpg"
 _photo_ids: dict[int, str] = {}
 
 
+def _clean_name(name: str) -> str:
+    return " ".join(name.split())[:28] or "玩家"
+
+
 def _player_name(name: str) -> str:
     # One short line per player keeps even an eight-player result inside a photo caption.
-    return escape(" ".join(name.split())[:28] or "玩家", quote=False)
+    return escape(_clean_name(name), quote=False)
 
 
-def opening_caption(tid: int, stake: int, host: str, seats: int) -> str:
-    return (
-        f"<b>牛牛开桌了</b> · 第 {tid} 桌\n"
-        f"发起人　{_player_name(host)}\n\n"
-        f"🪙 每人 <b>{stake} 积分</b>　　🪑 已入座 <b>{seats}/8</b>\n"
-        "满 8 人立即开牌，60 秒时满 2 人自动开牌。\n"
-        "仅 1 人则退分。赢家获奖池 90%，抽水 10%。"
-    )
+def opening_caption(
+    tid: int,
+    stake: int,
+    host: str,
+    seats: int,
+    players: Sequence[Sequence[object]] | None = None,
+) -> str:
+    lines = [
+        f"🃏 <b>欢乐斗牛 · 第 {tid} 桌</b>",
+        "━━━━━━━━━━━━━━",
+        f"👑 发起人：{_player_name(host)}",
+        f"🪙 底注：<code>{stake}</code> 分　｜　🪑 座位：<b>{seats}/8</b>",
+    ]
+    if players:
+        seat_lines = "\n".join(
+            f"{idx}. {_player_name(str(name))}" for idx, (_, name) in enumerate(players, 1)
+        )
+        lines.append(f"<blockquote>👥 已入座玩家\n{seat_lines}</blockquote>")
+    lines.extend([
+        "⏱ 满 8 人立即开牌 · 60 秒时满 2 人自动开牌",
+        "💡 仅 1 人则散桌退分 · 赢家独得奖池 90%（抽水 10%）",
+    ])
+    return "\n".join(lines)
 
 
 def card_label(c):
@@ -107,30 +129,50 @@ async def settle(s, table, *, cancel=False):
     if retired or cancel or len(players) < 2:
         for uid, _ in players:
             await change(s, uid, table.stake, f"void:{table.id}:{uid}", "散桌退款")
-        result = "本局已散桌，下注积分已全部退回。"
-    else:
-        size = 5
-        deck = secrets.SystemRandom().sample(range(52), size * len(players))
-        lines = []
-        scores = []
-        for i, (_, name) in enumerate(players):
-            hand = deck[i * size : (i + 1) * size]
-            score, label = evaluate(hand)
-            scores.append(score)
-            lines.append(f"{_player_name(name)}　{' '.join(map(card_label, hand))}　{label}")
-        uid, name = players[max(range(len(players)), key=scores.__getitem__)]
-        pot = table.stake * len(players)
-        fee = pot // 10
-        payout = pot - fee
-        await change(s, uid, payout, f"win:{table.id}", "牌桌赢家到账")
-        lines += [
-            f"奖池 {fmt(pot)} 分 · 抽水 {fmt(fee)} 分",
-            f"🏆 {_player_name(name)} 到账 {fmt(payout)} 分，净赢 {fmt(payout - table.stake)} 分",
-        ]
-        result = "\n".join(lines)
+        table.active = None
+        title = "旧牌桌已关闭" if retired else "斗牛已散桌"
+        table.result = (
+            f"🃏 <b>{title} · 第 {table.id} 桌</b>\n"
+            "━━━━━━━━━━━━━━\n"
+            "本局人数不足或已取消，下注积分已全部退回。"
+        )
+        return
+
+    size = 5
+    deck = secrets.SystemRandom().sample(range(52), size * len(players))
+    hands = []
+    for i, (uid, name) in enumerate(players):
+        hand = deck[i * size : (i + 1) * size]
+        score, label = evaluate(hand)
+        hands.append((score, i, uid, name, hand, label))
+    ranked = sorted(hands, key=lambda item: (item[0], -item[1]), reverse=True)
+    _, _, winner_uid, winner_name, _, winner_label = ranked[0]
+    medals = {0: "🥇", 1: "🥈", 2: "🥉"}
+    lines = []
+    for rank_idx, (_, _, _, name, hand, label) in enumerate(ranked):
+        badge = medals.get(rank_idx, "•")
+        cards_str = " ".join(map(card_label, hand))
+        if rank_idx == 0:
+            lines.append(f"{badge} <b>{_player_name(name)}</b>｜<code>{cards_str}</code>｜<b>{label}</b>")
+        else:
+            lines.append(f"{badge} {_player_name(name)}｜<code>{cards_str}</code>｜{label}")
+
+    pot = table.stake * len(players)
+    fee = pot // 10
+    payout = pot - fee
+    await change(s, winner_uid, payout, f"win:{table.id}", "牌桌赢家到账")
+    winner_tag = user_mention(winner_uid, _clean_name(winner_name))
     table.active = None
-    title = "旧牌桌已关闭" if retired else "牛牛结算"
-    table.result = f"🃏 <b>{title}</b> · 第 {table.id} 桌\n{result}"
+    table.result = "\n".join(
+        [
+            f"🃏 <b>斗牛开牌结果 · 第 {table.id} 桌</b>（共 {len(players)} 人）",
+            "━━━━━━━━━━━━━━",
+            f"<blockquote>{chr(10).join(lines)}</blockquote>",
+            f"💰 <b>奖池</b>：{fmt(pot)} 分 · 抽水 {fmt(fee)} 分",
+            f"🏆 <b>赢家</b>：{winner_tag}（<b>{winner_label}</b>）",
+            f"💵 <b>结算</b>：到账 {fmt(payout)} 分 · 净赢 {fmt(payout - table.stake)} 分",
+        ]
+    )
 
 
 async def close_group_table(s, chat):
@@ -202,7 +244,9 @@ async def publish(bot, tid, scheduler=None):
         markup = None
         body = table.result
         if table.active:
-            body = opening_caption(tid, table.stake // 10, table.players[0][1], len(table.players))
+            body = opening_caption(
+                tid, table.stake // 10, table.players[0][1], len(table.players), table.players
+            )
             markup = InlineKeyboardMarkup(
                 inline_keyboard=[
                     [InlineKeyboardButton(text=JOIN_LABEL, callback_data=f"cards:{tid}")]
@@ -210,6 +254,35 @@ async def publish(bot, tid, scheduler=None):
             )
         mid = table.message_id
         photo = table.photo_post
+        settled_winners = bool(
+            not table.active
+            and table.result
+            and len(table.players) >= 2
+            and table.kind == BULL_KIND
+            and "散桌" not in table.result
+        )
+        if settled_winners:
+            old_mid = mid
+            sent = await bot.send_message(table.chat_id, body)
+            mid = sent.message_id
+            photo = False
+            async with write() as s:
+                fresh = await s.get(CardTable, tid)
+                fresh.message_id = mid
+                fresh.photo_post = False
+                fresh.announced = True
+            if old_mid and old_mid != mid and hasattr(bot, "delete_message"):
+                deleted = False
+                with suppress(TelegramAPIError, TimeoutError):
+                    await bot.delete_message(chat_id=table.chat_id, message_id=old_mid)
+                    deleted = True
+                if not deleted and hasattr(bot, "edit_message_reply_markup"):
+                    with suppress(TelegramAPIError, TimeoutError):
+                        await bot.edit_message_reply_markup(
+                            chat_id=table.chat_id, message_id=old_mid, reply_markup=None
+                        )
+            return
+
         if mid:
             try:
                 if photo:

@@ -6,7 +6,7 @@ import pytest
 import pytest_asyncio
 from aiogram import Bot, Dispatcher
 from aiogram.exceptions import TelegramForbiddenError
-from aiogram.methods import GetChatMember, SendMessage
+from aiogram.methods import DeleteMessage, GetChatMember, SendMessage
 from aiogram.types import Chat, Message, Update, User
 from sqlalchemy import select
 
@@ -43,6 +43,9 @@ async def transfer_bot(sessionmaker):
                 if isinstance(method, GetChatMember):
                     assert method.chat_id == _GROUP.id
                     return SimpleNamespace(status=role if method.user_id == _ADMIN.id else "member")
+                if isinstance(method, DeleteMessage):
+                    assert method.chat_id == _GROUP.id
+                    return True
                 assert isinstance(method, SendMessage)
                 if method.chat_id == _RECIPIENT.id:
                     if fail_dm:
@@ -70,8 +73,12 @@ async def test_group_admin_transfer_only_once_and_sends_persistent_notices(sessi
     assert notices.keys() == {_GROUP.id, _RECIPIENT.id}
     for notice in notices.values():
         assert all(part in notice.text for part in (_ADMIN.first_name, "转账", "2.5", "/redeem", "谷歌账户"))
-    assert notices[_GROUP.id].reply_parameters.message_id == 8
+    assert notices[_GROUP.id].reply_parameters.message_id == 7
     assert notices[_GROUP.id].reply_parameters.allow_sending_without_reply is True
+    assert any(
+        isinstance(call, DeleteMessage) and (call.chat_id, call.message_id) == (_GROUP.id, 8)
+        for call in calls
+    )
 
     duplicate = await transfer_bot(role=role, update_id=2)
     assert not any(isinstance(call, SendMessage) for call in duplicate)

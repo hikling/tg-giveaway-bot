@@ -27,10 +27,12 @@ def photo_bot(uid):
         send_message=AsyncMock(return_value=SimpleNamespace(message_id=101)),
         edit_message_caption=AsyncMock(),
         edit_message_text=AsyncMock(),
+        delete_message=AsyncMock(),
+        edit_message_reply_markup=AsyncMock(),
     )
 
 
-async def test_photo_opener_and_result_share_one_post(sessionmaker):
+async def test_photo_opener_and_result_announcement_keeps_result_visible(sessionmaker):
     await game_setup(8)
     tid = await cards.open_table(-1, 1, "牛牛", 2, 1, "<小林>🌷")
     bot = photo_bot(100)
@@ -41,8 +43,8 @@ async def test_photo_opener_and_result_share_one_post(sessionmaker):
     assert start.args[1].path.name == "niuniu.jpg"
     uploaded = b"".join([chunk async for chunk in start.args[1].read(bot)])
     assert uploaded.startswith(b"\xff\xd8") and uploaded.endswith(b"\xff\xd9")
-    assert start.kwargs["caption"] == cards.opening_caption(tid, 2, "<小林>🌷", 1)
-    assert "牛牛" in start.kwargs["caption"] and "&lt;小林&gt;" in start.kwargs["caption"]
+    assert start.kwargs["caption"] == cards.opening_caption(tid, 2, "<小林>🌷", 1, [(1, "<小林>🌷")])
+    assert "欢乐斗牛" in start.kwargs["caption"] and "&lt;小林&gt;" in start.kwargs["caption"]
     join = start.kwargs["reply_markup"].inline_keyboard[0][0]
     assert join.text == cards.JOIN_LABEL and join.callback_data == f"cards:{tid}"
 
@@ -53,14 +55,16 @@ async def test_photo_opener_and_result_share_one_post(sessionmaker):
     for uid in range(3, 9):
         await cards.join_table(-1, tid, uid, "🌷" * 150)
     await asyncio.gather(cards.publish(bot, tid), cards.publish(bot, tid))
-    assert bot.edit_message_caption.await_count == 2
-    final = bot.edit_message_caption.await_args.kwargs
-    assert final["reply_markup"] is None and final["message_id"] == 100
-    assert "到账 14.4" in final["caption"] and telegram_text_length(final["caption"]) <= 1024
+    assert bot.edit_message_caption.await_count == 1
+    bot.send_message.assert_awaited_once()
+    final_chat, final_text = bot.send_message.await_args.args
+    assert final_chat == -1
+    assert "到账 14.4" in final_text and "赢家" in final_text and "<blockquote>" in final_text
+    assert telegram_text_length(final_text) <= 4096
+    bot.delete_message.assert_awaited_once_with(chat_id=-1, message_id=100)
     async with sessionmaker() as s:
         table = await s.get(CardTable, tid)
-        assert table.announced and table.photo_post
-    bot.send_message.assert_not_awaited()
+        assert table.announced and not table.photo_post and table.message_id == 101
     bot.edit_message_text.assert_not_awaited()
 
     second = await cards.open_table(-2, 2, "牛牛", 1, 1, "小林")
@@ -87,7 +91,7 @@ async def test_group_without_photo_permission_still_opens_one_text_table(session
         assert not (await s.get(CardTable, tid)).photo_post
 
 
-async def test_uneditable_opener_gets_one_separate_result(sessionmaker):
+async def test_timeout_settlement_sends_separate_result_and_removes_opener(sessionmaker):
     await game_setup(2)
     tid = await cards.open_table(-1, 4, "牛牛", 1, 1, "甲")
     bot = photo_bot(401)
@@ -96,19 +100,19 @@ async def test_uneditable_opener_gets_one_separate_result(sessionmaker):
     async with sessionmaker.begin() as s:
         table = await s.get(CardTable, tid)
         table.closes_at = datetime.now(UTC) - timedelta(seconds=1)
-    bot.edit_message_caption.side_effect = TelegramBadRequest(
-        "editMessageCaption", "message can't be edited"
-    )
+    bot.delete_message.side_effect = TelegramBadRequest("deleteMessage", "message can't be deleted")
 
     await cards.tick(bot)
     await cards.tick(bot)
 
-    bot.edit_message_caption.assert_awaited_once()
     bot.send_message.assert_awaited_once()
+    bot.edit_message_reply_markup.assert_awaited_once_with(
+        chat_id=-1, message_id=100, reply_markup=None
+    )
     async with sessionmaker() as s:
         table = await s.get(CardTable, tid)
         assert table.announced and not table.photo_post and table.message_id == 101
-        assert "到账 1.8" in table.result
+        assert "到账 1.8" in table.result and "赢家" in table.result
         bot.send_message.assert_awaited_once_with(-1, table.result)
 
 
@@ -153,7 +157,7 @@ async def test_chinese_game_commands_open_a_group_table(sessionmaker, text, stak
         assert (table.kind, table.stake, table.message_id) == ("牛牛", stake, 42)
 
 
-async def test_settled_card_result_is_scheduled_for_deletion_after_fifteen_seconds(sessionmaker):
+async def test_settled_card_result_stays_visible_while_void_table_deletes_after_15s(sessionmaker):
     await game_setup(2)
     tid = await cards.open_table(-1, 10, "牛牛", 1, 1, "甲")
     bot = photo_bot(400)
@@ -164,6 +168,15 @@ async def test_settled_card_result_is_scheduled_for_deletion_after_fifteen_secon
     await cards.join_table(-1, tid, 2, "乙")
     async with sessionmaker.begin() as s:
         table = await s.get(CardTable, tid)
+        table.closes_at = datetime.now(UTC) - timedelta(seconds=1)
+    await cards.tick(bot, scheduler=scheduler)
+    assert scheduler._scheduler.get_jobs() == []
+    bot.send_message.assert_awaited_once()
+
+    void_tid = await cards.open_table(-1, 11, "牛牛", 1, 1, "甲")
+    await cards.publish(bot, void_tid, scheduler=scheduler)
+    async with sessionmaker.begin() as s:
+        table = await s.get(CardTable, void_tid)
         table.closes_at = datetime.now(UTC) - timedelta(seconds=1)
     before = datetime.now(UTC) + timedelta(seconds=15)
     await cards.tick(bot, scheduler=scheduler)

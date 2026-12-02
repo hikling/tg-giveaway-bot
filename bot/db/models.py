@@ -325,12 +325,15 @@ class JoinGate(Base):
 
 
 class JoinGateRestriction(Base):
-    """Record the expiry assigned to a restriction set by this bot."""
+    """Record the expiry and cleanup targets for a join-gate verification mute."""
 
     __tablename__ = "join_gate_restrictions"
     chat_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     user_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     until_timestamp: Mapped[int] = mapped_column(BigInteger)
+    expires_at: Mapped[datetime | None] = mapped_column(UTCDateTime, index=True)
+    prompt_message_id: Mapped[int | None] = mapped_column(BigInteger)
+    join_message_id: Mapped[int | None] = mapped_column(BigInteger)
 
 
 class PointsGroup(Base):

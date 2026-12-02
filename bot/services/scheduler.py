@@ -81,6 +81,7 @@ class GiveawayScheduler:
             max_instances=1,
         )
         from bot.services.cards import announce_pending, settle_due
+        from bot.services.join_members import sweep_unverified_members
         from bot.services.notifier import notify_guarantees, retry_announcements
         from bot.services.points import expire_reservations
         self._scheduler.add_job(
@@ -91,11 +92,20 @@ class GiveawayScheduler:
                                 max_instances=1, coalesce=True, id="points-notices")
         self._scheduler.add_job(settle_due, "interval", seconds=1,
                                 max_instances=1, coalesce=True, id="card-tables")
-        self._scheduler.add_job(announce_pending, "interval", seconds=2,
+        self._scheduler.add_job(announce_pending, "interval", seconds=1,
                                 kwargs={"bot": self._bot, "scheduler": self},
                                 max_instances=1, coalesce=True, id="card-announcements")
         self._scheduler.add_job(expire_reservations, "interval", seconds=30,
                                 max_instances=1, coalesce=True, id="points-expiry")
+        self._scheduler.add_job(
+            sweep_unverified_members,
+            "interval",
+            seconds=5,
+            kwargs={"bot": self._bot, "scheduler": self},
+            max_instances=1,
+            coalesce=True,
+            id="join-gate-verifications",
+        )
         self._shutdown_requested = False
         self._scheduler.start()
         log.info("scheduler started (tz=%s)", self._tz)
@@ -132,6 +142,7 @@ class GiveawayScheduler:
 
     async def _restore_giveaways(self, pending: list[int], unfinished_notices: set[int], *, retry: bool) -> None:
         from bot.services.giveaway import restore_count_draw
+        from bot.services.join_members import sweep_unverified_members
         from bot.services.notifier import retry_pending
         from bot.services.poetry import expire_due_questions
         from bot.services.points import expire_reservations
@@ -161,13 +172,14 @@ class GiveawayScheduler:
             if pending:
                 await asyncio.sleep(_RESTORE_RETRY_SECONDS)
         # These tasks also have regular jobs, so a failed early run is retried.
-        for func, args in (
-            (expire_reservations, ()),
-            (expire_due_questions, (self._bot,)),
-            (refresh_running_post_counts, (self._bot,)),
+        for func, args, kwargs in (
+            (expire_reservations, (), {}),
+            (expire_due_questions, (self._bot,), {}),
+            (refresh_running_post_counts, (self._bot,), {}),
+            (sweep_unverified_members, (self._bot,), {"scheduler": self, "startup": True}),
         ):
             try:
-                await func(*args)
+                await func(*args, **kwargs)
             except Exception:
                 if not retry:
                     raise
@@ -249,6 +261,31 @@ class GiveawayScheduler:
                 message_id,
                 type(exc).__name__,
             )
+
+    async def _expire_join_verification(self, chat_id: int, user_id: int) -> None:
+        from bot.services.join_members import expire_unverified_member
+
+        await expire_unverified_member(self._bot, chat_id, user_id, scheduler=self)
+
+    def schedule_join_verification(self, chat_id: int, user_id: int, run_at: datetime) -> None:
+        target = _as_utc(run_at, user_id)
+        if target <= datetime.now(UTC):
+            target = datetime.now(UTC)
+        self._scheduler.add_job(
+            self._expire_join_verification,
+            trigger=DateTrigger(run_date=target, timezone=self._tz),
+            id=f"join-verify:{chat_id}:{user_id}",
+            replace_existing=True,
+            misfire_grace_time=None,
+            kwargs={"chat_id": chat_id, "user_id": user_id},
+        )
+
+    def cancel_join_verification(self, chat_id: int, user_id: int) -> None:
+        job_id = f"join-verify:{chat_id}:{user_id}"
+        try:
+            self._scheduler.remove_job(job_id)
+        except Exception:
+            log.debug("no job to cancel: %s", job_id)
 
     def cancel(self, giveaway_id: int) -> None:
         job_id = f"giveaway-{giveaway_id}"

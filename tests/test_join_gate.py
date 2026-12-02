@@ -8,11 +8,13 @@ from aiogram.exceptions import TelegramForbiddenError
 from aiogram.methods import (
     AnswerCallbackQuery,
     ApproveChatJoinRequest,
+    BanChatMember,
     DeleteMessage,
     EditMessageText,
     GetChatMember,
     RestrictChatMember,
     SendMessage,
+    UnbanChatMember,
 )
 from aiogram.types import (
     CallbackQuery,
@@ -28,7 +30,12 @@ from aiogram.types import (
 
 from bot.db.models import JoinGate, JoinGateRestriction
 from bot.handlers import build_router
-from bot.services.join_members import clear_restriction, get_restriction, release_group_restrictions
+from bot.services.join_members import (
+    clear_restriction,
+    get_restriction,
+    release_group_restrictions,
+    sweep_unverified_members,
+)
 from bot.services.scheduler import GiveawayScheduler
 
 GROUP = Chat(id=-1006001, type="supergroup", title="交流群")
@@ -70,7 +77,12 @@ def _recheck_update(bot, prompt, *, user=APPLICANT, update_id=2, chat=INBOX):
         from_user=User(id=bot.id, is_bot=True, first_name="机器人"),
         reply_markup=prompt.reply_markup,
     )
-    data = prompt.reply_markup.inline_keyboard[0][0].callback_data
+    data = next(
+        button.callback_data
+        for row in prompt.reply_markup.inline_keyboard
+        for button in row
+        if button.callback_data is not None
+    )
     return Update(update_id=update_id, callback_query=CallbackQuery(
         id=str(update_id), from_user=user, chat_instance="join", data=data, message=message,
     ))
@@ -104,10 +116,18 @@ async def test_direct_join_mutes_unverified_user_and_only_they_can_restore_posti
         assert (mute.chat_id, mute.user_id) == (GROUP.id, APPLICANT.id)
         assert mute.permissions.can_send_messages is False
         assert prompt.chat_id == GROUP.id and "https://t.me/+join_secret" in prompt.text
-        assert scheduler._scheduler.get_jobs() == []
+        assert "60 秒" in prompt.text
+        buttons = [btn for row in prompt.reply_markup.inline_keyboard for btn in row]
+        assert [btn.url for btn in buttons if btn.url] == ["https://t.me/+join_secret"]
+        assert any(btn.callback_data for btn in buttons)
+        timeout_before = datetime.now(UTC) + timedelta(seconds=60)
+        jobs = scheduler._scheduler.get_jobs()
+        assert len(jobs) == 1 and jobs[0].id == f"join-verify:{GROUP.id}:{APPLICANT.id}"
+        assert timeout_before - timedelta(seconds=2) <= jobs[0].trigger.run_date <= timeout_before + timedelta(seconds=1)
         async with sessionmaker() as session:
             record = await session.get(JoinGateRestriction, (GROUP.id, APPLICANT.id))
             assert record.until_timestamp == mute.until_date
+            assert record.expires_at is not None
 
         calls.reset_mock()
         calls.side_effect = [True]
@@ -115,7 +135,7 @@ async def test_direct_join_mutes_unverified_user_and_only_they_can_restore_posti
         await dispatcher.feed_update(bot, _recheck_update(bot, prompt, user=other, chat=GROUP))
         calls.assert_awaited_once()
         assert isinstance(calls.await_args.args[1], AnswerCallbackQuery)
-        assert scheduler._scheduler.get_jobs() == []
+        assert len(scheduler._scheduler.get_jobs()) == 1
 
         calls.reset_mock()
         calls.side_effect = [
@@ -295,6 +315,11 @@ async def test_pending_request_sends_channel_links_and_only_applicant_can_rechec
         prompt = calls.await_args.args[1]
         assert isinstance(prompt, SendMessage) and prompt.chat_id == INBOX.id
         assert "&amp;&lt;交流群&gt;" in prompt.text and "https://t.me/+join_secret" in prompt.text
+        buttons = [btn for row in prompt.reply_markup.inline_keyboard for btn in row]
+        assert [btn.url for btn in buttons if btn.url] == [
+            "https://t.me/news_for_join",
+            "https://t.me/+join_secret",
+        ]
 
         calls.reset_mock(side_effect=True)
         calls.return_value = True
@@ -358,3 +383,214 @@ async def test_rule_updated_during_lookup_is_not_approved_using_old_channels(ses
         actions = [call.args[1] for call in calls.await_args_list]
         assert [type(action) for action in actions] == [GetChatMember, GetChatMember, SendMessage]
         assert "https://t.me/new_rules" in actions[-1].text
+
+
+async def test_unverified_member_kicked_after_60s_and_join_message_deleted(sessionmaker):
+    await _add_gate(sessionmaker)
+    join_service_msg = Update(
+        update_id=20,
+        message=Message(
+            message_id=55,
+            date=datetime.now(UTC),
+            chat=GROUP,
+            from_user=APPLICANT,
+            new_chat_members=[APPLICANT],
+        ),
+    )
+    mute_deadline = None
+
+    async def telegram(_bot, method, timeout=None):
+        nonlocal mute_deadline
+        if isinstance(method, GetChatMember):
+            if method.chat_id == GROUP.id and mute_deadline is not None:
+                return SimpleNamespace(
+                    status="restricted",
+                    is_member=True,
+                    until_date=datetime.fromtimestamp(mute_deadline, UTC),
+                )
+            return SimpleNamespace(status="member" if method.chat_id == GROUP.id else "left")
+        if isinstance(method, RestrictChatMember):
+            mute_deadline = method.until_date
+            return True
+        if isinstance(method, SendMessage):
+            return Message(
+                message_id=88,
+                date=datetime.now(UTC),
+                chat=GROUP,
+                from_user=User(id=777000, is_bot=True, first_name="Bot"),
+                text=method.text,
+                reply_markup=method.reply_markup,
+            )
+        if isinstance(method, (BanChatMember, UnbanChatMember, DeleteMessage)):
+            return True
+        raise AssertionError(f"Unexpected call: {method}")
+
+    async with Bot("777000:fake-token") as bot:
+        bot.session.make_request = calls = AsyncMock(side_effect=telegram)
+        scheduler = GiveawayScheduler(bot)
+        dispatcher = _dispatcher(scheduler=scheduler)
+        await dispatcher.feed_update(bot, join_service_msg)
+        await dispatcher.feed_update(bot, _direct_join())
+
+        async with sessionmaker.begin() as session:
+            record = await session.get(JoinGateRestriction, (GROUP.id, APPLICANT.id))
+            assert record.prompt_message_id == 88 and record.join_message_id == 55
+            record.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+
+        (job,) = scheduler._scheduler.get_jobs()
+        await job.func(**job.kwargs)
+
+        actions = [call.args[1] for call in calls.await_args_list]
+        assert any(isinstance(a, BanChatMember) and a.user_id == APPLICANT.id for a in actions)
+        assert any(
+            isinstance(a, UnbanChatMember) and a.user_id == APPLICANT.id and a.only_if_banned
+            for a in actions
+        )
+        deleted_ids = [a.message_id for a in actions if isinstance(a, DeleteMessage)]
+        assert deleted_ids == [88, 55]
+        async with sessionmaker() as session:
+            assert await session.get(JoinGateRestriction, (GROUP.id, APPLICANT.id)) is None
+
+
+async def test_sweep_cancels_stuck_legacy_and_overdue_verifications_on_startup(sessionmaker):
+    await _add_gate(sessionmaker)
+    now = datetime.now(UTC)
+    legacy_uid = 73010
+    fresh_uid = 73011
+    until = int((now + timedelta(days=365)).timestamp())
+    async with sessionmaker.begin() as session:
+        session.add_all([
+            JoinGateRestriction(
+                chat_id=GROUP.id,
+                user_id=legacy_uid,
+                until_timestamp=until,
+                expires_at=None,
+                prompt_message_id=91,
+                join_message_id=92,
+            ),
+            JoinGateRestriction(
+                chat_id=GROUP.id,
+                user_id=fresh_uid,
+                until_timestamp=until,
+                expires_at=now + timedelta(seconds=45),
+                prompt_message_id=93,
+                join_message_id=94,
+            ),
+        ])
+
+    async def telegram(_bot, method, timeout=None):
+        if isinstance(method, GetChatMember):
+            assert method.user_id == legacy_uid
+            return SimpleNamespace(
+                status="restricted",
+                is_member=True,
+                until_date=datetime.fromtimestamp(until, UTC),
+            )
+        if isinstance(method, (BanChatMember, UnbanChatMember, DeleteMessage)):
+            return True
+        raise AssertionError(f"Unexpected call: {method}")
+
+    async with Bot("777000:fake-token") as bot:
+        bot.session.make_request = calls = AsyncMock(side_effect=telegram)
+        scheduler = GiveawayScheduler(bot)
+        kicked = await sweep_unverified_members(bot, scheduler=scheduler, startup=True)
+        assert kicked == 1
+        actions = [call.args[1] for call in calls.await_args_list]
+        assert any(isinstance(a, BanChatMember) and a.user_id == legacy_uid for a in actions)
+        assert [a.message_id for a in actions if isinstance(a, DeleteMessage)] == [91, 92]
+        assert [job.id for job in scheduler._scheduler.get_jobs()] == [
+            f"join-verify:{GROUP.id}:{fresh_uid}"
+        ]
+    async with sessionmaker() as session:
+        assert await session.get(JoinGateRestriction, (GROUP.id, legacy_uid)) is None
+        assert await session.get(JoinGateRestriction, (GROUP.id, fresh_uid)) is not None
+
+
+async def test_join_message_arriving_after_chat_member_and_late_click_still_kick(sessionmaker):
+    await _add_gate(sessionmaker)
+    join_service_msg = Update(
+        update_id=31,
+        message=Message(
+            message_id=77,
+            date=datetime.now(UTC),
+            chat=GROUP,
+            from_user=APPLICANT,
+            new_chat_members=[APPLICANT],
+        ),
+    )
+    mute_deadline = None
+
+    async def telegram(_bot, method, timeout=None):
+        nonlocal mute_deadline
+        if isinstance(method, GetChatMember):
+            if method.chat_id == GROUP.id and mute_deadline is not None:
+                return SimpleNamespace(
+                    status="restricted",
+                    is_member=True,
+                    until_date=datetime.fromtimestamp(mute_deadline, UTC),
+                )
+            return SimpleNamespace(status="member" if method.chat_id == GROUP.id else "left")
+        if isinstance(method, RestrictChatMember):
+            mute_deadline = method.until_date
+            return True
+        if isinstance(method, SendMessage):
+            return Message(
+                message_id=99,
+                date=datetime.now(UTC),
+                chat=GROUP,
+                from_user=User(id=777000, is_bot=True, first_name="Bot"),
+                text=method.text,
+                reply_markup=method.reply_markup,
+            )
+        if isinstance(method, (AnswerCallbackQuery, BanChatMember, UnbanChatMember, DeleteMessage)):
+            return True
+        raise AssertionError(f"Unexpected call: {method}")
+
+    async with Bot("777000:fake-token") as bot:
+        bot.session.make_request = calls = AsyncMock(side_effect=telegram)
+        scheduler = GiveawayScheduler(bot)
+        dispatcher = _dispatcher(scheduler=scheduler)
+        await dispatcher.feed_update(bot, _direct_join())
+        await dispatcher.feed_update(bot, join_service_msg)
+
+        prompt = next(
+            call.args[1] for call in calls.await_args_list if isinstance(call.args[1], SendMessage)
+        )
+        prompt_msg = Message(
+            chat=GROUP,
+            message_id=99,
+            date=datetime.now(UTC),
+            text=prompt.text,
+            from_user=User(id=bot.id, is_bot=True, first_name="Bot"),
+            reply_markup=prompt.reply_markup,
+        )
+        async with sessionmaker.begin() as session:
+            record = await session.get(JoinGateRestriction, (GROUP.id, APPLICANT.id))
+            assert record.prompt_message_id == 99 and record.join_message_id == 77
+            record.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+
+        data = next(
+            btn.callback_data
+            for row in prompt.reply_markup.inline_keyboard
+            for btn in row
+            if btn.callback_data is not None
+        )
+        late_click = Update(
+            update_id=32,
+            callback_query=CallbackQuery(
+                id="32",
+                from_user=APPLICANT,
+                chat_instance="join",
+                data=data,
+                message=prompt_msg,
+            ),
+        )
+        await dispatcher.feed_update(bot, late_click)
+
+        actions = [call.args[1] for call in calls.await_args_list]
+        assert any(isinstance(a, AnswerCallbackQuery) and "超时" in a.text for a in actions)
+        assert any(isinstance(a, BanChatMember) and a.user_id == APPLICANT.id for a in actions)
+        assert [a.message_id for a in actions if isinstance(a, DeleteMessage)] == [99, 77]
+        assert scheduler._scheduler.get_jobs() == []
+    async with sessionmaker() as session:
+        assert await session.get(JoinGateRestriction, (GROUP.id, APPLICANT.id)) is None

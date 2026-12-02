@@ -22,7 +22,7 @@ from aiogram.types import (
 from pydantic import Field
 
 from bot.db.models import JoinGate
-from bot.services.channels import linked_requirements, missing_channels
+from bot.services.channels import linked_requirements, missing_channels, requirement_buttons
 from bot.services.join_gate import gate_access, get_rule
 from bot.utils.esc import esc
 from bot.utils.ids import MAX_DB_ID, DatabaseId
@@ -110,11 +110,12 @@ async def _verify(
 def _prompt(rule: JoinGate, callback_data: JoinGateCb) -> tuple[str, InlineKeyboardMarkup]:
     text = (
         f"🔐 <b>{esc(rule.title)}</b> 入群验证\n\n"
-        f"请加入以下频道，然后点击「验证并入群」。\n\n{linked_requirements(rule.channels)}"
+        f"请点击下方按钮加入频道，然后点击「验证并入群」。\n\n{linked_requirements(rule.channels)}"
     )
-    return text, InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
-        text="验证并入群", callback_data=callback_data.pack(),
-    )]])
+    return text, requirement_buttons(
+        rule.channels,
+        InlineKeyboardButton(text="验证并入群", callback_data=callback_data.pack()),
+    )
 
 
 def build_join_gate_router() -> Router:

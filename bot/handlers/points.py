@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
+from contextlib import suppress
 from datetime import UTC, datetime
 
 from aiogram import F, Router
@@ -229,7 +230,9 @@ def build_points_router():
         except (TelegramAPIError, TimeoutError) as exc:
             log.info("积分转账私信未送达，群组 %s（%s）", m.chat.id, type(exc).__name__)
             group_notice += "\n私聊通知暂未送达，可直接打开机器人私聊。"
-        await m.answer(group_notice, reply_parameters=m.as_reply_parameters(allow_sending_without_reply=True))
+        await m.answer(group_notice, reply_parameters=original.as_reply_parameters(allow_sending_without_reply=True))
+        with suppress(TelegramAPIError, TimeoutError):
+            await m.delete()
 
     @router.message(PRIVATE, Command("baodi"), IsAdmin())
     async def report(m: Message):
