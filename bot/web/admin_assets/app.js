@@ -1957,15 +1957,17 @@ function renderJoinGates(initialRules) {
                 requirements.append(element("li", line));
             }
             const actions = element("div", undefined, "button-row");
+            if (rule.invite_link) {
+                actions.append(button("复制审批链接", "secondary", () => copyText(rule.invite_link, "审批链接"), "copy"));
+            }
             actions.append(
-                button("复制审批链接", "secondary", () => copyText(rule.invite_link, "审批链接"), "copy"),
                 button("编辑", "quiet", () => {
                     if (!mutationInProgress) setEdit(rule);
                 }),
                 button("停用", "danger", event => withButton(event.currentTarget, "处理中…", async () => {
                     const approved = await confirmAction(
                         "停用入群验证？",
-                        `「${rule.title}」的验证规则会移除，机器人创建的审批链接会撤销。`,
+                        `停用「${rule.title}」的验证后，机器人会解除自己因验证设下的发言限制${rule.invite_link ? "，并撤销审批链接" : ""}。`,
                         "确认停用",
                         true,
                     );
@@ -1982,10 +1984,14 @@ function renderJoinGates(initialRules) {
                 element("span", rule.chat_id, "hint"),
                 element("span", "必加频道", "hint"),
                 requirements,
-                element("span", "入群审批链接", "hint"),
-                element("code", rule.invite_link, "join-gate-invite"),
-                actions,
             );
+            if (rule.invite_link) {
+                card.append(
+                    element("span", "审批链接 · 需要先申请再入群时使用", "hint"),
+                    element("code", rule.invite_link, "join-gate-invite"),
+                );
+            }
+            card.append(actions);
             return card;
         }));
     }
@@ -2021,10 +2027,10 @@ function renderJoinGates(initialRules) {
     renderRules();
     content.replaceChildren(
         sectionHeading("入群验证", "权限与风控"),
-        panel("如何测试入群验证",
-            element("p", "用已退群的账号打开下方审批链接，点击 Telegram 的「申请加入」，然后查看机器人私聊。已加入全部必加频道会收到通过提示，缺少频道会收到加入指引。"),
-            element("p", "看到「加入」并直接进群，表示这个入口跳过了审批。请停用可直接入群的旧邀请链接，并在公开群的设置里开启入群审批。", "hint"),
-            element("p", "机器人需在群组和必加频道担任管理员，并拥有群组的邀请用户权限。", "hint"),
+        panel("进群后验证",
+            element("p", "超级群可继续使用原群链接。从公开入口或普通邀请链接加入后，若有必加频道尚未加入，机器人会暂时限制该成员发言，并在群里发验证按钮。加入频道后点按钮即可解除限制。"),
+            element("p", "机器人需在群组和必加频道担任管理员。超级群进行进群后验证需授予「封禁用户」权限。", "hint"),
+            element("p", "生成审批链接需授予「邀请用户」权限。Telegram 基础群请使用审批链接，让申请者先在私聊验证再进群。", "hint"),
         ),
         formPanel,
         panel("已启用的群组", list),

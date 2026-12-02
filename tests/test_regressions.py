@@ -379,7 +379,7 @@ async def test_webhook_registration_logs_do_not_expose_secret(caplog):
         webhook_secret="never-log-this-secret",
     )
     allowed_updates = build_router().resolve_used_update_types()
-    assert "chat_join_request" in allowed_updates
+    assert {"chat_member", "chat_join_request"}.issubset(allowed_updates)
     with caplog.at_level("INFO", logger="bot"):
         await _configure_delivery(bot, settings, allowed_updates=allowed_updates)
     bot.set_webhook.assert_awaited_once_with(

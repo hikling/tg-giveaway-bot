@@ -324,6 +324,15 @@ class JoinGate(Base):
     invite_link: Mapped[str] = mapped_column(Text)
 
 
+class JoinGateRestriction(Base):
+    """Record the expiry assigned to a restriction set by this bot."""
+
+    __tablename__ = "join_gate_restrictions"
+    chat_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    until_timestamp: Mapped[int] = mapped_column(BigInteger)
+
+
 class PointsGroup(Base):
     __tablename__ = "points_groups"
     chat_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)

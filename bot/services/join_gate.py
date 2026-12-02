@@ -7,6 +7,14 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from weakref import WeakValueDictionary
 
+from bot.db.base import get_sessionmaker
+from bot.db.models import JoinGate
+
+
+async def get_rule(group_id: int) -> JoinGate | None:
+    async with get_sessionmaker()() as session:
+        return await session.get(JoinGate, group_id)
+
 
 class JoinGateAccess:
     def __init__(self) -> None:

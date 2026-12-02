@@ -109,13 +109,15 @@ async def test_disabled_mini_app_preserves_health_route():
         assert (await client.get("/admin/api/access")).status == 404
 
 
-def _mock_join_gate_chats(bot):
-    group = SimpleNamespace(id=-100200, type="supergroup", title="交流区", username="club")
+def _mock_join_gate_chats(bot, *, group_type="supergroup"):
+    group = SimpleNamespace(id=-100200, type=group_type, title="交流区", username="club")
     public = SimpleNamespace(id=-100201, type="channel", title="公告频道", username="news")
     private = SimpleNamespace(id=-100202, type="channel", title="内部频道", username=None)
     chats = {group.id: group, "@club": group, public.id: public, "@news": public, private.id: private}
     bot.get_chat = AsyncMock(side_effect=chats.__getitem__)
-    bot.get_chat_member = AsyncMock(return_value=SimpleNamespace(status="administrator", can_invite_users=True))
+    bot.get_chat_member = AsyncMock(return_value=SimpleNamespace(
+        status="administrator", can_invite_users=True, can_restrict_members=True,
+    ))
     link = SimpleNamespace(invite_link="https://t.me/+requestlink", is_revoked=False)
     bot.create_chat_invite_link = AsyncMock(return_value=link)
     bot.edit_chat_invite_link = AsyncMock(return_value=link)
@@ -136,7 +138,7 @@ async def test_join_gate_admin_creates_one_link_resolves_channels_and_removes_ru
     headers = admin_headers()
     results = await asyncio.gather(*(client.post(path, headers=headers, json=payload) for _ in range(2)))
     assert all(response.status == 200 for response in results)
-    assert "直接加入入口尚未开启审批" in (await results[0].json())["warning"]
+    assert (await results[0].json())["warning"] is None
     bot.create_chat_invite_link.assert_awaited_once_with(
         -100200, name="入群验证", creates_join_request=True, request_timeout=5,
     )
@@ -160,15 +162,54 @@ async def test_join_gate_admin_creates_one_link_resolves_channels_and_removes_ru
     assert await (await client.get(path, headers=headers)).json() == {"items": []}
 
 
-async def test_join_gate_skips_public_entry_warning_when_approval_is_enabled(mini_app):
+async def test_join_gate_supergroup_needs_no_approval_link(mini_app):
     client, bot, _ = mini_app
     _mock_join_gate_chats(bot)
-    (await bot.get_chat(-100200)).join_by_request = True
-    response = await client.post(
-        "/admin/api/join-gates", headers=admin_headers(),
-        json={"action": "save", "group": "@club", "channels": "@news"},
-    )
-    assert response.status == 200 and (await response.json())["warning"] is None
+    bot.get_chat_member.return_value.can_invite_users = False
+    path = "/admin/api/join-gates"
+    headers = admin_headers()
+    payload = {"action": "save", "group": "@club", "channels": "@news"}
+
+    response = await client.post(path, headers=headers, json=payload)
+    assert response.status == 200
+    body = await response.json()
+    assert body["warning"] is None and body["item"]["invite_link"] == ""
+    bot.create_chat_invite_link.assert_not_awaited()
+
+    remove = {"action": "remove", "group": "-100200"}
+    assert (await client.post(path, headers=headers, json=remove)).status == 200
+    bot.revoke_chat_invite_link.assert_not_awaited()
+
+    assert (await client.post(path, headers=headers, json=payload)).status == 200
+    bot.get_chat_member.return_value.can_invite_users = True
+    response = await client.post(path, headers=headers, json=payload)
+    assert response.status == 200 and (await response.json())["item"]["invite_link"] == "https://t.me/+requestlink"
+    bot.create_chat_invite_link.assert_awaited_once()
+    bot.edit_chat_invite_link.assert_not_awaited()
+
+    bot.get_chat_member.return_value.can_invite_users = False
+    response = await client.post(path, headers=headers, json=payload)
+    assert response.status == 200
+    body = await response.json()
+    assert body["item"]["invite_link"] == "https://t.me/+requestlink"
+    assert "原审批链接仍保留" in body["warning"]
+
+
+async def test_join_gate_basic_group_still_requires_an_approval_link(mini_app):
+    client, bot, _ = mini_app
+    _mock_join_gate_chats(bot, group_type="group")
+    bot.get_chat_member.return_value.can_restrict_members = False
+    bot.get_chat_member.return_value.can_invite_users = False
+    path = "/admin/api/join-gates"
+    headers = admin_headers()
+    save = {"action": "save", "group": "-100200", "channels": "@news"}
+
+    response = await client.post(path, headers=headers, json=save)
+    assert response.status == 400 and "邀请用户" in (await response.json())["error"]
+
+    bot.get_chat_member.return_value.can_invite_users = True
+    response = await client.post(path, headers=headers, json=save)
+    assert response.status == 200 and "基础群请使用下方审批链接" in (await response.json())["warning"]
 
 
 async def test_join_gate_checks_permissions_and_public_channel_link_binding(mini_app):
@@ -177,10 +218,10 @@ async def test_join_gate_checks_permissions_and_public_channel_link_binding(mini
     path = "/admin/api/join-gates"
     headers = admin_headers()
     payload = {"action": "save", "group": "-100200", "channels": "@news"}
-    bot.get_chat_member.return_value.can_invite_users = False
+    bot.get_chat_member.return_value.can_restrict_members = False
     response = await client.post(path, headers=headers, json=payload)
-    assert response.status == 400 and "邀请用户" in (await response.json())["error"]
-    bot.get_chat_member.return_value.can_invite_users = True
+    assert response.status == 400 and "封禁用户" in (await response.json())["error"]
+    bot.get_chat_member.return_value.can_restrict_members = True
 
     for channels, expected in [
         ("@club", "不是频道"),
@@ -194,7 +235,7 @@ async def test_join_gate_checks_permissions_and_public_channel_link_binding(mini
     async def permissions(chat_id, _user_id):
         if chat_id == -100201:
             return SimpleNamespace(status="member")
-        return SimpleNamespace(status="administrator", can_invite_users=True)
+        return SimpleNamespace(status="administrator", can_invite_users=True, can_restrict_members=True)
 
     bot.get_chat_member.side_effect = permissions
     response = await client.post(path, headers=headers, json=payload)
@@ -227,6 +268,25 @@ async def test_join_gate_replaces_expired_link_and_retains_rule_if_revocation_fa
     assert (await client.post(path, headers=headers, json=remove)).status == 200
     bot.revoke_chat_invite_link.assert_awaited_with(-100200, "https://t.me/+replacement", request_timeout=5)
     assert await (await client.get(path, headers=headers)).json() == {"items": []}
+
+
+async def test_join_gate_keeps_rule_if_verification_limits_cannot_be_released(mini_app, monkeypatch):
+    from bot.web import admin_join_gate
+
+    client, bot, _ = mini_app
+    _mock_join_gate_chats(bot)
+    path = "/admin/api/join-gates"
+    headers = admin_headers()
+    save = {"action": "save", "group": "-100200", "channels": "@news"}
+    assert (await client.post(path, headers=headers, json=save)).status == 200
+
+    cleanup = AsyncMock(return_value=False)
+    monkeypatch.setattr(admin_join_gate, "release_group_restrictions", cleanup)
+    response = await client.post(path, headers=headers, json={"action": "remove", "group": "-100200"})
+    assert response.status == 502 and "验证发言限制未解除" in (await response.json())["error"]
+    cleanup.assert_awaited_once_with(bot, -100200)
+    bot.revoke_chat_invite_link.assert_not_awaited()
+    assert (await (await client.get(path, headers=headers)).json())["items"][0]["chat_id"] == "-100200"
 
 
 async def test_join_gate_rule_changes_wait_for_concurrent_approvals(mini_app):

@@ -10,12 +10,24 @@ from aiogram.methods import (
     ApproveChatJoinRequest,
     EditMessageText,
     GetChatMember,
+    RestrictChatMember,
     SendMessage,
 )
-from aiogram.types import CallbackQuery, Chat, ChatJoinRequest, Message, Update, User
+from aiogram.types import (
+    CallbackQuery,
+    Chat,
+    ChatJoinRequest,
+    ChatMemberLeft,
+    ChatMemberMember,
+    ChatMemberUpdated,
+    Message,
+    Update,
+    User,
+)
 
-from bot.db.models import JoinGate
+from bot.db.models import JoinGate, JoinGateRestriction
 from bot.handlers import build_router
+from bot.services.join_members import release_group_restrictions
 
 GROUP = Chat(id=-1006001, type="supergroup", title="交流群")
 APPLICANT = User(id=73001, is_bot=False, first_name="小禾")
@@ -50,9 +62,9 @@ def _request_update(**fields):
     return Update(update_id=1, chat_join_request=event)
 
 
-def _recheck_update(bot, prompt, *, user=APPLICANT, update_id=2):
+def _recheck_update(bot, prompt, *, user=APPLICANT, update_id=2, chat=INBOX):
     message = Message(
-        chat=INBOX, message_id=9, date=datetime.now(UTC), text="入群验证",
+        chat=chat, message_id=9, date=datetime.now(UTC), text="入群验证",
         from_user=User(id=bot.id, is_bot=True, first_name="机器人"),
         reply_markup=prompt.reply_markup,
     )
@@ -60,6 +72,139 @@ def _recheck_update(bot, prompt, *, user=APPLICANT, update_id=2):
     return Update(update_id=update_id, callback_query=CallbackQuery(
         id=str(update_id), from_user=user, chat_instance="join", data=data, message=message,
     ))
+
+
+def _direct_join(actor=APPLICANT):
+    return Update(update_id=10, chat_member=ChatMemberUpdated(
+        chat=GROUP, from_user=actor, date=datetime.now(UTC),
+        old_chat_member=ChatMemberLeft(user=APPLICANT),
+        new_chat_member=ChatMemberMember(user=APPLICANT),
+    ))
+
+
+async def test_direct_join_mutes_unverified_user_and_only_they_can_restore_posting(sessionmaker):
+    await _add_gate(sessionmaker)
+    async with Bot("777000:fake-token") as bot:
+        calls = AsyncMock(side_effect=[
+            SimpleNamespace(status="member"), SimpleNamespace(status="left"),
+            SimpleNamespace(status="member"), True, True,
+        ])
+        bot.session.make_request = calls
+        dispatcher = _dispatcher()
+        await dispatcher.feed_update(bot, _direct_join())
+        actions = [call.args[1] for call in calls.await_args_list]
+        assert [type(action) for action in actions] == [
+            GetChatMember, GetChatMember, GetChatMember, RestrictChatMember, SendMessage,
+        ]
+        _, _, lookup, mute, prompt = actions
+        assert (lookup.chat_id, lookup.user_id) == (GROUP.id, APPLICANT.id)
+        assert (mute.chat_id, mute.user_id) == (GROUP.id, APPLICANT.id)
+        assert mute.permissions.can_send_messages is False
+        assert prompt.chat_id == GROUP.id and "https://t.me/+join_secret" in prompt.text
+        async with sessionmaker() as session:
+            record = await session.get(JoinGateRestriction, (GROUP.id, APPLICANT.id))
+            assert record.until_timestamp == mute.until_date
+
+        calls.reset_mock()
+        calls.side_effect = [True]
+        other = User(id=73003, is_bot=False, first_name="路人")
+        await dispatcher.feed_update(bot, _recheck_update(bot, prompt, user=other, chat=GROUP))
+        calls.assert_awaited_once()
+        assert isinstance(calls.await_args.args[1], AnswerCallbackQuery)
+
+        calls.reset_mock()
+        calls.side_effect = [
+            SimpleNamespace(status="member"), SimpleNamespace(status="member"),
+            SimpleNamespace(
+                status="restricted", is_member=True,
+                until_date=datetime.fromtimestamp(mute.until_date, UTC),
+            ),
+            True, True, True,
+        ]
+        await dispatcher.feed_update(bot, _recheck_update(bot, prompt, chat=GROUP, update_id=11))
+        actions = [call.args[1] for call in calls.await_args_list]
+        assert [type(action) for action in actions] == [
+            GetChatMember, GetChatMember, GetChatMember, RestrictChatMember, AnswerCallbackQuery, EditMessageText,
+        ]
+        assert actions[3].permissions.can_send_messages is True
+        assert "已恢复发言" in actions[4].text
+        async with sessionmaker() as session:
+            assert await session.get(JoinGateRestriction, (GROUP.id, APPLICANT.id)) is None
+
+
+async def test_direct_join_passes_members_already_in_channels_and_skips_bot_approvals(sessionmaker):
+    await _add_gate(sessionmaker)
+    async with Bot("777000:fake-token") as bot:
+        calls = AsyncMock(side_effect=[SimpleNamespace(status="member"), SimpleNamespace(status="member"), True])
+        bot.session.make_request = calls
+        dispatcher = _dispatcher()
+        await dispatcher.feed_update(bot, _direct_join(User(id=bot.id, is_bot=True, first_name="机器人")))
+        calls.assert_not_awaited()
+        await dispatcher.feed_update(bot, _direct_join())
+        actions = [call.args[1] for call in calls.await_args_list]
+        assert [type(action) for action in actions] == [GetChatMember, GetChatMember, SendMessage]
+        assert "频道验证通过" in actions[2].text and actions[2].reply_markup is None
+
+
+async def test_direct_join_clears_its_mute_if_group_prompt_cannot_be_sent(sessionmaker):
+    await _add_gate(sessionmaker)
+    mute_deadline = None
+
+    async def telegram(bot, method, timeout=None):
+        nonlocal mute_deadline
+        if isinstance(method, GetChatMember):
+            if method.chat_id == GROUP.id and mute_deadline is not None:
+                return SimpleNamespace(
+                    status="restricted", is_member=True, until_date=datetime.fromtimestamp(mute_deadline, UTC),
+                )
+            return SimpleNamespace(status="member" if method.chat_id == GROUP.id else "left")
+        if isinstance(method, RestrictChatMember):
+            if method.permissions.can_send_messages is False:
+                mute_deadline = method.until_date
+            else:
+                mute_deadline = None
+            return True
+        assert isinstance(method, SendMessage)
+        raise TelegramForbiddenError(method, "Forbidden")
+
+    async with Bot("777000:fake-token") as bot:
+        bot.session.make_request = AsyncMock(side_effect=telegram)
+        await _dispatcher().feed_update(bot, _direct_join())
+        restrictions = [
+            call.args[1] for call in bot.session.make_request.await_args_list
+            if isinstance(call.args[1], RestrictChatMember)
+        ]
+        assert [action.permissions.can_send_messages for action in restrictions] == [False, True]
+    async with sessionmaker() as session:
+        assert await session.get(JoinGateRestriction, (GROUP.id, APPLICANT.id)) is None
+
+
+async def test_disabling_direct_join_only_lifts_the_bot_own_restrictions(sessionmaker):
+    now = int(datetime.now(UTC).timestamp())
+    manually_restricted_id = APPLICANT.id + 1
+    async with sessionmaker.begin() as session:
+        session.add_all([
+            JoinGateRestriction(chat_id=GROUP.id, user_id=user_id, until_timestamp=now + 600)
+            for user_id in (APPLICANT.id, manually_restricted_id)
+        ])
+
+    async def telegram(bot, method, timeout=None):
+        if isinstance(method, GetChatMember):
+            duration = 600 if method.user_id == APPLICANT.id else 1200
+            return SimpleNamespace(
+                status="restricted", is_member=False, until_date=datetime.fromtimestamp(now + duration, UTC),
+            )
+        assert isinstance(method, RestrictChatMember) and method.user_id == APPLICANT.id
+        return True
+
+    async with Bot("777000:fake-token") as bot:
+        calls = AsyncMock(side_effect=telegram)
+        bot.session.make_request = calls
+        assert await release_group_restrictions(bot, GROUP.id) is True
+        assert sum(isinstance(call.args[1], RestrictChatMember) for call in calls.await_args_list) == 1
+    async with sessionmaker() as session:
+        assert await session.get(JoinGateRestriction, (GROUP.id, APPLICANT.id)) is None
+        assert await session.get(JoinGateRestriction, (GROUP.id, manually_restricted_id)) is None
 
 
 async def test_join_request_requires_config_and_approves_members_of_all_channels(sessionmaker):

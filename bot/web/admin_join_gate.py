@@ -13,6 +13,7 @@ from bot.db.base import get_sessionmaker
 from bot.db.models import JoinGate
 from bot.services.channels import format_requirement_line, parse_requirements
 from bot.services.join_gate import gate_access
+from bot.services.join_members import release_group_restrictions
 from bot.web.admin_common import AdminError, read_payload
 
 _INVITE_NAME = "入群验证"
@@ -101,7 +102,7 @@ def _invalid_invite(error: TelegramBadRequest) -> bool:
 
 
 async def _invite_link(bot: Bot, chat_id: int, existing: JoinGate | None) -> str:
-    if existing:
+    if existing and existing.invite_link:
         try:
             invite = await bot.edit_chat_invite_link(
                 chat_id, existing.invite_link, name=_INVITE_NAME, creates_join_request=True, request_timeout=5,
@@ -129,10 +130,13 @@ async def _save(bot: Bot, payload: JoinGateInput) -> web.Response:
         if group.type not in {"group", "supergroup"}:
             raise AdminError("入群验证仅可设置在群组。")
         member = await bot.get_chat_member(group.id, bot.id)
-        if member.status != "creator" and (
-            member.status != "administrator" or not member.can_invite_users
-        ):
-            raise AdminError("请将机器人设为群管理员并授予邀请用户权限。")
+        if member.status not in {"administrator", "creator"}:
+            raise AdminError("请将机器人设为群管理员。")
+        can_invite = member.status == "creator" or member.can_invite_users
+        if group.type == "group" and not can_invite:
+            raise AdminError("请给机器人开启基础群的「邀请用户」权限，用于审批入群。")
+        if group.type == "supergroup" and member.status == "administrator" and not member.can_restrict_members:
+            raise AdminError("请给机器人开启「封禁用户」权限，以便在进群验证期间限制发言和验证通过后解除限制。")
     except (TelegramBadRequest, TelegramForbiddenError) as exc:
         raise AdminError("无法访问该群组。请核对群组编号并确认机器人在群内。") from exc
 
@@ -140,14 +144,18 @@ async def _save(bot: Bot, payload: JoinGateInput) -> web.Response:
     async with gate_access(group.id).change_rule():
         async with get_sessionmaker()() as session:
             rule = await session.get(JoinGate, group.id)
-        invite_url = await _invite_link(bot, group.id, rule)
+        invite_url = rule.invite_link if rule else ""
+        if can_invite:
+            invite_url = await _invite_link(bot, group.id, rule)
         async with get_sessionmaker().begin() as session:
             rule = await session.merge(JoinGate(
                 chat_id=group.id, title=group.title or str(group.id), channels=channels, invite_link=invite_url,
             ))
     warning = None
-    if (group.username or getattr(group, "active_usernames", None)) and not getattr(group, "join_by_request", None):
-        warning = "这个公开群的直接加入入口尚未开启审批。请分享下方审批链接，或在 Telegram 群设置里开启入群审批。"
+    if group.type == "group":
+        warning = "Telegram 基础群请使用下方审批链接。超级群支持成员直接进群后验证。"
+    elif invite_url and not can_invite:
+        warning = "原审批链接仍保留。机器人需恢复「邀请用户」权限才能处理这些申请，进群后验证可继续使用。"
     return web.json_response({"message": "入群验证已保存。", "item": _item(rule), "warning": warning})
 
 
@@ -161,17 +169,24 @@ async def _remove(bot: Bot, group: str) -> web.Response:
         if rule is None:
             return web.json_response({"message": "入群验证已停用。"})
 
-        failed = "无法撤销专用链接。请确认机器人在群内并有邀请用户权限，再重试。"
-        try:
-            await bot.revoke_chat_invite_link(chat_id, rule.invite_link, request_timeout=5)
-        except TelegramBadRequest as exc:
-            if not _invalid_invite(exc):
+        if not await release_group_restrictions(bot, chat_id):
+            raise AdminError("仍有验证发言限制未解除。请检查机器人的「封禁用户」权限后重试。", 502)
+
+        if rule.invite_link:
+            failed = "无法撤销专用链接。请确认机器人在群内并有邀请用户权限，再重试。"
+            try:
+                await bot.revoke_chat_invite_link(chat_id, rule.invite_link, request_timeout=5)
+            except TelegramBadRequest as exc:
+                if not _invalid_invite(exc):
+                    raise AdminError(failed, 502) from exc
+            except TelegramForbiddenError as exc:
                 raise AdminError(failed, 502) from exc
-        except TelegramForbiddenError as exc:
-            raise AdminError(failed, 502) from exc
         async with get_sessionmaker().begin() as session:
             await session.delete(rule)
-    return web.json_response({"message": "入群验证已停用，专用链接已撤销。"})
+    message = "入群验证已停用，验证发言限制已解除"
+    if rule.invite_link:
+        message += "，审批链接已撤销"
+    return web.json_response({"message": f"{message}。"})
 
 
 async def update_rules(request: web.Request) -> web.Response:

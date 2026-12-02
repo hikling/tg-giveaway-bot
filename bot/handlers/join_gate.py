@@ -21,10 +21,9 @@ from aiogram.types import (
 )
 from pydantic import Field
 
-from bot.db.base import get_sessionmaker
 from bot.db.models import JoinGate
 from bot.services.channels import linked_requirements, missing_channels
-from bot.services.join_gate import gate_access
+from bot.services.join_gate import gate_access, get_rule
 from bot.utils.esc import esc
 from bot.utils.ids import MAX_DB_ID, DatabaseId
 
@@ -36,11 +35,6 @@ _Verdict = Literal["disabled", "checking", "missing", "retry", "approved"]
 class JoinGateCb(CallbackData, prefix="join_gate"):
     group_id: Annotated[int, Field(ge=-MAX_DB_ID - 1, lt=0)]
     applicant_id: DatabaseId
-
-
-async def _rule(group_id: int) -> JoinGate | None:
-    async with get_sessionmaker()() as session:
-        return await session.get(JoinGate, group_id)
 
 
 async def _send_request_notice(
@@ -73,7 +67,7 @@ async def _verify(
     if guard.locked():
         return "checking", None
     async with guard:
-        rule = await _rule(group_id)
+        rule = await get_rule(group_id)
         if rule is None or not rule.channels:
             return "disabled", None
 
@@ -86,7 +80,7 @@ async def _verify(
         current = rule
         try:
             async with asyncio.timeout(11 if notify_chat_id is not None else 6), gate_access(group_id).approval():
-                current = await _rule(group_id)
+                current = await get_rule(group_id)
                 if current is None or not current.channels:
                     return "disabled", None
                 if (rule.channels, rule.invite_link) != (current.channels, current.invite_link):
@@ -137,7 +131,7 @@ def build_join_gate_router() -> Router:
         query_id = getattr(request, "query_id", None)
         if query_id:
             answer_query = getattr(bot, "answer_chat_join_request_query", None)
-            if answer_query is None or not await _rule(request.chat.id):
+            if answer_query is None or not await get_rule(request.chat.id):
                 return
             try:
                 if not await answer_query(query_id, "queue", request_timeout=5):
