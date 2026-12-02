@@ -15,6 +15,16 @@ from bot.services.scheduler import GiveawayScheduler
 from bot.settings import get_settings
 
 
+async def _send_guide(
+    message: Message, scheduler: GiveawayScheduler, *, admin: bool, show_points_menu: bool = False
+) -> None:
+    text = t("start.admin_guide" if admin else "start.player_guide")
+    if show_points_menu and message.chat.type == "private":
+        await message.answer(text, reply_markup=points_menu())
+    else:
+        await answer_notice(message, text, scheduler)
+
+
 def build_start_router() -> Router:
     router = Router(name="start")
 
@@ -26,23 +36,20 @@ def build_start_router() -> Router:
         async with sm() as session:
             await ensure_user(session, message.from_user.id, message.from_user.username)
             await session.commit()
-        lang = await lang_of(message.from_user.id)
-        if message.chat.type == "private":
-            await message.answer(t("start.welcome", lang), reply_markup=points_menu())
-        else:
-            await answer_notice(message, t("start.group_welcome", lang), scheduler)
         settings = get_settings()
+        admin = await is_admin(message.from_user.id, settings.admin_ids)
+        await _send_guide(message, scheduler, admin=admin, show_points_menu=True)
         if (
-            settings.mini_app_base_url
+            admin and settings.mini_app_base_url
             and message.chat.type == "private"
-            and await is_admin(message.from_user.id, settings.admin_ids)
         ):
             await set_admin_menu(bot, settings, message.from_user.id)
 
     @router.message(Command("help"))
     async def on_help(message: Message, scheduler: GiveawayScheduler) -> None:
-        lang = await lang_of(message.from_user.id)
-        await answer_notice(message, t("start.help", lang), scheduler)
+        if message.from_user:
+            admin = await is_admin(message.from_user.id, get_settings().admin_ids)
+            await _send_guide(message, scheduler, admin=admin)
 
     @router.message(Command("lang"))
     async def on_lang(message: Message, scheduler: GiveawayScheduler) -> None:

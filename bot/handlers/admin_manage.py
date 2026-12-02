@@ -142,6 +142,7 @@ def build_admin_manage_router() -> Router:
                 "canceled": "admin.reroll_canceled",
                 "no_such_tier": "admin.reroll_no_tier",
                 "claimed": "admin.reroll_claimed",
+                "insufficient_stock": "admin.reroll_insufficient_stock",
                 "already_processed": "admin.reroll_processed",
             }.get(str(exc), "admin.reroll_empty")
             await answer_notice(message, t(key, lang, id=gid, tier=esc(tier)), scheduler)

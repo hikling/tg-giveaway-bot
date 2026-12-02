@@ -21,8 +21,8 @@ from bot.utils.ids import parse_id
 
 GROUP = F.chat.type.in_({"group", "supergroup"})
 PRIVATE = F.chat.type == "private"
-GAME = re.compile(r"(斗牛|炸金花)\s*([12])\s*(?:积分|分)?")
-GAME_PREFIX = re.compile(r"^(?:斗牛|炸金花)(?:\s|[0-9]|$)")
+GAME = re.compile(r"斗牛\s*([12])\s*(?:积分|分)?")
+GAME_PREFIX = re.compile(r"^斗牛(?:\s|[0-9]|$)")
 KEYCAP_EMOJI = re.compile(r"[0-9#*]\ufe0f?\u20e3")
 _GROUP_REF_RE = re.compile(r"-[1-9][0-9]{0,16}")
 _POINTS_AMOUNT_RE = re.compile(r"[0-9]{1,5}(?:\.[0-9])?")
@@ -34,6 +34,22 @@ def _parse_points_units(token: str) -> int | None:
     whole, _, frac = token.partition(".")
     units = int(whole) * 10 + (int(frac) if frac else 0)
     return units if 1 <= units <= 100_000 else None
+
+
+def _parse_award(args: list[str]) -> tuple[int | None, int | None, int] | None:
+    if len(args) == 2 and (user_id := parse_id(args[0])) and (units := _parse_points_units(args[1])):
+        return user_id, None, units
+
+    target_chat = None
+    units = None
+    for token in args:
+        if target_chat is None and _GROUP_REF_RE.fullmatch(token):
+            target_chat = int(token)
+        elif units is None and (amount := _parse_points_units(token)) is not None:
+            units = amount
+        else:
+            return None
+    return None, target_chat, 10 if units is None else units
 
 
 def button(label, data):
@@ -126,52 +142,38 @@ def build_points_router():
         command: CommandObject,
         scheduler: GiveawayScheduler | None = None,
     ):
-        args = (command.args or "").split()
-        target_chat: int | None = None
-        units: int | None = None
-        for token in args:
-            if _GROUP_REF_RE.fullmatch(token) and target_chat is None:
-                target_chat = int(token)
-            elif (parsed := _parse_points_units(token)) is not None and units is None:
-                units = parsed
-            else:
-                await answer_notice(
-                    m,
-                    "用法：/points7d [分值] [群编号]。例如 /points7d 5（默认 1 分，群内直接对本群发，私聊可加群编号）。",
-                    scheduler,
-                )
-                return
-        if units is None:
-            units = 10
-        if target_chat is None and m.chat.type in {"group", "supergroup"}:
-            target_chat = m.chat.id
-
-        async with points.write() as s:
-            if target_chat is not None:
-                if await s.get(PointsGroup, target_chat) is None:
-                    await answer_notice(m, f"群 {target_chat} 尚未开启积分。", scheduler)
-                    return
-                chat_ids = [target_chat]
-            else:
-                chat_ids = list(await s.scalars(select(PointsGroup.chat_id).order_by(PointsGroup.chat_id)))
-                if not chat_ids:
-                    await answer_notice(m, "当前没有已开启积分的群。", scheduler)
-                    return
-            count = await points.award_recent_speakers(
-                s, chat_ids, units, f"active7d:{m.chat.id}:{m.message_id}"
-            )
-
-        scope = f"群 {target_chat} " if target_chat is not None else "全部积分群"
-        if count == 0:
+        award = _parse_award((command.args or "").split())
+        if award is None:
             await answer_notice(
-                m, f"{scope}在开启积分后近 7 天内暂无可加分的发言记录。", scheduler
+                m,
+                "单人加分：/points7d 123456789 5\n"
+                "全局加分：/points7d [分值]，默认每人 1 分\n"
+                "指定群加分：/points7d 5 -1001234567890",
+                scheduler,
             )
             return
-        await answer_notice(
-            m,
-            f"已为{scope}近 7 天内发言的 {count} 位成员每人增加 {points.fmt(units)} 分。",
-            scheduler,
-        )
+        user_id, target_chat, units = award
+        amount = points.fmt(units)
+
+        async with points.write() as s:
+            batch_key = await points.begin_award(s, m.chat.id, m.message_id)
+            if batch_key is None:
+                response = "这条加分指令已处理。"
+            elif user_id is not None:
+                await points.change(s, user_id, units, f"{batch_key}:{user_id}", "管理员加分")
+                total = points.fmt(await points.balance(s, user_id))
+                response = f"已为用户 {user_id} 增加 {amount} 分。当前可用积分 {total} 分。"
+            elif target_chat is not None and await s.get(PointsGroup, target_chat) is None:
+                response = f"群 {target_chat} 尚未开启积分。"
+            else:
+                chat_ids = [target_chat] if target_chat is not None else None
+                scope = f"群 {target_chat} " if target_chat is not None else "全部积分群"
+                count = await points.award_recent_speakers(s, chat_ids, units, batch_key)
+                if count:
+                    response = f"已为{scope}近 7 天内发言的 {count} 位成员每人增加 {amount} 分。"
+                else:
+                    response = f"{scope}在开启积分后近 7 天内暂无可加分的发言记录。"
+        await answer_notice(m, response, scheduler)
 
     @router.message(PRIVATE, Command("baodi"), IsAdmin())
     async def report(m: Message):
@@ -304,7 +306,7 @@ def build_points_router():
             if not match:
                 await answer_notice(
                     m,
-                    "发送「斗牛 1」或「炸金花 2」开桌，每人可押 1 或 2 分。",
+                    "发送「斗牛 1」或「斗牛 2」开桌，每人可押 1 或 2 分。",
                     scheduler,
                     reply=True,
                 )
@@ -313,8 +315,8 @@ def build_points_router():
                 tid = await cards.open_table(
                     m.chat.id,
                     m.message_id,
-                    "牛牛" if match[1] == "斗牛" else "花花",
-                    int(match[2]),
+                    cards.BULL_KIND,
+                    int(match[1]),
                     m.from_user.id,
                     m.from_user.full_name,
                 )

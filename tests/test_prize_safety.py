@@ -156,6 +156,34 @@ async def test_expired_claim_entrypoints_and_organizer_recovery(
     assert [prize.code for prize in await prize_service.claimed_by(WINNER)] == ["issued-code"]
 
 
+@pytest.mark.parametrize("has_winner", [False, True])
+async def test_unawarded_stock_can_be_recovered_after_draw(
+    bot, sessionmaker, due_giveaway, new_giveaway, has_winner
+):
+    gid = await due_giveaway(prize_mode="unique", prize_tiers=[{"name": TIER, "count": 2}])
+    codes = ["first-code", "spare-code"]
+    assert await prize_service.add_codes(gid, TIER, codes) == 2
+    assert await prize_service.withdraw_recovered_codes(gid, ADMIN_ID) is None
+    if has_winner:
+        async with sessionmaker.begin() as session:
+            await add_participant(session, giveaway_id=gid, user_id=WINNER, username=None)
+
+    await giveaway_service.finalize_and_publish(gid, bot)
+    if has_winner:
+        assert (await prize_service.stock(gid))[TIER].recoverable == 0
+        assert await prize_service.withdraw_recovered_codes(gid, ADMIN_ID) == []
+        assert (await prize_service.claim(gid, WINNER, TIER)).code == "first-code"
+
+    returned_codes = codes[1:] if has_winner else codes
+    assert (await prize_service.stock(gid))[TIER].recoverable == len(returned_codes)
+    assert await prize_service.withdraw_recovered_codes(gid, ADMIN_ID) == returned_codes
+    stock = (await prize_service.stock(gid))[TIER]
+    assert (stock.remaining, stock.recoverable, stock.withdrawn) == (0, 0, len(returned_codes))
+
+    next_giveaway = await new_giveaway(prize_mode="unique")
+    assert await prize_service.add_codes(next_giveaway, TIER, codes) == len(returned_codes)
+
+
 async def test_result_shows_only_the_callers_current_win(sessionmaker, new_giveaway):
     gid = await new_giveaway(prize_mode="unique")
     result = _handler("on_result")

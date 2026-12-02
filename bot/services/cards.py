@@ -25,10 +25,9 @@ _publish_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
 RANKS = "23456789TJQKA"
 SUITS = "♦♣♥♠"
 JOIN_LABEL = "🪑 参加本局"
-GAME_NAMES = {"牛牛": "牛牛", "花花": "炸金花"}
-_ASSETS = Path(__file__).resolve().parents[1] / "assets" / "cards"
-_PHOTOS = {"牛牛": _ASSETS / "niuniu.jpg", "花花": _ASSETS / "zhajinhua.jpg"}
-_photo_ids: dict[tuple[int, str], str] = {}
+BULL_KIND = "牛牛"
+_PHOTO = Path(__file__).resolve().parents[1] / "assets" / "cards" / "niuniu.jpg"
+_photo_ids: dict[int, str] = {}
 
 
 def _player_name(name: str) -> str:
@@ -36,9 +35,9 @@ def _player_name(name: str) -> str:
     return escape(" ".join(name.split())[:28] or "玩家", quote=False)
 
 
-def opening_caption(kind: str, tid: int, stake: int, host: str, seats: int) -> str:
+def opening_caption(tid: int, stake: int, host: str, seats: int) -> str:
     return (
-        f"<b>{GAME_NAMES[kind]}开桌了</b> · 第 {tid} 桌\n"
+        f"<b>牛牛开桌了</b> · 第 {tid} 桌\n"
         f"发起人　{_player_name(host)}\n\n"
         f"🪙 每人 <b>{stake} 积分</b>　　🪑 已入座 <b>{seats}/8</b>\n"
         "满 8 人立即开牌，60 秒时满 2 人自动开牌。\n"
@@ -50,35 +49,15 @@ def card_label(c):
     return SUITS[c % 4] + RANKS[c // 4].replace("T", "10")
 
 
-def evaluate(kind, cards):
-    ranks = sorted((c // 4 + 2 for c in cards), reverse=True)
-    if kind == "牛牛":
-        values = [1 if r == 14 else min(10, r) for r in ranks]
-        bull = 0
-        if any(sum(triple) % 10 == 0 for triple in combinations(values, 3)):
-            bull = sum(values) % 10 or 10
-        # A is low for Niu Niu; suits break equal highest cards.
-        high = max(((c // 4 + 1) % 13, c % 4) for c in cards)
-        return (bull, *high), ("牛牛" if bull == 10 else f"牛{bull}" if bull else "无牛")
-    flush = len({c % 4 for c in cards}) == 1
-    top = 3 if ranks == [14, 3, 2] else ranks[0]
-    straight = ranks == [14, 3, 2] or ranks == [top, top - 1, top - 2]
-    if ranks[0] == ranks[2]:
-        category, value = 5, ranks
-    elif straight and flush:
-        category, value = 4, [top]
-    elif flush:
-        category, value = 3, ranks
-    elif straight:
-        category, value = 2, [top]
-    elif len(set(ranks)) == 2:
-        category, value = 1, [ranks[1], next(r for r in ranks if r != ranks[1])]
-    else:
-        category, value = 0, ranks
-    suit_order = tuple(c % 4 for c in sorted(cards, reverse=True))
-    return (category, *value, *suit_order), ("单张", "对子", "顺子", "同花", "同花顺", "豹子")[
-        category
-    ]
+def evaluate(cards):
+    ranks = [c // 4 + 2 for c in cards]
+    values = [1 if rank == 14 else min(10, rank) for rank in ranks]
+    bull = 0
+    if any(sum(triple) % 10 == 0 for triple in combinations(values, 3)):
+        bull = sum(values) % 10 or 10
+    # A is low for Niu Niu. Suits break equal highest cards.
+    high = max(((c // 4 + 1) % 13, c % 4) for c in cards)
+    return (bull, *high), ("牛牛" if bull == 10 else f"牛{bull}" if bull else "无牛")
 
 
 async def seat(s, table, uid, name):
@@ -92,7 +71,9 @@ async def seat(s, table, uid, name):
 
 
 async def open_table(chat, msg, kind, stake, uid, name):
-    if kind not in {"牛牛", "花花"} or stake not in (1, 2):
+    if kind != BULL_KIND:
+        raise RuleError("目前仅支持斗牛。")
+    if stake not in (1, 2):
         raise RuleError("每局可押 1 或 2 分。")
     async with write() as s:
         if not await s.get(PointsGroup, chat):
@@ -122,18 +103,19 @@ async def settle(s, table, *, cancel=False):
     if not table.active:
         return
     players = table.players
-    if cancel or len(players) < 2:
+    retired = table.kind != BULL_KIND
+    if retired or cancel or len(players) < 2:
         for uid, _ in players:
             await change(s, uid, table.stake, f"void:{table.id}:{uid}", "散桌退款")
         result = "本局已散桌，下注积分已全部退回。"
     else:
-        size = 5 if table.kind == "牛牛" else 3
+        size = 5
         deck = secrets.SystemRandom().sample(range(52), size * len(players))
         lines = []
         scores = []
         for i, (_, name) in enumerate(players):
             hand = deck[i * size : (i + 1) * size]
-            score, label = evaluate(table.kind, hand)
+            score, label = evaluate(hand)
             scores.append(score)
             lines.append(f"{_player_name(name)}　{' '.join(map(card_label, hand))}　{label}")
         uid, name = players[max(range(len(players)), key=scores.__getitem__)]
@@ -147,7 +129,8 @@ async def settle(s, table, *, cancel=False):
         ]
         result = "\n".join(lines)
     table.active = None
-    table.result = f"🃏 <b>{GAME_NAMES[table.kind]}结算</b> · 第 {table.id} 桌\n{result}"
+    title = "旧牌桌已关闭" if retired else "牛牛结算"
+    table.result = f"🃏 <b>{title}</b> · 第 {table.id} 桌\n{result}"
 
 
 async def close_group_table(s, chat):
@@ -163,6 +146,7 @@ async def join_table(chat, tid, uid, name, *, message_id=None):
             not table
             or table.chat_id != chat
             or not table.active
+            or table.kind != BULL_KIND
             or table.closes_at <= datetime.now(UTC)
         ):
             raise RuleError("本桌已停止报名。")
@@ -176,13 +160,13 @@ async def join_table(chat, tid, uid, name, *, message_id=None):
 
 
 async def _send_opening(bot, table: CardTable, caption: str, markup: InlineKeyboardMarkup):
-    key = (bot.id, table.kind)
+    key = bot.id
     cached = _photo_ids.get(key)
     try:
         try:
             sent = await bot.send_photo(
                 table.chat_id,
-                cached or FSInputFile(_PHOTOS[table.kind]),
+                cached or FSInputFile(_PHOTO),
                 caption=caption,
                 reply_markup=markup,
             )
@@ -192,7 +176,7 @@ async def _send_opening(bot, table: CardTable, caption: str, markup: InlineKeybo
             _photo_ids.pop(key, None)
             sent = await bot.send_photo(
                 table.chat_id,
-                FSInputFile(_PHOTOS[table.kind]),
+                FSInputFile(_PHOTO),
                 caption=caption,
                 reply_markup=markup,
             )
@@ -213,14 +197,12 @@ async def publish(bot, tid, scheduler=None):
     async with _publish_locks.setdefault(tid, asyncio.Lock()):
         async with get_sessionmaker()() as s:
             table = await s.get(CardTable, tid)
-        if not table or table.announced:
+        if not table or table.announced or (table.active and table.kind != BULL_KIND):
             return
         markup = None
         body = table.result
         if table.active:
-            body = opening_caption(
-                table.kind, tid, table.stake // 10, table.players[0][1], len(table.players)
-            )
+            body = opening_caption(tid, table.stake // 10, table.players[0][1], len(table.players))
             markup = InlineKeyboardMarkup(
                 inline_keyboard=[
                     [InlineKeyboardButton(text=JOIN_LABEL, callback_data=f"cards:{tid}")]
@@ -240,7 +222,9 @@ async def publish(bot, tid, scheduler=None):
                     )
             except TelegramBadRequest as exc:
                 error = str(exc).lower()
-                if "message to edit not found" in error:
+                if "message to edit not found" in error or (
+                    table.result and "message can't be edited" in error
+                ):
                     mid = None
                 elif "message is not modified" not in error:
                     raise
@@ -274,10 +258,10 @@ async def publish(bot, tid, scheduler=None):
 async def settle_due(*, restart=False):
     async with get_sessionmaker()() as s:
         active = await s.scalar(select(CardTable).where(CardTable.active == 1))
-    if active and (restart or active.closes_at <= datetime.now(UTC)):
+    if active and (restart or active.kind != BULL_KIND or active.closes_at <= datetime.now(UTC)):
         async with write() as s:
             table = await s.get(CardTable, active.id)
-            if restart or table.closes_at <= datetime.now(UTC):
+            if restart or table.kind != BULL_KIND or table.closes_at <= datetime.now(UTC):
                 await settle(s, table, cancel=restart or not table.message_id)
 
 

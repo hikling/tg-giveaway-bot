@@ -8,7 +8,8 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta, timezone
 from functools import lru_cache
 
-from sqlalchemy import func, or_, select, text
+from sqlalchemy import String, cast, func, insert, literal, or_, select, text, true
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from bot.db.base import get_sessionmaker
 from bot.db.models import (
@@ -18,6 +19,7 @@ from bot.db.models import (
     GiveawayStatus,
     GroupSpeech,
     PointsAccount,
+    PointsAwardBatch,
     PointsEntry,
     PointsGroup,
     PointsWallet,
@@ -171,35 +173,60 @@ async def check_in(chat: int, uid: int, when: datetime) -> tuple[bool, int] | No
     return added, total
 
 
+async def begin_award(s, chat_id: int, message_id: int) -> str | None:
+    """Use the same write transaction for the command receipt and all credits."""
+    if await s.get(PointsAwardBatch, (chat_id, message_id)) is not None:
+        return None
+    batch_key = f"active7d:{chat_id}:{message_id}"
+    # Pre-upgrade awards have ledger entries but no batch receipt. This indexed
+    # prefix lookup detects earlier processing without replaying its recipients.
+    earlier = await s.scalar(select(PointsEntry.key).where(
+        PointsEntry.key.op("GLOB")(f"{batch_key}:*"),
+    ).limit(1))
+    s.add(PointsAwardBatch(chat_id=chat_id, message_id=message_id))
+    return None if earlier else batch_key
+
+
 async def award_recent_speakers(
-    s, chat_ids: list[int], units: int, batch_key: str, *, now: datetime | None = None
+    s, chat_ids: list[int] | None, units: int, batch_key: str, *, now: datetime | None = None
 ) -> int:
-    """给指定已开启积分群 7 天内开启积分后发过言的非黑名单成员批量加分。"""
-    if not chat_ids or units <= 0:
+    """给近 7 天活跃的非黑名单成员加分。未指定群时使用全部积分群。"""
+    if chat_ids == [] or units <= 0:
         return 0
-    cutoff = (now or datetime.now(UTC)) - ACTIVE_SPEECH_WINDOW
-    user_ids = list(
-        await s.scalars(
-            select(GroupSpeech.user_id)
-            .join(PointsGroup, PointsGroup.chat_id == GroupSpeech.chat_id)
-            .where(
-                GroupSpeech.chat_id.in_(chat_ids),
-                GroupSpeech.last_spoke_at >= cutoff,
-                or_(
-                    PointsGroup.enabled_at.is_(None),
-                    GroupSpeech.last_spoke_at >= PointsGroup.enabled_at,
-                ),
-                GroupSpeech.user_id.not_in(select(Blacklist.user_id)),
-            )
-            .distinct()
-            .order_by(GroupSpeech.user_id)
-        )
+    awarded_at = now or datetime.now(UTC)
+    cutoff = awarded_at - ACTIVE_SPEECH_WINDOW
+    entry_key = literal(f"{batch_key}:") + cast(GroupSpeech.user_id, String)
+    query = select(GroupSpeech.user_id, entry_key.label("entry_key")).join(
+        PointsGroup, PointsGroup.chat_id == GroupSpeech.chat_id,
+    ).where(
+        GroupSpeech.last_spoke_at >= cutoff,
+        or_(
+            PointsGroup.enabled_at.is_(None),
+            GroupSpeech.last_spoke_at >= PointsGroup.enabled_at,
+        ),
+        GroupSpeech.user_id.not_in(select(Blacklist.user_id)),
+        ~select(PointsEntry.key).where(PointsEntry.key == entry_key).exists(),
     )
-    credited = 0
-    for uid in user_ids:
-        if await change(s, uid, units, f"{batch_key}:{uid}", "7天活跃奖励"):
-            credited += 1
-    return credited
+    if chat_ids is not None:
+        query = query.where(GroupSpeech.chat_id.in_(chat_ids))
+    eligible = query.distinct().subquery()
+    # SQLite's UPSERT parser needs a WHERE clause after INSERT ... SELECT.
+    wallets = sqlite_insert(PointsWallet).from_select(
+        ["user_id", "units"], select(eligible.c.user_id, literal(units)).where(true()),
+    )
+    await s.execute(wallets.on_conflict_do_update(
+        index_elements=[PointsWallet.user_id],
+        set_={"units": PointsWallet.units + wallets.excluded.units},
+    ))
+    # Keep the ledger insert last so both statements use the same eligible users.
+    result = await s.execute(insert(PointsEntry).from_select(
+        ["key", "user_id", "units", "reason", "created_at"],
+        select(
+            eligible.c.entry_key, eligible.c.user_id, literal(units), literal("7天活跃奖励"),
+            literal(awarded_at, type_=PointsEntry.created_at.type),
+        ),
+    ))
+    return result.rowcount
 
 
 async def eligible_count(s):

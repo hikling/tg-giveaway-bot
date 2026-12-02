@@ -45,7 +45,7 @@ def test_escaping_is_applied_to_every_placeholder():
 
 
 def test_old_language_codes_resolve_to_known_chinese_keys():
-    for key in ("start.welcome", "join.ok", "giveaway.result_check", "fsm.confirm"):
+    for key in ("start.player_guide", "start.admin_guide", "join.ok", "giveaway.result_check", "fsm.confirm"):
         for lang in ("en", "zh"):
             assert t(key, lang) != key, f"{key} missing in {lang}"
 
@@ -87,14 +87,15 @@ def test_user_mention_default_label_is_the_id():
 def test_load_locales_is_idempotent():
     load_locales("zh")
     load_locales("zh")
-    assert t("start.welcome", "en")
+    assert t("start.player_guide", "en")
 
 
 def test_old_language_preferences_always_get_chinese():
-    assert t("start.welcome", "en") == t("start.welcome", "zh")
-    assert t("start.welcome", "unknown") == t("start.welcome", "zh")
+    assert t("start.player_guide", "en") == t("start.player_guide", "zh")
+    assert t("start.player_guide", "unknown") == t("start.player_guide", "zh")
 
 
 def test_chinese_help_does_not_contain_unsupported_html_placeholder_tags():
-    assert "<" not in t("start.help")
+    assert "<" not in t("start.player_guide")
+    assert "<" not in t("start.admin_guide")
     assert "<" not in t("admin.usage_reroll")

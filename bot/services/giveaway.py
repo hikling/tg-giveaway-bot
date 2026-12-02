@@ -17,7 +17,7 @@ from bot.db.models import (
     RerollRequest,
 )
 from bot.db.prize_repo import add_codes as store_codes
-from bot.db.prize_repo import claimed_user_ids, has_claim
+from bot.db.prize_repo import claimed_user_ids, has_claim, stock_by_tier
 from bot.db.repo import (
     GiveawayView,
     TierShortfall,
@@ -256,10 +256,10 @@ async def _reroll_tier(
         winners_elsewhere = await current_winner_ids(session, giveaway_id)
         winners_elsewhere.update(await claimed_user_ids(session, giveaway_id))
         banned = await blacklist_ids(session, [p.user_id for p in participants])
-        # A reroll must not replay the first draw, so the salt carries the round
-        # number - and that number is published with the new winners.
+        # Preserve the historical salt derived from the previous winner count.
+        # The announcement publishes its identifier for deterministic replay.
         prior = await list_winners(session, giveaway_id, include_replaced=True)
-        round_no = sum(1 for w in prior if w.tier_name == tier_name) + 1
+        replay_id = sum(1 for w in prior if w.tier_name == tier_name) + 1
         digest = _pool_digest(participants)
         picked, shortfall = _pick_tier(
             participants,
@@ -268,12 +268,16 @@ async def _reroll_tier(
             winners_elsewhere,
             banned,
             seed=gw.draw_seed,
-            salt_suffix=f"|r{round_no}",
+            salt_suffix=f"|r{replay_id}",
         )
 
         if not picked:
             await session.commit()
             return [], shortfall
+        if gw.prize_mode == "unique":
+            stock = (await stock_by_tier(session, giveaway_id)).get(tier_name)
+            if stock is None or stock.remaining < len(picked):
+                raise RerollError("insufficient_stock")
         await replace_tier_winners(session, giveaway_id, tier_name)
         picks = [(p.user_id, tier_name) for p in picked]
         await log_winners(session, giveaway_id, picks)
@@ -281,7 +285,7 @@ async def _reroll_tier(
         await queue_announcement(
             session, view, len(picks), reason="reroll",
             shortfalls=[shortfall] if shortfall is not None else [],
-            reveal_round=round_no, pool_digest=digest,
+            reveal_round=replay_id, pool_digest=digest,
         )
         await session.commit()
 

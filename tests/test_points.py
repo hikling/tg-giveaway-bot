@@ -136,12 +136,11 @@ async def game_setup(n):
             await fund(s, i + 1, 200)
 
 
-@pytest.mark.parametrize("kind", ["牛牛", "花花"])
-async def test_one_global_table_and_full_settlement(sessionmaker, kind):
+async def test_one_global_table_and_full_settlement(sessionmaker):
     await game_setup(9)
-    gid = await cards.open_table(-1, 8, kind, 2, 1, "<玩家>")
+    gid = await cards.open_table(-1, 8, "牛牛", 2, 1, "<玩家>")
     with pytest.raises(points.RuleError):
-        await cards.open_table(-2, 88, "花花", 1, 9, "x")
+        await cards.open_table(-2, 88, "牛牛", 1, 9, "x")
     await cards.join_table(-1, gid, 1, "repeat")
     async with sessionmaker() as s:
         assert await points.eligible_count(s) == 8
@@ -347,18 +346,12 @@ def test_card_rankings_and_ties():
     def hand(*tokens):
         return [cards.RANKS.index(x[0]) * 4 + cards.SUITS.index(x[1]) for x in tokens]
 
-    ranked = [
-        hand("A♠", "A♦", "A♥"),
-        hand("2♠", "3♠", "4♠"),
-        hand("A♠", "K♠", "9♠"),
-        hand("A♠", "2♥", "3♣"),
-        hand("A♠", "A♥", "8♣"),
-        hand("A♠", "K♦", "9♥"),
-    ]
-    scores = [cards.evaluate("花花", h)[0] for h in ranked]
-    assert scores == sorted(scores, reverse=True)
-    assert cards.evaluate("牛牛", hand("A♠", "4♥", "5♣", "T♦", "K♣"))[1] == "牛牛"
-    assert cards.evaluate("牛牛", hand("A♠", "4♥", "5♣", "T♦", "7♣"))[1] == "牛7"
+    high = cards.evaluate(hand("A♠", "4♥", "5♣", "T♦", "K♣"))
+    seven_spades = cards.evaluate(hand("A♠", "4♥", "5♣", "T♠", "7♣"))
+    seven_diamonds = cards.evaluate(hand("A♠", "4♥", "5♣", "T♦", "7♣"))
+    low = cards.evaluate(hand("2♠", "2♦", "3♠", "3♥", "3♣"))
+    assert [rank[1] for rank in (high, seven_spades, seven_diamonds, low)] == ["牛牛", "牛7", "牛7", "无牛"]
+    assert high[0] > seven_spades[0] > seven_diamonds[0] > low[0]
 
 
 async def test_failed_question_delivery_refunds_and_invalidates(bot, sessionmaker, new_giveaway):

@@ -306,6 +306,24 @@ class PointsEntry(Base):
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utcnow)
 
 
+class PointsAwardBatch(Base):
+    """One processed admin award command, even when no users qualified."""
+
+    __tablename__ = "points_award_batches"
+    chat_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    message_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+
+
+class JoinGate(Base):
+    """Required channels and the dedicated request link for a protected group."""
+
+    __tablename__ = "join_gates"
+    chat_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    title: Mapped[str] = mapped_column(String(255))
+    channels: Mapped[list[str]] = mapped_column(JSON)
+    invite_link: Mapped[str] = mapped_column(Text)
+
+
 class PointsGroup(Base):
     __tablename__ = "points_groups"
     chat_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)

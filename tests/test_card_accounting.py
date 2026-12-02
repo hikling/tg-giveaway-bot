@@ -44,7 +44,7 @@ async def test_failed_opener_releases_seat_and_global_slot(sessionmaker, failure
     async with sessionmaker() as s:
         assert await points.balance(s, 1) == await points.balance(s, 2) == 200
         assert (await s.get(CardTable, table_id)).announced
-    assert await cards.open_table(-2, 1, "花花", 2, 1, "甲") != table_id
+    assert await cards.open_table(-2, 1, "牛牛", 2, 1, "甲") != table_id
     bot.send_message.assert_awaited_once()
 
 
@@ -98,7 +98,7 @@ async def test_slow_announcement_does_not_hold_next_tables_stakes(sessionmaker):
     notice = asyncio.create_task(cards.announce_pending(bot))
     try:
         await asyncio.wait_for(entered.wait(), timeout=5)
-        next_id = await cards.open_table(-2, 2, "花花", 2, 2, "乙")
+        next_id = await cards.open_table(-2, 2, "牛牛", 2, 2, "乙")
         async with points.write() as s:
             next_table = await s.get(CardTable, next_id)
             next_table.closes_at = datetime.now(UTC) - timedelta(seconds=1)
@@ -115,7 +115,7 @@ async def test_slow_announcement_does_not_hold_next_tables_stakes(sessionmaker):
 
 async def test_last_points_cannot_fund_both_a_seat_and_a_redemption(sessionmaker):
     await game_setup(2)
-    tid = await cards.open_table(-1, 10, "花花", 2, 1, "甲")
+    tid = await cards.open_table(-1, 10, "牛牛", 2, 1, "甲")
     await cards.publish(photo_bot(600), tid)
     async with points.write() as s:
         await points.load_stock(s, None, ["测试奖品"])
@@ -133,3 +133,33 @@ async def test_last_points_cannot_fund_both_a_seat_and_a_redemption(sessionmaker
         else:
             assert isinstance(joined, points.RuleError) and redeemed == "测试奖品"
             assert not seated and not stock_available and await points.balance(s, 2) == 0
+
+
+async def test_legacy_game_closes_and_refunds_each_seat_once(sessionmaker):
+    await game_setup(3)
+    with pytest.raises(points.RuleError, match="仅支持斗牛"):
+        await cards.open_table(-1, 1, "花花", 2, 1, "甲")
+
+    tid = await cards.open_table(-1, 1, "牛牛", 2, 1, "甲")
+    bot = photo_bot(700)
+    await cards.publish(bot, tid)
+    await cards.join_table(-1, tid, 2, "乙", message_id=100)
+    async with sessionmaker.begin() as session:
+        table = await session.get(CardTable, tid)
+        table.kind = "花花"
+    with pytest.raises(points.RuleError, match="已停止报名"):
+        await cards.join_table(-1, tid, 3, "丙", message_id=100)
+
+    await asyncio.gather(cards.settle_due(), cards.settle_due(restart=True))
+    await cards.announce_pending(bot)
+    await cards.announce_pending(bot)
+    bot.edit_message_caption.assert_awaited_once()
+    assert bot.edit_message_caption.await_args.kwargs["reply_markup"] is None
+    async with sessionmaker() as session:
+        table = await session.get(CardTable, tid)
+        assert not table.active and "旧牌桌已关闭" in table.result
+        assert all([await points.balance(session, uid) == 200 for uid in (1, 2, 3)])
+        assert await session.scalar(
+            select(func.count(PointsEntry.key)).where(PointsEntry.reason == "散桌退款")
+        ) == 2
+    assert await cards.open_table(-2, 1, "牛牛", 1, 3, "丙") != tid

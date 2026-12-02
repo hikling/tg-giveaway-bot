@@ -101,16 +101,15 @@ async def main() -> None:
     if settings.webhook_base_url:
         register_webhook(app, dp, bot, settings)
     register_web_routes(app)
+    webhook_registered = False
 
     async def on_startup(_app: web.Application) -> None:
         await scheduler.restore_from_db(background=True)
         scheduler.start()
-        await _configure_delivery(bot, settings)
-        await configure_admin_menus(bot, settings)
 
     async def on_shutdown(_app: web.Application) -> None:
         await scheduler.stop_recovery()
-        if settings.webhook_base_url:
+        if webhook_registered:
             try:
                 await bot.delete_webhook()
             except Exception:
@@ -127,6 +126,9 @@ async def main() -> None:
         site = web.TCPSite(runner, host=settings.web_host, port=settings.web_port)
         await site.start()
         log.info("listening on %s:%d", settings.web_host, settings.web_port)
+        await _configure_delivery(bot, settings, allowed_updates=dp.resolve_used_update_types())
+        webhook_registered = settings.webhook_mode
+        await configure_admin_menus(bot, settings)
         if settings.webhook_base_url:
             stop = asyncio.Event()
             _install_signal_handlers(stop)
@@ -146,7 +148,7 @@ async def main() -> None:
         await get_engine().dispose()
 
 
-async def _configure_delivery(bot: Bot, settings) -> None:
+async def _configure_delivery(bot: Bot, settings, *, allowed_updates: list[str] | None = None) -> None:
     """Switch delivery modes while preserving queued updates by default."""
     if settings.webhook_mode:
         await bot.set_webhook(
@@ -154,6 +156,7 @@ async def _configure_delivery(bot: Bot, settings) -> None:
             secret_token=settings.webhook_secret,
             max_connections=UPDATE_CONCURRENCY,
             drop_pending_updates=settings.drop_pending_updates,
+            allowed_updates=allowed_updates,
         )
         log.info("webhook registered → %s", settings.masked_webhook_url())
     else:

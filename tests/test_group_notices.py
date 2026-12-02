@@ -16,6 +16,7 @@ from bot.db.models import Giveaway, GiveawayPost, GiveawayStatus
 from bot.db.repo import add_admin, log_winners
 from bot.filters import admin as admin_filter
 from bot.handlers import build_router
+from bot.handlers import start as start_handler
 from bot.services import prize as prize_service
 from bot.services.scheduler import GiveawayScheduler
 
@@ -33,7 +34,7 @@ async def _feed_message(bot: Bot, scheduler: GiveawayScheduler, chat: Chat, text
 @pytest.mark.parametrize(
     ("chat_type", "command", "notice"),
     [
-        (ChatType.GROUP, "/start", "玩法速览"),
+        (ChatType.GROUP, "/start", "用户命令列表"),
         (ChatType.SUPERGROUP, "/start", "古诗词抽奖"),
         (ChatType.SUPERGROUP, "/help", "命令列表"),
         (ChatType.SUPERGROUP, "/lang", "仅支持中文"),
@@ -91,7 +92,31 @@ async def test_command_and_reply_expire_after_fifteen_seconds_in_groups(
         ]
 
 
-@pytest.mark.parametrize("text", ["普通聊天", "积分怎么用", "/unknown", "/help@another_bot", "/list"])
+@pytest.mark.parametrize("command", ["/start", "/help"])
+@pytest.mark.parametrize("role", ["player", "configured", "database"])
+async def test_guide_matches_bot_administrator_role(sessionmaker, monkeypatch, command, role):
+    settings = SimpleNamespace(admin_ids=[_USER.id] if role == "configured" else [], mini_app_base_url="")
+    monkeypatch.setattr(start_handler, "get_settings", lambda: settings)
+    if role == "database":
+        async with sessionmaker.begin() as session:
+            await add_admin(session, _USER.id)
+
+    async with Bot("777000:fake-token") as bot:
+        requests = AsyncMock()
+        bot.session.make_request = requests
+        private = Chat(id=_USER.id, type=ChatType.PRIVATE)
+        await _feed_message(bot, GiveawayScheduler(bot), private, command)
+        requests.assert_awaited_once()
+        body = requests.await_args.args[1].text
+    if role == "player":
+        assert all(text in body for text in ("用户命令列表", "签到", "斗牛", "/claim", "/redeem"))
+        assert all(text not in body for text in ("炸金花", "/addadmin", "/points7d", "/newgiveaway"))
+    else:
+        assert all(text in body for text in ("管理员命令列表", "/addadmin", "/points7d", "/publish", "入群验证"))
+        assert "用户命令列表" not in body
+
+
+@pytest.mark.parametrize("text", ["普通聊天", "积分怎么用", "炸金花 2", "/unknown", "/help@another_bot", "/list"])
 async def test_group_ignores_messages_that_match_no_handler(sessionmaker, monkeypatch, text):
     monkeypatch.setattr(admin_filter, "get_settings", lambda: SimpleNamespace(admin_ids=[]))
     async with Bot("777000:fake-token") as bot:

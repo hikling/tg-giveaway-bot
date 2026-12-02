@@ -26,7 +26,7 @@ from bot.db.repo import (
     pending_notifications,
     replace_tier_winners,
 )
-from bot.handlers import participate
+from bot.handlers import build_router, participate
 from bot.main import UPDATE_CONCURRENCY, _configure_delivery
 from bot.prize_policy import CLAIM_WINDOW
 from bot.services import giveaway as gw_service
@@ -378,13 +378,16 @@ async def test_webhook_registration_logs_do_not_expose_secret(caplog):
         webhook_base_url="https://giveaway.example.com",
         webhook_secret="never-log-this-secret",
     )
+    allowed_updates = build_router().resolve_used_update_types()
+    assert "chat_join_request" in allowed_updates
     with caplog.at_level("INFO", logger="bot"):
-        await _configure_delivery(bot, settings)
+        await _configure_delivery(bot, settings, allowed_updates=allowed_updates)
     bot.set_webhook.assert_awaited_once_with(
         url=settings.webhook_url,
         secret_token=settings.webhook_secret,
         max_connections=UPDATE_CONCURRENCY,
         drop_pending_updates=False,
+        allowed_updates=allowed_updates,
     )
     assert settings.webhook_secret not in caplog.text
     assert settings.masked_webhook_url() == "https://giveaway.example.com/tg/<redacted>"

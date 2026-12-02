@@ -278,7 +278,7 @@ async function copyText(value, label) {
     document.body.append(helper);
     helper.select();
     try {
-        document.execCommand("copy");
+        if (!document.execCommand("copy")) throw new Error("复制失败");
         announce(`已复制${label}：${value}`);
     } catch {
         announce(`无法自动复制，请长按手动复制：${value}`, true);
@@ -417,7 +417,7 @@ async function openPage(page, id) {
     for (const tab of navigation.querySelectorAll("button")) {
         tab.setAttribute("aria-pressed", String(tab.dataset.page === page));
     }
-    setBack(topLevel ? null : () => openPage("list"));
+    setBack(topLevel ? null : () => openPage(page === "join-gates" ? "access" : "list"));
     content.setAttribute("aria-busy", "true");
     content.replaceChildren(skeletonCards(page === "list" ? 3 : 2));
     window.scrollTo(0, 0);
@@ -430,6 +430,9 @@ async function openPage(page, id) {
         } else if (page === "access") {
             const data = await api("/access");
             if (version === navigationVersion) renderAccess(data);
+        } else if (page === "join-gates") {
+            const data = await api("/join-gates");
+            if (version === navigationVersion) renderJoinGates(data.items);
         } else if (page === "detail") {
             const data = await api("/giveaways/" + id);
             if (version === navigationVersion) renderDetail(data);
@@ -1891,6 +1894,141 @@ function makeAccessForm(title, descriptionText, options) {
     return section;
 }
 
+function renderJoinGates(initialRules) {
+    let rules = initialRules;
+    let editingGroup = null;
+    const form = element("form", undefined, "stack");
+    form.autocomplete = "off";
+    const groupField = textField("要验证的群组", {
+        name: "group", maxLength: 33, required: true, placeholder: "@mygroup 或 -1001234567890",
+    });
+    const group = groupField.querySelector("input");
+    group.spellcheck = false;
+    group.setAttribute("autocapitalize", "none");
+
+    const channelsField = element("label", "必须加入的频道（每行一个）");
+    const channels = element("textarea");
+    channels.name = "channels";
+    channels.rows = 4;
+    channels.maxLength = 4096;
+    channels.required = true;
+    channels.spellcheck = false;
+    channels.setAttribute("autocapitalize", "none");
+    channels.placeholder = "@mychannel\n公告频道 | https://t.me/+邀请链接 | -1001234567890";
+    channelsField.append(channels);
+
+    const errorBox = element("p", "", "form-error");
+    errorBox.hidden = true;
+    errorBox.tabIndex = -1;
+    errorBox.setAttribute("role", "alert");
+    const save = button("启用验证", "primary");
+    save.type = "submit";
+    const cancelEdit = button("取消编辑", "secondary", () => setEdit());
+    cancelEdit.hidden = true;
+    const controls = element("div", undefined, "button-row");
+    controls.append(save, cancelEdit);
+    form.append(groupField, channelsField, errorBox, controls);
+    const formPanel = panel("添加入群验证", form);
+    const formTitle = formPanel.querySelector("h3");
+    const list = element("div", undefined, "stock-cards");
+
+    function setEdit(rule = null) {
+        editingGroup = rule?.chat_id ?? null;
+        group.readOnly = Boolean(rule);
+        group.value = rule?.chat_id ?? "";
+        channels.value = rule?.channels ?? "";
+        formTitle.textContent = rule ? `编辑 ${rule.title}` : "添加入群验证";
+        save.querySelector("span").textContent = rule ? "保存设置" : "启用验证";
+        cancelEdit.hidden = !rule;
+        formError(errorBox);
+        if (rule) channels.focus();
+    }
+
+    function renderRules() {
+        if (!rules.length) {
+            list.replaceChildren(element("p", "暂无启用入群验证的群组。", "hint"));
+            return;
+        }
+        list.replaceChildren(...rules.map(rule => {
+            const card = element("article", undefined, "stock-card");
+            const heading = element("strong", rule.title, "stock-card-title");
+            const requirements = element("ul", undefined, "join-gate-channels");
+            for (const line of rule.channels.split("\n").filter(Boolean)) {
+                requirements.append(element("li", line));
+            }
+            const actions = element("div", undefined, "button-row");
+            actions.append(
+                button("复制审批链接", "secondary", () => copyText(rule.invite_link, "审批链接"), "copy"),
+                button("编辑", "quiet", () => {
+                    if (!mutationInProgress) setEdit(rule);
+                }),
+                button("停用", "danger", event => withButton(event.currentTarget, "处理中…", async () => {
+                    const approved = await confirmAction(
+                        "停用入群验证？",
+                        `「${rule.title}」的验证规则会移除，机器人创建的审批链接会撤销。`,
+                        "确认停用",
+                        true,
+                    );
+                    if (!approved) return;
+                    const result = await api("/join-gates", {action: "remove", group: rule.chat_id});
+                    rules = rules.filter(item => item.chat_id !== rule.chat_id);
+                    if (editingGroup === rule.chat_id) setEdit();
+                    renderRules();
+                    announce(result.message);
+                })),
+            );
+            card.append(
+                heading,
+                element("span", rule.chat_id, "hint"),
+                element("span", "必加频道", "hint"),
+                requirements,
+                element("code", rule.invite_link, "join-gate-invite"),
+                actions,
+            );
+            return card;
+        }));
+    }
+
+    form.addEventListener("submit", async event => {
+        event.preventDefault();
+        if (mutationInProgress) return;
+        if (!group.value.trim() || !channels.value.trim()) {
+            formError(errorBox, "请填写群组和至少一个必加频道。");
+            return;
+        }
+        const payload = {action: "save", group: group.value.trim(), channels: channels.value.trim()};
+        let result;
+        group.readOnly = channels.readOnly = cancelEdit.disabled = true;
+        try {
+            await withButton(save, "保存中…", async () => {
+                result = await api("/join-gates", payload);
+            }, errorBox);
+        } finally {
+            group.readOnly = Boolean(editingGroup);
+            channels.readOnly = cancelEdit.disabled = false;
+        }
+        if (!result) return;
+        rules = [result.item, ...rules.filter(rule => rule.chat_id !== result.item.chat_id)];
+        setEdit();
+        renderRules();
+        announce(result.message);
+        const savedCard = list.firstElementChild;
+        savedCard.querySelector("button").focus({preventScroll: true});
+        savedCard.scrollIntoView({block: "nearest"});
+    });
+
+    renderRules();
+    content.replaceChildren(
+        sectionHeading("入群验证", "权限与风控"),
+        panel(null,
+            element("p", "申请人加入所有必加频道后，机器人会自动批准入群。"),
+            element("p", "请将机器人设为群组和必加频道的管理员，并在群组授予邀请用户权限。分享生成的审批链接。若要覆盖所有入口，请停用可直接入群的邀请链接，并在公开群设置中开启入群审批。", "hint"),
+        ),
+        formPanel,
+        panel("已启用的群组", list),
+    );
+}
+
 function renderAccess(data) {
     const adminList = element("ul", undefined, "plain-list");
     for (const admin of data.admins) {
@@ -1994,6 +2132,7 @@ function renderAccess(data) {
 
     content.replaceChildren(
         sectionHeading("权限与风控"),
+        panel("入群验证", button("设置入群验证", "secondary", () => openPage("join-gates"))),
         administrators,
         add,
         blacklistForm,

@@ -30,26 +30,19 @@ def photo_bot(uid):
     )
 
 
-@pytest.mark.parametrize(
-    ("kind", "image", "title"),
-    [
-        ("牛牛", "niuniu.jpg", "牛牛"),
-        ("花花", "zhajinhua.jpg", "炸金花"),
-    ],
-)
-async def test_photo_opener_and_result_share_one_post(sessionmaker, kind, image, title):
+async def test_photo_opener_and_result_share_one_post(sessionmaker):
     await game_setup(8)
-    tid = await cards.open_table(-1, 1, kind, 2, 1, "<小林>🌷")
-    bot = photo_bot(100 if kind == "牛牛" else 200)
+    tid = await cards.open_table(-1, 1, "牛牛", 2, 1, "<小林>🌷")
+    bot = photo_bot(100)
     await cards.publish(bot, tid)
     bot.send_photo.assert_awaited_once()
     start = bot.send_photo.await_args
     assert start.args[0] == -1 and isinstance(start.args[1], FSInputFile)
-    assert start.args[1].path.name == image
+    assert start.args[1].path.name == "niuniu.jpg"
     uploaded = b"".join([chunk async for chunk in start.args[1].read(bot)])
     assert uploaded.startswith(b"\xff\xd8") and uploaded.endswith(b"\xff\xd9")
-    assert start.kwargs["caption"] == cards.opening_caption(kind, tid, 2, "<小林>🌷", 1)
-    assert title in start.kwargs["caption"] and "&lt;小林&gt;" in start.kwargs["caption"]
+    assert start.kwargs["caption"] == cards.opening_caption(tid, 2, "<小林>🌷", 1)
+    assert "牛牛" in start.kwargs["caption"] and "&lt;小林&gt;" in start.kwargs["caption"]
     join = start.kwargs["reply_markup"].inline_keyboard[0][0]
     assert join.text == cards.JOIN_LABEL and join.callback_data == f"cards:{tid}"
 
@@ -70,7 +63,7 @@ async def test_photo_opener_and_result_share_one_post(sessionmaker, kind, image,
     bot.send_message.assert_not_awaited()
     bot.edit_message_text.assert_not_awaited()
 
-    second = await cards.open_table(-2, 2, kind, 1, 1, "小林")
+    second = await cards.open_table(-2, 2, "牛牛", 1, 1, "小林")
     await cards.publish(bot, second)
     assert bot.send_photo.await_args.args == (-2, "photo-id")
     # Restart refunds an unstarted table and edits its photo caption.
@@ -94,20 +87,45 @@ async def test_group_without_photo_permission_still_opens_one_text_table(session
         assert not (await s.get(CardTable, tid)).photo_post
 
 
-@pytest.mark.parametrize("text", ["斗牛 1", "斗牛2", "炸金花 2 分", "炸金花 1积分"])
+async def test_uneditable_opener_gets_one_separate_result(sessionmaker):
+    await game_setup(2)
+    tid = await cards.open_table(-1, 4, "牛牛", 1, 1, "甲")
+    bot = photo_bot(401)
+    await cards.publish(bot, tid)
+    await cards.join_table(-1, tid, 2, "乙")
+    async with sessionmaker.begin() as s:
+        table = await s.get(CardTable, tid)
+        table.closes_at = datetime.now(UTC) - timedelta(seconds=1)
+    bot.edit_message_caption.side_effect = TelegramBadRequest(
+        "editMessageCaption", "message can't be edited"
+    )
+
+    await cards.tick(bot)
+    await cards.tick(bot)
+
+    bot.edit_message_caption.assert_awaited_once()
+    bot.send_message.assert_awaited_once()
+    async with sessionmaker() as s:
+        table = await s.get(CardTable, tid)
+        assert table.announced and not table.photo_post and table.message_id == 101
+        assert "到账 1.8" in table.result
+        bot.send_message.assert_awaited_once_with(-1, table.result)
+
+
+@pytest.mark.parametrize("text", ["斗牛 1", "斗牛2", "斗牛 2 分", "斗牛 1积分"])
 def test_table_command_spellings(text):
     assert GAME_PREFIX.match(text) and GAME.fullmatch(text)
     assert not GAME.fullmatch(text + " 测试")
     assert not GAME_PREFIX.match("斗牛今天有人玩吗")
 
 
-@pytest.mark.parametrize("text", ["牛牛 1", "花花 1", "扎金花 2", "/斗牛 1", "/炸金花 2"])
-def test_only_the_two_chinese_game_commands_are_recognized(text):
+@pytest.mark.parametrize("text", ["牛牛 1", "花花 1", "扎金花 2", "炸金花 2", "/斗牛 1", "/炸金花 2"])
+def test_only_niuniu_command_is_recognized(text):
     assert not GAME_PREFIX.match(text) and not GAME.fullmatch(text)
 
 
-@pytest.mark.parametrize(("text", "kind", "stake"), [("斗牛 1", "牛牛", 10), ("炸金花 2", "花花", 20)])
-async def test_chinese_game_commands_open_a_group_table(sessionmaker, text, kind, stake):
+@pytest.mark.parametrize(("text", "stake"), [("斗牛 1", 10), ("斗牛 2", 20)])
+async def test_chinese_game_commands_open_a_group_table(sessionmaker, text, stake):
     await game_setup(1)
     group = Chat(id=-1, type="group")
     incoming = Message(
@@ -132,7 +150,7 @@ async def test_chinese_game_commands_open_a_group_table(sessionmaker, text, kind
         assert before <= jobs[0].trigger.run_date <= after
     async with sessionmaker() as session:
         table = await session.scalar(select(CardTable))
-        assert (table.kind, table.stake, table.message_id) == (kind, stake, 42)
+        assert (table.kind, table.stake, table.message_id) == ("牛牛", stake, 42)
 
 
 async def test_settled_card_result_is_scheduled_for_deletion_after_fifteen_seconds(sessionmaker):
@@ -144,10 +162,9 @@ async def test_settled_card_result_is_scheduled_for_deletion_after_fifteen_secon
     assert scheduler._scheduler.get_jobs() == []
 
     await cards.join_table(-1, tid, 2, "乙")
-    async with sessionmaker() as s:
-        async with s.begin():
-            table = await s.get(CardTable, tid)
-            table.closes_at = datetime.now(UTC) - timedelta(seconds=1)
+    async with sessionmaker.begin() as s:
+        table = await s.get(CardTable, tid)
+        table.closes_at = datetime.now(UTC) - timedelta(seconds=1)
     before = datetime.now(UTC) + timedelta(seconds=15)
     await cards.tick(bot, scheduler=scheduler)
     after = datetime.now(UTC) + timedelta(seconds=15)

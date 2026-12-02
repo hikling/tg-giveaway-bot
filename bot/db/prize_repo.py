@@ -218,22 +218,13 @@ def _winner_has_claim():
     )
 
 
-def _recoverable_tiers(giveaway_id: int, now: datetime):
-    """Tiers with expired unclaimed awards and no remaining open claim windows."""
-    cutoff = now - CLAIM_WINDOW
-    open_award = WinnerLog.replaced_at.is_(None) & (WinnerLog.drawn_at > cutoff)
-    return (
-        select(WinnerLog.tier_name)
-        .where(
-            WinnerLog.giveaway_id == giveaway_id,
-            ~_winner_has_claim(),
-            or_(WinnerLog.replaced_at.is_(None), WinnerLog.replaced_at > WinnerLog.drawn_at),
-        )
-        .group_by(WinnerLog.tier_name)
-        .having(
-            func.min(WinnerLog.drawn_at) <= cutoff,
-            func.sum(case((open_award, 1), else_=0)) == 0,
-        )
+def _protected_tiers(giveaway_id: int, now: datetime):
+    """Retain stock for current winners until they claim or their window ends."""
+    return select(WinnerLog.tier_name).where(
+        WinnerLog.giveaway_id == giveaway_id,
+        WinnerLog.replaced_at.is_(None),
+        WinnerLog.drawn_at > now - CLAIM_WINDOW,
+        ~_winner_has_claim(),
     )
 
 
@@ -255,7 +246,7 @@ async def withdraw_recovered_codes(
         update(PrizeCode)
         .where(
             PrizeCode.giveaway_id == giveaway_id,
-            PrizeCode.tier_name.in_(_recoverable_tiers(giveaway_id, now)),
+            PrizeCode.tier_name.not_in(_protected_tiers(giveaway_id, now)),
             PrizeCode.id.in_(_claimable_unique_codes(giveaway_id)),
         )
         .values(withdrawn_at=now)
@@ -275,15 +266,15 @@ async def stock_by_tier(session: AsyncSession, giveaway_id: int) -> dict[str, Ti
     giveaway = await session.get(Giveaway, giveaway_id)
     if giveaway is None:
         return {}
-    recoverable_tiers: set[str] = set()
+    protected_tiers: set[str] | None = None
     claimed = _claimed_count()
     total = func.sum(PrizeCode.max_claims)
     if giveaway.prize_mode == "unique":
         available = case((PrizeCode.id.in_(_claimable_unique_codes(giveaway_id)), 1), else_=0)
         total = func.sum(claimed + available)
         if giveaway.status == GiveawayStatus.finished and not giveaway.publishing:
-            recoverable_tiers = set(
-                await session.scalars(_recoverable_tiers(giveaway_id, datetime.now(UTC)))
+            protected_tiers = set(
+                await session.scalars(_protected_tiers(giveaway_id, datetime.now(UTC)))
             )
     rows = (
         await session.execute(
@@ -300,7 +291,9 @@ async def stock_by_tier(session: AsyncSession, giveaway_id: int) -> dict[str, Ti
     stock = {}
     for name, total_count, claimed_count, withdrawn in rows:
         total_count, claimed_count = int(total_count or 0), int(claimed_count or 0)
-        recoverable = max(total_count - claimed_count, 0) if name in recoverable_tiers else 0
+        recoverable = 0
+        if protected_tiers is not None and name not in protected_tiers:
+            recoverable = max(total_count - claimed_count, 0)
         stock[name] = TierStock(name, total_count, claimed_count, recoverable, withdrawn)
     return stock
 

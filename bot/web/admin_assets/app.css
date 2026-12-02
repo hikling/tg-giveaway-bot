@@ -605,6 +605,8 @@ progress.progress.is-good::-moz-progress-bar { background: var(--good-dot); }
     gap: 8px;
 }
 .stock-card-title { font-weight: 700; overflow-wrap: anywhere; }
+.join-gate-channels { margin: 0; padding-inline-start: 1.2em; overflow-wrap: anywhere; }
+.join-gate-invite { padding: 8px 10px; overflow-wrap: anywhere; user-select: all; }
 
 /* Winners Table/Cards */
 .winner-row {

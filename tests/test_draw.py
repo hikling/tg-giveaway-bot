@@ -299,6 +299,30 @@ async def test_reroll_replaces_and_keeps_the_old_draw(
     assert (await prize_service.claim(gid, live[0].user_id, "Key")).code == "FRESH-WINNER-CODE"
 
 
+async def test_reroll_requires_restock_after_unique_prizes_are_returned(sessionmaker, due_giveaway, bot):
+    gid = await due_giveaway(prize_tiers=[{"name": "Key", "count": 1}], prize_mode="unique")
+    assert await prize_service.add_codes(gid, "Key", ["ORIGINAL-CODE"]) == 1
+    async with sessionmaker.begin() as session:
+        await _join(session, gid, [1001, 1002])
+    await finalize_and_publish(gid, bot)
+    async with sessionmaker.begin() as session:
+        old = (await list_winners(session, gid))[0]
+        old.drawn_at -= CLAIM_WINDOW
+    assert await prize_service.withdraw_recovered_codes(gid, ADMIN_ID) == ["ORIGINAL-CODE"]
+    previous_notices = len(bot.sent)
+
+    with pytest.raises(RerollError, match="^insufficient_stock$"):
+        await reroll_tier(gid, "Key", bot)
+
+    async with sessionmaker() as session:
+        assert await current_winner_ids(session, gid) == {old.user_id}
+    assert len(bot.sent) == previous_notices
+    assert await prize_service.add_codes(gid, "Key", ["REPLACEMENT-CODE"]) == 1
+    picks, shortfall = await reroll_tier(gid, "Key", bot)
+    assert len(picks) == 1 and shortfall is None
+    assert (await prize_service.claim(gid, picks[0][0], "Key")).code == "REPLACEMENT-CODE"
+
+
 async def test_reroll_never_rewards_the_same_person_twice(
     sessionmaker, due_giveaway, bot
 ):

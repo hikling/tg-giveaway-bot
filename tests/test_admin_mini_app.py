@@ -17,7 +17,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from sqlalchemy import select
 
-from bot.db.models import Giveaway, GiveawayStatus, PrizeCode, WinnerLog
+from bot.db.models import Giveaway, GiveawayStatus, JoinGate, PrizeCode, WinnerLog
 from bot.db.repo import (
     add_admin,
     add_participant,
@@ -107,6 +107,148 @@ async def test_disabled_mini_app_preserves_health_route():
         assert response.status == 200 and await response.text() == "ok"
         assert (await client.get("/admin/")).status == 404
         assert (await client.get("/admin/api/access")).status == 404
+
+
+def _mock_join_gate_chats(bot):
+    group = SimpleNamespace(id=-100200, type="supergroup", title="交流区", username="club")
+    public = SimpleNamespace(id=-100201, type="channel", title="公告频道", username="news")
+    private = SimpleNamespace(id=-100202, type="channel", title="内部频道", username=None)
+    chats = {group.id: group, "@club": group, public.id: public, "@news": public, private.id: private}
+    bot.get_chat = AsyncMock(side_effect=chats.__getitem__)
+    bot.get_chat_member = AsyncMock(return_value=SimpleNamespace(status="administrator", can_invite_users=True))
+    link = SimpleNamespace(invite_link="https://t.me/+requestlink", is_revoked=False)
+    bot.create_chat_invite_link = AsyncMock(return_value=link)
+    bot.edit_chat_invite_link = AsyncMock(return_value=link)
+    bot.revoke_chat_invite_link = AsyncMock()
+
+
+async def test_join_gate_admin_creates_one_link_resolves_channels_and_removes_rule(mini_app, sessionmaker):
+    client, bot, _ = mini_app
+    _mock_join_gate_chats(bot)
+    path = "/admin/api/join-gates"
+    payload = {"action": "save", "group": "@club", "channels": "@news\n内部频道 | https://t.me/+internal | -100202"}
+    assert (await client.get(path)).status == 401
+    assert (await client.get(path, headers=admin_headers(NON_ADMIN_ID))).status == 403
+    unauthorized = await client.post(path, headers=admin_headers(NON_ADMIN_ID), json=payload)
+    assert unauthorized.status == 403
+    bot.create_chat_invite_link.assert_not_awaited()
+
+    headers = admin_headers()
+    results = await asyncio.gather(*(client.post(path, headers=headers, json=payload) for _ in range(2)))
+    assert all(response.status == 200 for response in results)
+    bot.create_chat_invite_link.assert_awaited_once_with(
+        -100200, name="入群验证", creates_join_request=True, request_timeout=5,
+    )
+    bot.edit_chat_invite_link.assert_awaited_once_with(
+        -100200, "https://t.me/+requestlink", name="入群验证", creates_join_request=True, request_timeout=5,
+    )
+    async with sessionmaker() as session:
+        rule = await session.get(JoinGate, -100200)
+        assert rule.channels == ["-100201|https://t.me/news|公告频道", "-100202|https://t.me/+internal|内部频道"]
+
+    response = await client.get(path, headers=headers)
+    assert response.headers["Cache-Control"] == "no-store"
+    assert (await response.json())["items"] == [{
+        "chat_id": "-100200", "title": "交流区", "invite_link": "https://t.me/+requestlink",
+        "channels": "公告频道 | https://t.me/news | -100201\n内部频道 | https://t.me/+internal | -100202",
+    }]
+    for _ in range(2):
+        response = await client.post(path, headers=headers, json={"action": "remove", "group": "-100200"})
+        assert response.status == 200
+    bot.revoke_chat_invite_link.assert_awaited_once_with(-100200, "https://t.me/+requestlink", request_timeout=5)
+    assert await (await client.get(path, headers=headers)).json() == {"items": []}
+
+
+async def test_join_gate_checks_permissions_and_public_channel_link_binding(mini_app):
+    client, bot, _ = mini_app
+    _mock_join_gate_chats(bot)
+    path = "/admin/api/join-gates"
+    headers = admin_headers()
+    payload = {"action": "save", "group": "-100200", "channels": "@news"}
+    bot.get_chat_member.return_value.can_invite_users = False
+    response = await client.post(path, headers=headers, json=payload)
+    assert response.status == 400 and "邀请用户" in (await response.json())["error"]
+    bot.get_chat_member.return_value.can_invite_users = True
+
+    for channels, expected in [
+        ("@club", "不是频道"),
+        ("-100202", "邀请链接"),
+        ("内部频道 | https://t.me/news | -100202", "不匹配"),
+        ("内部频道 | https://t.me/news/42 | -100202", "邀请链接"),
+    ]:
+        response = await client.post(path, headers=headers, json={**payload, "channels": channels})
+        assert response.status == 400 and expected in (await response.json())["error"]
+
+    async def permissions(chat_id, _user_id):
+        if chat_id == -100201:
+            return SimpleNamespace(status="member")
+        return SimpleNamespace(status="administrator", can_invite_users=True)
+
+    bot.get_chat_member.side_effect = permissions
+    response = await client.post(path, headers=headers, json=payload)
+    assert response.status == 400 and "频道 @news 的管理员" in (await response.json())["error"]
+    bot.create_chat_invite_link.assert_not_awaited()
+
+
+async def test_join_gate_replaces_expired_link_and_retains_rule_if_revocation_fails(mini_app):
+    client, bot, _ = mini_app
+    _mock_join_gate_chats(bot)
+    path = "/admin/api/join-gates"
+    headers = admin_headers()
+    save = {"action": "save", "group": "-100200", "channels": "@news"}
+    assert (await client.post(path, headers=headers, json=save)).status == 200
+
+    bot.edit_chat_invite_link.side_effect = TelegramBadRequest(Mock(), "INVITE_HASH_EXPIRED")
+    bot.create_chat_invite_link.return_value = SimpleNamespace(invite_link="https://t.me/+replacement")
+    response = await client.post(path, headers=headers, json=save)
+    assert response.status == 200
+    assert (await response.json())["item"]["invite_link"] == "https://t.me/+replacement"
+
+    remove = {"action": "remove", "group": "-100200"}
+    bot.revoke_chat_invite_link.side_effect = TelegramBadRequest(Mock(), "CHAT_ADMIN_REQUIRED")
+    response = await client.post(path, headers=headers, json=remove)
+    assert response.status == 502 and "邀请用户权限" in (await response.json())["error"]
+    response = await client.get(path, headers=headers)
+    assert (await response.json())["items"][0]["invite_link"] == "https://t.me/+replacement"
+
+    bot.revoke_chat_invite_link.side_effect = TelegramBadRequest(Mock(), "INVITE_HASH_EXPIRED")
+    assert (await client.post(path, headers=headers, json=remove)).status == 200
+    bot.revoke_chat_invite_link.assert_awaited_with(-100200, "https://t.me/+replacement", request_timeout=5)
+    assert await (await client.get(path, headers=headers)).json() == {"items": []}
+
+
+async def test_join_gate_rule_changes_wait_for_concurrent_approvals(mini_app):
+    from bot.handlers.join_gate import _verify
+
+    client, bot, _ = mini_app
+    _mock_join_gate_chats(bot)
+    path = "/admin/api/join-gates"
+    headers = admin_headers()
+    save = {"action": "save", "group": "-100200", "channels": "@news"}
+    assert (await client.post(path, headers=headers, json=save)).status == 200
+
+    admitted = asyncio.Queue()
+    approvals_finished = asyncio.Event()
+
+    async def approve(chat_id, uid, *, request_timeout):
+        admitted.put_nowait(uid)
+        await approvals_finished.wait()
+        return True
+
+    bot.approve_chat_join_request = AsyncMock(side_effect=approve)
+    async with asyncio.timeout(3), asyncio.TaskGroup() as jobs:
+        first = jobs.create_task(_verify(bot, -100200, 10001))
+        second = jobs.create_task(_verify(bot, -100200, 10002))
+        assert {await admitted.get(), await admitted.get()} == {10001, 10002}
+
+        remove = jobs.create_task(client.post(path, headers=headers, json={**save, "action": "remove"}))
+        await asyncio.wait((remove,), timeout=0.1)
+        bot.revoke_chat_invite_link.assert_not_awaited()
+        approvals_finished.set()
+
+    assert first.result()[0] == second.result()[0] == "approved"
+    assert remove.result().status == 200
+    assert await _verify(bot, -100200, 10003) == ("disabled", None)
 
 
 async def test_reroll_retries_from_web_and_bot_only_replace_once(mini_app, sessionmaker, new_giveaway):

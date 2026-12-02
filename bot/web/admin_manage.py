@@ -350,6 +350,7 @@ async def giveaway_action(request: web.Request) -> web.Response:
                 "canceled": "这场抽奖已取消，无法重抽。",
                 "no_such_tier": "抽奖中找不到这个奖项。",
                 "claimed": "这个奖项已有奖品被领取，无法重抽。",
+                "insufficient_stock": "这个奖项的可发放库存不足，请补货后重抽。",
             }.get(str(exc), "这场抽奖目前无法重抽。")
             raise AdminError(message, status=409) from exc
         count = len(picks)
