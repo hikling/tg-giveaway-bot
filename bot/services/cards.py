@@ -209,7 +209,7 @@ async def _send_opening(bot, table: CardTable, caption: str, markup: InlineKeybo
     return sent, True
 
 
-async def publish(bot, tid):
+async def publish(bot, tid, scheduler=None):
     async with _publish_locks.setdefault(tid, asyncio.Lock()):
         async with get_sessionmaker()() as s:
             table = await s.get(CardTable, tid)
@@ -267,6 +267,8 @@ async def publish(bot, tid):
             fresh.photo_post = photo
             if table.result:
                 fresh.announced = True
+        if table.result and scheduler is not None:
+            scheduler.schedule_group_message_deletion(table.chat_id, mid)
 
 
 async def settle_due(*, restart=False):
@@ -279,7 +281,7 @@ async def settle_due(*, restart=False):
                 await settle(s, table, cancel=restart or not table.message_id)
 
 
-async def announce_pending(bot):
+async def announce_pending(bot, scheduler=None):
     async with get_sessionmaker()() as s:
         pending = list(
             await s.scalars(
@@ -295,7 +297,7 @@ async def announce_pending(bot):
         )
     for tid in pending:
         try:
-            await publish(bot, tid)
+            await publish(bot, tid, scheduler=scheduler)
         except (TelegramAPIError, TimeoutError):
             async with write() as s:
                 table = await s.get(CardTable, tid)
@@ -303,6 +305,6 @@ async def announce_pending(bot):
             log.warning("牌桌 %s 结算公告发送失败", tid)
 
 
-async def tick(bot, *, restart=False):
+async def tick(bot, *, restart=False, scheduler=None):
     await settle_due(restart=restart)
-    await announce_pending(bot)
+    await announce_pending(bot, scheduler=scheduler)

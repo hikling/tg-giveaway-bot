@@ -15,7 +15,7 @@ from bot.db.models import Giveaway, GiveawayStatus
 from bot.db.repo import list_running_giveaways, unattempted_notification_giveaways
 
 log = logging.getLogger("bot.services.scheduler")
-_GROUP_MESSAGE_LIFETIME = timedelta(seconds=10)
+_GROUP_MESSAGE_LIFETIME = timedelta(seconds=15)
 _RESTORE_RETRY_SECONDS = 30
 
 
@@ -87,7 +87,8 @@ class GiveawayScheduler:
                                 max_instances=1, coalesce=True, id="points-notices")
         self._scheduler.add_job(settle_due, "interval", seconds=1,
                                 max_instances=1, coalesce=True, id="card-tables")
-        self._scheduler.add_job(announce_pending, "interval", seconds=2, kwargs={"bot": self._bot},
+        self._scheduler.add_job(announce_pending, "interval", seconds=2,
+                                kwargs={"bot": self._bot, "scheduler": self},
                                 max_instances=1, coalesce=True, id="card-announcements")
         self._scheduler.add_job(expire_reservations, "interval", seconds=30,
                                 max_instances=1, coalesce=True, id="points-expiry")
@@ -217,11 +218,13 @@ class GiveawayScheduler:
         )
         log.info("scheduled %s at %s", job_id, run_at.isoformat())
 
-    def schedule_group_message_deletion(self, chat_id: int, message_id: int) -> None:
+    def schedule_group_message_deletion(
+        self, chat_id: int, message_id: int, delay: timedelta | None = None
+    ) -> None:
         self._scheduler.add_job(
             self._delete_group_message,
             "date",
-            run_date=datetime.now(UTC) + _GROUP_MESSAGE_LIFETIME,
+            run_date=datetime.now(UTC) + (_GROUP_MESSAGE_LIFETIME if delay is None else delay),
             id=f"group-message:{chat_id}:{message_id}",
             replace_existing=True,
             misfire_grace_time=None,

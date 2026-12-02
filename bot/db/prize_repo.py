@@ -89,7 +89,7 @@ def code_delivered_as_regular_prize(code):
 async def new_unique_codes(
     session: AsyncSession, giveaway_id: int | None, codes: list[str]
 ) -> list[str]:
-    """Prevent duplicate allocation across regular, guarantee and redemption pools."""
+    """Prevent duplicate allocation across regular and guarantee giveaway pools."""
     normalized = normalize_codes(codes)
     blocked = _used_stock(PrizeCode) | (
         PrizeCode.withdrawn_at.is_(None) & (Giveaway.status != GiveawayStatus.canceled)
@@ -103,7 +103,10 @@ async def new_unique_codes(
             select(PrizeCode.code).join(Giveaway).where(PrizeCode.code.in_(batch), blocked)
         ))
         existing.update(await session.scalars(
-            select(PointsAccount.code).where(PointsAccount.code.in_(batch))
+            select(PointsAccount.code).where(
+                PointsAccount.giveaway_id.is_not(None),
+                PointsAccount.code.in_(batch),
+            )
         ))
     return [code for code in normalized if code not in existing]
 
@@ -194,7 +197,10 @@ def _claimable_unique_codes(giveaway_id: int):
         PrizeCode.withdrawn_at.is_(None),
         PrizeCode.claimed_count < PrizeCode.max_claims,
         ~conflict,
-        ~select(PointsAccount.id).where(PointsAccount.code == PrizeCode.code).exists(),
+        ~select(PointsAccount.id).where(
+            PointsAccount.code == PrizeCode.code,
+            PointsAccount.giveaway_id.is_not(None),
+        ).exists(),
     )
 
 
@@ -397,7 +403,10 @@ async def claim_code(
             )
             .correlate(PrizeCode).exists()
         )
-        points_conflict = select(PointsAccount.id).where(PointsAccount.code == PrizeCode.code).exists()
+        points_conflict = select(PointsAccount.id).where(
+            PointsAccount.code == PrizeCode.code,
+            PointsAccount.giveaway_id.is_not(None),
+        ).exists()
         available = available.where(~exclusive_conflict, ~points_conflict)
     row = await session.scalar(available.order_by(PrizeCode.id).limit(1))
     if row is None:

@@ -7,7 +7,7 @@ from aiogram import Bot, Dispatcher
 from aiogram.types import Chat, Message, Update, User
 from sqlalchemy import select
 
-from bot.db.models import PointsAccount, PointsGroup, PrizeCode
+from bot.db.models import PointsAccount, PointsGroup, PrizeCode, ShopAccount
 from bot.db.repo import add_admin
 from bot.handlers import build_router
 from bot.handlers.admin_create import GiveawayDraft
@@ -62,8 +62,12 @@ async def test_slash_commands_dispatch_permissions_groups_stock_and_drafts(
         await send("/pointsstock shop\n帐号一 含空格\n帐号二")
         await send(f"/pointsstock {gid}\n帐号三")
         async with sessionmaker() as session:
-            rows = await session.execute(select(PointsAccount.code, PointsAccount.giveaway_id))
-            assert set(rows) == {("帐号一 含空格", None), ("帐号二", None), ("帐号三", gid)}
+            guarantee_rows = await session.execute(
+                select(PointsAccount.code, PointsAccount.giveaway_id)
+            )
+            shop_rows = list(await session.scalars(select(ShopAccount.code)))
+            assert set(guarantee_rows) == {("帐号三", gid)}
+            assert set(shop_rows) == {"帐号一 含空格", "帐号二"}
 
         state = dispatcher.fsm.get_context(bot=bot, chat_id=admin.id, user_id=admin.id)
         await send("/newgiveaway")

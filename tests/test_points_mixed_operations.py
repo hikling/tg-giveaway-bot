@@ -3,7 +3,7 @@ from datetime import UTC, datetime
 
 from sqlalchemy import func, select
 
-from bot.db.models import PointsAccount, PointsEntry, PointsGroup, PointsWallet
+from bot.db.models import PointsAccount, PointsEntry, PointsGroup, PointsWallet, ShopAccount
 from bot.services import cards, points
 
 
@@ -34,6 +34,8 @@ async def test_one_balance_cannot_fund_a_seat_and_a_redemption_and_a_guarantee(
         assert await points.balance(session, uid) == 200 + sum(debits)
         assigned = await session.scalar(
             select(func.count()).select_from(PointsAccount).where(PointsAccount.user_id == uid)
+        ) + await session.scalar(
+            select(func.count()).select_from(ShopAccount).where(ShopAccount.user_id == uid)
         )
         assert assigned == int(debits == [-200])
 
@@ -47,7 +49,7 @@ async def test_concurrent_daily_speech_repeats_across_groups_reconcile(sessionma
 
     async def speak(uid, group):
         async with limit:
-            await points.credit_speech(group, uid, now)
+            await points.check_in(group, uid, now)
 
     await asyncio.gather(*(speak(uid, group) for uid in range(1, users + 1) for group in (-1, -2, -1)))
     async with sessionmaker() as session:

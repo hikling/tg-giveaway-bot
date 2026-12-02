@@ -63,6 +63,7 @@ _LIGHTWEIGHT_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("card_tables", "photo_post", "BOOLEAN NOT NULL DEFAULT 0"),
     ("giveaway_posts", "pin_pending", "BOOLEAN NOT NULL DEFAULT 0"),
     ("giveaway_channel_posts", "unpin_pending", "BOOLEAN NOT NULL DEFAULT 0"),
+    ("points_groups", "enabled_at", "DATETIME"),
 )
 
 
@@ -152,6 +153,10 @@ async def _apply_lightweight_migrations(conn) -> None:
             await conn.exec_driver_sql(
                 "UPDATE poetry_attempts SET sent_at=datetime('now') WHERE nonce IS NOT NULL"
             )
+        if table == "points_groups" and column == "enabled_at":
+            await conn.exec_driver_sql(
+                "UPDATE points_groups SET enabled_at=datetime('now') WHERE enabled_at IS NULL"
+            )
         log.info("migration: added %s.%s", table, column)
     await conn.exec_driver_sql(
         "CREATE INDEX IF NOT EXISTS ix_poetry_attempts_expires_at ON poetry_attempts (expires_at)"
@@ -171,6 +176,12 @@ async def _apply_lightweight_migrations(conn) -> None:
         "CREATE INDEX IF NOT EXISTS ix_channel_post_pending_unpin ON giveaway_channel_posts (giveaway_id) "
         "WHERE unpin_pending IS 1"
     )
+    # 迁移旧版保存在 points_accounts 中用于积分兑换（giveaway_id IS NULL）的账户到独立兑换表。
+    await conn.exec_driver_sql(
+        "INSERT OR IGNORE INTO shop_accounts (code, user_id, claimed_at, receipt) "
+        "SELECT code, user_id, claimed_at, receipt FROM points_accounts WHERE giveaway_id IS NULL"
+    )
+    await conn.exec_driver_sql("DELETE FROM points_accounts WHERE giveaway_id IS NULL")
 
 
 async def init_db(database_url: str) -> None:

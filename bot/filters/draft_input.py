@@ -6,7 +6,7 @@ STOCK_CONTROL = Command("confirm", "reset", magic=~F.args)
 
 _BOT_COMMANDS = {
     "start", "help", "lang", "me", "myprizes", "result", "claim", "redeem", "points",
-    "pointsgroup", "baodi", "pointsstock", "pointsrelease",
+    "pointsgroup", "points7d", "baodi", "pointsstock", "pointsrelease",
     "newgiveaway", "list", "cancel", "confirm", "publish", "reset", "reroll", "gate", "ban", "unban",
     "republish", "retry", "addadmin", "admins", "prizestatus", "reclaim", "addcodes",
 }

@@ -7,14 +7,16 @@ from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject, StateFilter
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select
 
 from bot.db.base import get_sessionmaker
-from bot.db.models import Giveaway, GiveawayStatus, PointsAccount, PointsGroup, PointsStockRelease
+from bot.db.models import Giveaway, GiveawayStatus, GroupSpeech, PointsGroup, PointsStockRelease
 from bot.filters.admin import IsAdmin
+from bot.handlers.common import answer_notice
 from bot.i18n import t
 from bot.keyboards.delivery import delivery_keyboard
 from bot.services import cards, points
+from bot.services.scheduler import GiveawayScheduler
 from bot.utils.ids import parse_id
 
 GROUP = F.chat.type.in_({"group", "supergroup"})
@@ -22,6 +24,16 @@ PRIVATE = F.chat.type == "private"
 GAME = re.compile(r"(斗牛|炸金花)\s*([12])\s*(?:积分|分)?")
 GAME_PREFIX = re.compile(r"^(?:斗牛|炸金花)(?:\s|[0-9]|$)")
 KEYCAP_EMOJI = re.compile(r"[0-9#*]\ufe0f?\u20e3")
+_GROUP_REF_RE = re.compile(r"-[1-9][0-9]{0,16}")
+_POINTS_AMOUNT_RE = re.compile(r"[0-9]{1,5}(?:\.[0-9])?")
+
+
+def _parse_points_units(token: str) -> int | None:
+    if not _POINTS_AMOUNT_RE.fullmatch(token):
+        return None
+    whole, _, frac = token.partition(".")
+    units = int(whole) * 10 + (int(frac) if frac else 0)
+    return units if 1 <= units <= 100_000 else None
 
 
 def button(label, data):
@@ -39,7 +51,7 @@ def points_menu():
 async def shop(message, uid):
     async with get_sessionmaker()() as s:
         available = await s.scalar(
-            select(func.count()).select_from(points.available(None).subquery())
+            select(func.count()).select_from(points.available_shop().subquery())
         )
         remaining = points.DAILY_LIMIT - await points.daily_used(s, uid, datetime.now(UTC))
         balance = await points.balance(s, uid)
@@ -60,26 +72,106 @@ def build_points_router():
     router = Router(name="points")
 
     @router.message(Command("pointsgroup"), IsAdmin())
-    async def group_config(m: Message, command: CommandObject):
+    async def group_config(
+        m: Message,
+        command: CommandObject,
+        scheduler: GiveawayScheduler | None = None,
+    ):
         args = (command.args or "").split()
-        if len(args) == 2 and re.fullmatch(r"-[1-9][0-9]{0,16}", args[1]):
+        if len(args) == 2 and _GROUP_REF_RE.fullmatch(args[1]):
             chat = int(args[1])
         elif len(args) == 1 and m.chat.type in {"group", "supergroup"}:
             chat = m.chat.id
         else:
-            await m.answer("在目标群发送 /pointsgroup on 或 /pointsgroup off。私聊时在末尾加上群编号。")
+            await answer_notice(
+                m,
+                "在目标群发送 /pointsgroup on 或 /pointsgroup off。私聊时在末尾加上群编号。",
+                scheduler,
+            )
             return
         if args[0] not in {"on", "off"}:
-            await m.answer("请使用 /pointsgroup on 开启积分，或 /pointsgroup off 关闭积分。")
+            await answer_notice(
+                m,
+                "请使用 /pointsgroup on 开启积分，或 /pointsgroup off 关闭积分。",
+                scheduler,
+            )
             return
         async with points.write() as s:
             row = await s.get(PointsGroup, chat)
             if args[0] == "on" and row is None:
-                s.add(PointsGroup(chat_id=chat))
+                s.add(PointsGroup(chat_id=chat, enabled_at=datetime.now(UTC).replace(microsecond=0)))
             elif args[0] == "off" and row is not None:
                 await s.delete(row)
+                await s.execute(delete(GroupSpeech).where(GroupSpeech.chat_id == chat))
                 await cards.close_group_table(s, chat)
-        await m.answer(f"群 {chat} 积分功能已" + ("开启。" if args[0] == "on" else "关闭。"))
+        if args[0] == "off":
+            points.clear_speech_cache(chat)
+            await answer_notice(m, f"群 {chat} 积分功能已关闭。", scheduler)
+            return
+        await answer_notice(
+            m,
+            "\n".join(
+                [
+                    f"群 {chat} 积分功能已开启。",
+                    "群友在群内发送「签到」即可每日领取 1 积分，同时系统已开始统计开启积分后 7 天内发言的成员。",
+                    "请确认机器人为本群管理员（或已在 BotFather 关闭隐私模式），否则可能无法收到普通群消息。",
+                ]
+            ),
+            scheduler,
+        )
+
+    @router.message(Command("points7d"), IsAdmin())
+    async def award_7d(
+        m: Message,
+        command: CommandObject,
+        scheduler: GiveawayScheduler | None = None,
+    ):
+        args = (command.args or "").split()
+        target_chat: int | None = None
+        units: int | None = None
+        for token in args:
+            if _GROUP_REF_RE.fullmatch(token) and target_chat is None:
+                target_chat = int(token)
+            elif (parsed := _parse_points_units(token)) is not None and units is None:
+                units = parsed
+            else:
+                await answer_notice(
+                    m,
+                    "用法：/points7d [分值] [群编号]。例如 /points7d 5（默认 1 分，群内直接对本群发，私聊可加群编号）。",
+                    scheduler,
+                )
+                return
+        if units is None:
+            units = 10
+        if target_chat is None and m.chat.type in {"group", "supergroup"}:
+            target_chat = m.chat.id
+
+        async with points.write() as s:
+            if target_chat is not None:
+                if await s.get(PointsGroup, target_chat) is None:
+                    await answer_notice(m, f"群 {target_chat} 尚未开启积分。", scheduler)
+                    return
+                chat_ids = [target_chat]
+            else:
+                chat_ids = list(await s.scalars(select(PointsGroup.chat_id).order_by(PointsGroup.chat_id)))
+                if not chat_ids:
+                    await answer_notice(m, "当前没有已开启积分的群。", scheduler)
+                    return
+            count = await points.award_recent_speakers(
+                s, chat_ids, units, f"active7d:{m.chat.id}:{m.message_id}"
+            )
+
+        scope = f"群 {target_chat} " if target_chat is not None else "全部积分群"
+        if count == 0:
+            await answer_notice(
+                m, f"{scope}在开启积分后近 7 天内暂无可加分的发言记录。", scheduler
+            )
+            return
+        await answer_notice(
+            m,
+            f"已为{scope}近 7 天内发言的 {count} 位成员每人增加 {points.fmt(units)} 分。",
+            scheduler,
+        )
 
     @router.message(PRIVATE, Command("baodi"), IsAdmin())
     async def report(m: Message):
@@ -103,7 +195,10 @@ def build_points_router():
         except points.RuleError as e:
             await m.answer(str(e))
             return
-        await m.answer(f"成功录入 {n} 个新账户。")
+        if target == "shop":
+            await m.answer(f"已向独立的积分兑换奖池录入 {n} 个新账户。")
+        else:
+            await m.answer(f"已向抽奖 #{gid} 保底奖池录入 {n} 个新账户。")
 
     @router.message(PRIVATE, Command("pointsrelease"), IsAdmin())
     async def release(m: Message, command: CommandObject):
@@ -122,24 +217,13 @@ def build_points_router():
             elif not gw or gw.status == GiveawayStatus.running:
                 response = "请选择已结束的抽奖。"
             else:
-                ids = (
-                    points.available(gid)
-                    .with_only_columns(PointsAccount.id)
-                    .order_by(PointsAccount.id)
-                    .limit(count)
-                )
-                moved = await s.execute(
-                    update(PointsAccount)
-                    .where(PointsAccount.id.in_(ids))
-                    .values(giveaway_id=None)
-                    .execution_options(synchronize_session=False)
-                )
+                moved_count = await points.release_guarantee_to_shop(s, gid, count)
                 s.add(
                     PointsStockRelease(
-                        admin_id=m.from_user.id, message_id=m.message_id, quantity=moved.rowcount
+                        admin_id=m.from_user.id, message_id=m.message_id, quantity=moved_count
                     )
                 )
-                response = f"已转入兑换库存 {moved.rowcount} 个账户。"
+                response = f"已转入兑换库存 {moved_count} 个账户。"
         await m.answer(response)
 
     @router.message(PRIVATE, Command("redeem"))
@@ -147,13 +231,16 @@ def build_points_router():
         await shop(m, m.from_user.id)
 
     @router.message(Command("points"))
-    async def wallet(m: Message):
+    async def wallet(m: Message, scheduler: GiveawayScheduler):
         if not m.from_user or m.from_user.is_bot or m.sender_chat:
             return
         private = m.chat.type == "private"
         async with get_sessionmaker()() as s:
             response = await points.wallet_text(s, m.from_user.id, private)
-        await m.reply(response, reply_markup=points_menu() if private else None)
+        if private:
+            await m.reply(response, reply_markup=points_menu())
+        else:
+            await answer_notice(m, response, scheduler, reply=True)
 
     @router.callback_query(F.data.in_({"pts:wallet", "pts:shop", "pts:buy"}))
     async def menu(cq: CallbackQuery):
@@ -182,7 +269,7 @@ def build_points_router():
         await cq.answer()
 
     @router.callback_query(F.data.regexp(r"^cards:[1-9][0-9]{0,17}$"))
-    async def join(cq: CallbackQuery):
+    async def join(cq: CallbackQuery, scheduler: GiveawayScheduler):
         if not cq.message or cq.message.chat.type not in {"group", "supergroup"}:
             await cq.answer("请在开桌群参加。", show_alert=True)
             return
@@ -201,17 +288,23 @@ def build_points_router():
         try:
             await cq.answer("已参加本局。")
         finally:
-            await cards.publish(cq.bot, tid)
+            await cards.publish(cq.bot, tid, scheduler=scheduler)
 
     @router.message(GROUP, StateFilter(None), F.text, ~F.text.startswith("/"))
-    async def speech(m: Message):
+    async def speech(m: Message, scheduler: GiveawayScheduler):
         if not m.from_user or m.from_user.is_bot or m.sender_chat or m.forward_origin or m.via_bot:
             return
         body = m.text.strip()
         if GAME_PREFIX.match(body):
+            scheduler.schedule_group_message_deletion(m.chat.id, m.message_id)
             match = GAME.fullmatch(body)
             if not match:
-                await m.reply("发送「斗牛 1」或「炸金花 2」开桌，每人可押 1 或 2 分。")
+                await answer_notice(
+                    m,
+                    "发送「斗牛 1」或「炸金花 2」开桌，每人可押 1 或 2 分。",
+                    scheduler,
+                    reply=True,
+                )
                 return
             try:
                 tid = await cards.open_table(
@@ -223,10 +316,21 @@ def build_points_router():
                     m.from_user.full_name,
                 )
             except points.RuleError as e:
-                await m.reply(str(e))
+                await answer_notice(m, str(e), scheduler, reply=True)
                 return
-            await cards.publish(m.bot, tid)
-        elif not body.startswith("/") and any(c.isalnum() for c in KEYCAP_EMOJI.sub("", body)):
-            await points.credit_speech(m.chat.id, m.from_user.id, m.date)
+            await cards.publish(m.bot, tid, scheduler=scheduler)
+        elif body == "签到":
+            outcome = await points.check_in(m.chat.id, m.from_user.id, m.date)
+            if outcome is None:
+                return
+            scheduler.schedule_group_message_deletion(m.chat.id, m.message_id)
+            credited_now, total_units = outcome
+            if credited_now:
+                notice = f"✅ 签到完成！今日积分 +1，当前可用积分：{points.fmt(total_units)} 分。"
+            else:
+                notice = f"今天已经签到过了，今日积分已领取。当前可用积分：{points.fmt(total_units)} 分。"
+            await answer_notice(m, notice, scheduler, reply=True)
+        elif any(c.isalnum() for c in KEYCAP_EMOJI.sub("", body)):
+            await points.record_speech(m.chat.id, m.from_user.id, m.date)
 
     return router

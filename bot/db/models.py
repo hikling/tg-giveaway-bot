@@ -297,9 +297,23 @@ class PointsEntry(Base):
 class PointsGroup(Base):
     __tablename__ = "points_groups"
     chat_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    enabled_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime, default=lambda: _utcnow().replace(microsecond=0)
+    )
+
+
+class GroupSpeech(Base):
+    """已开启积分群的成员最近一次有效发言时间（仅在开启积分后统计）。"""
+
+    __tablename__ = "group_speeches"
+    chat_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    last_spoke_at: Mapped[datetime] = mapped_column(UTCDateTime, index=True)
 
 
 class PointsAccount(Base):
+    """抽奖保底奖池账户（与平时积分兑换池独立）。"""
+
     __tablename__ = "points_accounts"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     code: Mapped[str] = mapped_column(Text, unique=True)
@@ -310,6 +324,24 @@ class PointsAccount(Base):
     notify_after: Mapped[datetime | None] = mapped_column(UTCDateTime, index=True)
     receipt: Mapped[str | None] = mapped_column(String(80), unique=True)
     __table_args__ = (UniqueConstraint("giveaway_id", "user_id"),)
+
+
+class ShopAccount(Base):
+    """平时积分兑换奖池，与抽奖普通奖池及保底池完全独立。"""
+
+    __tablename__ = "shop_accounts"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    code: Mapped[str] = mapped_column(Text, unique=True)
+    user_id: Mapped[int | None] = mapped_column(BigInteger, index=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    receipt: Mapped[str | None] = mapped_column(String(80), unique=True)
+    __table_args__ = (
+        Index(
+            "ix_shop_accounts_available",
+            id,
+            sqlite_where=user_id.is_(None) & claimed_at.is_(None),
+        ),
+    )
 
 
 class CardTable(Base):

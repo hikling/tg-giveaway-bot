@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from bot.callbacks.factories import GuaranteeCb
-from bot.db.models import Giveaway, GiveawayStatus, PointsAccount, PrizeClaim, PrizeCode
+from bot.db.models import Giveaway, GiveawayStatus, PointsAccount, PrizeClaim, PrizeCode, ShopAccount
 from bot.db.repo import ban_user, delete_participations, log_winners
 from bot.services import delivery, points, prize
 from tests.test_poetry import cq, handler
@@ -19,20 +19,20 @@ async def record_old_delivery(session, gid, code, uid=91):
     session.add(PrizeClaim(giveaway_id=gid, user_id=uid, tier_name="Steam card", code_id=stock.id))
 
 
-async def test_used_regular_code_cannot_be_redeemed_or_reserved_from_old_points_stock(
+async def test_used_regular_code_blocks_guarantee_but_not_independent_shop(
     sessionmaker, new_giveaway,
 ):
     gid = await new_giveaway(prize_mode="unique")
     async with points.write() as s:
-        for code, dest, uid in [("old-shop", None, 91), ("old-bonus", gid, 92)]:
-            await record_old_delivery(s, gid, code, uid)
-            s.add(PointsAccount(giveaway_id=dest, code=code))
-        await points.change(s, 12, points.PRICE, "fund", "测试")
-    with pytest.raises(points.RuleError, match="库存"):
-        await points.redeem(12, 1)
+        await record_old_delivery(s, gid, "old-shop", 91)
+        await record_old_delivery(s, gid, "old-bonus", 92)
+        s.add(ShopAccount(code="old-shop"))
+        s.add(PointsAccount(giveaway_id=gid, code="old-bonus"))
+        await points.change(s, 12, points.PRICE * 2, "fund", "测试")
     with pytest.raises(points.RuleError, match="名额"):
         async with points.write() as s:
             await points.reserve(s, gid, 12)
+    assert await points.redeem(12, 1) == "old-shop"
     async with sessionmaker() as s:
         assert await points.balance(s, 12) == points.PRICE
 

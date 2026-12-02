@@ -1,5 +1,5 @@
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -120,10 +120,38 @@ async def test_chinese_game_commands_open_a_group_table(sessionmaker, text, kind
         )
         dispatcher = Dispatcher(scheduler=GiveawayScheduler(bot))
         dispatcher.include_router(build_router())
+        before = datetime.now(UTC) + timedelta(seconds=15)
         await dispatcher.feed_update(bot, Update(update_id=1, message=incoming))
+        after = datetime.now(UTC) + timedelta(seconds=15)
 
         bot.session.make_request.assert_awaited_once()
         assert isinstance(bot.session.make_request.await_args.args[1], SendPhoto)
+        jobs = dispatcher["scheduler"]._scheduler.get_jobs()
+        assert len(jobs) == 1
+        assert jobs[0].kwargs == {"chat_id": group.id, "message_id": 7}
+        assert before <= jobs[0].trigger.run_date <= after
     async with sessionmaker() as session:
         table = await session.scalar(select(CardTable))
         assert (table.kind, table.stake, table.message_id) == (kind, stake, 42)
+
+
+async def test_settled_card_result_is_scheduled_for_deletion_after_fifteen_seconds(sessionmaker):
+    await game_setup(2)
+    tid = await cards.open_table(-1, 10, "牛牛", 1, 1, "甲")
+    bot = photo_bot(400)
+    scheduler = GiveawayScheduler(bot)
+    await cards.publish(bot, tid, scheduler=scheduler)
+    assert scheduler._scheduler.get_jobs() == []
+
+    await cards.join_table(-1, tid, 2, "乙")
+    async with sessionmaker() as s:
+        async with s.begin():
+            table = await s.get(CardTable, tid)
+            table.closes_at = datetime.now(UTC) - timedelta(seconds=1)
+    before = datetime.now(UTC) + timedelta(seconds=15)
+    await cards.tick(bot, scheduler=scheduler)
+    after = datetime.now(UTC) + timedelta(seconds=15)
+    jobs = scheduler._scheduler.get_jobs()
+    assert len(jobs) == 1
+    assert jobs[0].kwargs == {"chat_id": -1, "message_id": 100}
+    assert before <= jobs[0].trigger.run_date <= after

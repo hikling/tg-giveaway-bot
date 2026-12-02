@@ -1,4 +1,5 @@
 from collections.abc import Awaitable, Callable
+from datetime import timedelta
 from typing import Any
 
 from aiogram.enums import ChatType
@@ -30,7 +31,17 @@ async def schedule_command_deletion(
     return await handler(event, data)
 
 
-async def answer_notice(message: Message, text: str, scheduler: GiveawayScheduler) -> None:
-    sent = await message.answer(text)
-    if message.chat.type in _GROUP_CHAT_TYPES:
-        scheduler.schedule_group_message_deletion(sent.chat.id, sent.message_id)
+async def answer_notice(
+    message: Message,
+    text: str,
+    scheduler: GiveawayScheduler | None = None,
+    *,
+    delay: timedelta | None = None,
+    reply: bool = False,
+) -> None:
+    sent = await (message.reply if reply else message.answer)(text)
+    if scheduler is not None and message.chat.type in _GROUP_CHAT_TYPES:
+        if delay is None:
+            scheduler.schedule_group_message_deletion(sent.chat.id, sent.message_id)
+        else:
+            scheduler.schedule_group_message_deletion(sent.chat.id, sent.message_id, delay=delay)

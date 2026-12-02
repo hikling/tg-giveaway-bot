@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy import select
 
 from bot.callbacks.factories import GuaranteeCb
 from bot.db.models import CardTable, PoetryAttempt, PointsGroup
@@ -22,11 +23,12 @@ async def test_cross_group_daily_credit(sessionmaker):
     async with points.write() as s:
         s.add_all([PointsGroup(chat_id=-1), PointsGroup(chat_id=-2)])
     when = datetime(2026, 12, 1, 15, 59, tzinfo=UTC)
-    await asyncio.gather(*(points.credit_speech(-1 - i % 2, 33, when) for i in range(8)))
-    await points.credit_speech(-3, 33, when + timedelta(minutes=1))
+    await asyncio.gather(*(points.check_in(-1 - i % 2, 33, when) for i in range(8)))
+    assert await points.check_in(-3, 33, when + timedelta(minutes=1)) is None
     async with sessionmaker() as s:
         assert await points.balance(s, 33) == 10
-    await points.credit_speech(-1, 33, when + timedelta(minutes=1))
+    result = await points.check_in(-1, 33, when + timedelta(minutes=1))
+    assert result == (True, 20)
     async with sessionmaker() as s:
         assert await points.balance(s, 33) == 20
 
@@ -175,46 +177,99 @@ async def test_dispatch_points_command_and_admin_report(sessionmaker):
     from aiogram import Bot, Dispatcher
     from aiogram.types import Chat, Message, Update, User
 
-    from bot.db.repo import add_admin
+    from bot.db.models import GroupSpeech
+    from bot.db.repo import add_admin, ban_user
     from bot.handlers import build_router
     from bot.services.scheduler import GiveawayScheduler
 
     user = User(id=41, is_bot=False, first_name="甲")
+    member = User(id=42, is_bot=False, first_name="乙")
+    pre_only = User(id=43, is_bot=False, first_name="丙")
+    banned_user = User(id=44, is_bot=False, first_name="丁")
     group = Chat(id=-1001234, type="supergroup")
     private = Chat(id=41, type="private")
     async with points.write() as s:
         await add_admin(s, user.id)
+        await ban_user(s, banned_user.id)
     async with Bot("777000:fake-token") as bot:
         bot.session.make_request = AsyncMock(
             return_value=Message(message_id=34, date=datetime.now(UTC), chat=group)
         )
-        dp = Dispatcher(scheduler=GiveawayScheduler(bot))
+        scheduler = GiveawayScheduler(bot)
+        dp = Dispatcher(scheduler=scheduler)
         dp.include_router(build_router())
 
-        async def feed(i, chat, **data):
-            msg = Message(chat=chat, date=datetime.now(UTC), from_user=user, message_id=i, **data)
+        async def feed(i, chat, actor=user, **data):
+            msg = Message(chat=chat, date=datetime.now(UTC), from_user=actor, message_id=i, **data)
             await dp.feed_update(bot, Update(update_id=i, message=msg))
 
+        # 尚未开启积分前的发言与「签到」不统计、不回复。
+        await feed(100, group, actor=pre_only, text="开启前的发言")
+        await feed(101, group, actor=pre_only, text="签到")
+        bot.session.make_request.assert_not_awaited()
+        async with sessionmaker() as s:
+            assert list(await s.scalars(select(GroupSpeech))) == []
+
         await feed(1, group, text="/pointsgroup on")
+        enable_notice = bot.session.make_request.await_args.args[1].text
+        assert "签到" in enable_notice and "隐私模式" in enable_notice
+        assert {job.kwargs["message_id"] for job in scheduler._scheduler.get_jobs()} >= {1, 34}
+
         await feed(2, group, text="/points")
         assert "0 分" in bot.session.make_request.await_args.args[1].text
-        await feed(3, group, text="🌻")
-        await feed(30, group, text="1️⃣ 2⃣")
+
+        await feed(3, group, actor=member, text="🌻")
+        await feed(30, group, actor=member, text="1️⃣ 2⃣")
         await feed(
             4,
             group,
+            actor=member,
             photo=[{"file_id": "a", "file_unique_id": "b", "width": 2, "height": 2}],
             caption="配文",
         )
         await feed(
             5,
             group,
+            actor=member,
             text="转发",
             forward_origin={"type": "hidden_user", "sender_user_name": "某人", "date": 10},
         )
+        # 普通发言不自动加每日分，但记录 7 天活跃发言。
+        await feed(6, group, actor=member, text="今天好")
+        await feed(60, group, actor=banned_user, text="黑名单发言")
+        await feed(61, group, actor=member, text="/checkin")
         async with sessionmaker() as s:
+            assert await points.balance(s, member.id) == 0
             assert await points.balance(s, user.id) == 0
-        await feed(6, group, text="今天好")
+            assert list(await s.scalars(select(GroupSpeech.user_id))) == [member.id]
+
+        # 只有发送纯文字「签到」才加 1 分并提示当前积分，15 秒后删除双方消息。
+        await feed(62, group, actor=member, text="签到")
+        checkin_msg = bot.session.make_request.await_args.args[1].text
+        assert "签到完成" in checkin_msg and "1 分" in checkin_msg
+        assert any(job.kwargs["message_id"] == 62 for job in scheduler._scheduler.get_jobs())
+        await feed(63, group, actor=member, text="签到")
+        repeat_checkin = bot.session.make_request.await_args.args[1].text
+        assert "已经签到过了" in repeat_checkin and "1 分" in repeat_checkin
+
+        # 给 7 天内开启积分后发言的人加自定义积分（排除未开启前发言和黑名单）。
+        await feed(64, group, text="/points7d 2.5")
+        award_notice = bot.session.make_request.await_args.args[1].text
+        assert "1 位成员" in award_notice and "2.5 分" in award_notice
+        async with sessionmaker() as s:
+            assert await points.balance(s, member.id) == 35
+            assert await points.balance(s, pre_only.id) == 0
+            assert await points.balance(s, banned_user.id) == 0
+            assert await points.balance(s, user.id) == 0
+
+        # 超过 7 天的旧发言不会再次获得 /points7d 奖励。
+        async with points.write() as s:
+            speech_row = await s.get(GroupSpeech, (group.id, member.id))
+            speech_row.last_spoke_at = datetime.now(UTC) - timedelta(days=8)
+        await feed(65, private, text=f"/points7d 1 {group.id}")
+        assert "暂无可加分的发言记录" in bot.session.make_request.await_args.args[1].text
+
+        await feed(66, group, text="签到")
         await feed(7, group, text="/points")
         assert "1 分" in bot.session.make_request.await_args.args[1].text
         async with points.write() as s:
@@ -224,6 +279,63 @@ async def test_dispatch_points_command_and_admin_report(sessionmaker):
             bot.session.make_request.await_args.args[1].text
             == "🎁 当前积分够保底的玩家有 1 人，本场保底需准备 1 个账户。"
         )
+
+        # 关闭群积分会清除该群活跃发言记录，重开后不追溯历史。
+        await feed(67, group, text="/pointsgroup off")
+        async with sessionmaker() as s:
+            assert list(await s.scalars(select(GroupSpeech))) == []
+
+
+async def test_pointsrelease_and_myprizes_with_independent_shop_pool(
+    sessionmaker, new_giveaway
+):
+    from aiogram import Bot, Dispatcher
+    from aiogram.types import Chat, Message, Update, User
+
+    from bot.db.models import Giveaway, GiveawayStatus, PointsAccount, ShopAccount
+    from bot.db.repo import add_admin
+    from bot.handlers import build_router
+    from bot.services.scheduler import GiveawayScheduler
+
+    gid = await new_giveaway(prize_mode="unique")
+    admin = User(id=51, is_bot=False, first_name="主")
+    buyer = User(id=52, is_bot=False, first_name="买")
+    async with points.write() as s:
+        await add_admin(s, admin.id)
+        await points.load_stock(s, gid, ["shared-dup", "idle-extra"])
+        await points.load_stock(s, None, ["shared-dup"])
+        await fund(s, buyer.id, 400)
+        (await s.get(Giveaway, gid)).status = GiveawayStatus.finished
+
+    async with Bot("777000:fake-token") as bot:
+        bot.session.make_request = AsyncMock(
+            return_value=Message(
+                message_id=99, date=datetime.now(UTC), chat=Chat(id=admin.id, type="private")
+            )
+        )
+        dp = Dispatcher(scheduler=GiveawayScheduler(bot))
+        dp.include_router(build_router())
+
+        async def send(i, uid, text):
+            msg = Message(
+                message_id=i,
+                date=datetime.now(UTC),
+                chat=Chat(id=uid, type="private"),
+                from_user=User(id=uid, is_bot=False, first_name="U"),
+                text=text,
+            )
+            await dp.feed_update(bot, Update(update_id=i, message=msg))
+
+        await send(1, admin.id, f"/pointsrelease {gid} 5")
+        assert "已转入兑换库存 1 个账户" in bot.session.make_request.await_args.args[1].text
+        async with sessionmaker() as s:
+            assert {x.code for x in await s.scalars(select(ShopAccount))} == {"shared-dup", "idle-extra"}
+            assert {x.code for x in await s.scalars(select(PointsAccount))} == {"shared-dup"}
+
+        assert await points.redeem(buyer.id, 1) == "shared-dup"
+        await send(2, buyer.id, "/myprizes")
+        history_text = bot.session.make_request.await_args.args[1].text
+        assert "积分兑换" in history_text and "shared-dup" in history_text
 
 
 def test_card_rankings_and_ties():

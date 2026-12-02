@@ -10,7 +10,7 @@ from aiogram import Bot, Dispatcher
 from aiogram.methods import EditMessageText, SendMessage
 from aiogram.types import CallbackQuery, Chat, Message, Update, User
 
-from bot.db.models import PointsAccount, WinnerLog
+from bot.db.models import PointsAccount, ShopAccount, WinnerLog
 from bot.handlers import build_router
 from bot.handlers.points import shop
 from bot.handlers.prize import _send_claim_offer
@@ -59,7 +59,7 @@ async def test_shop_choice_only_takes_effect_once(sessionmaker, bot, press_deliv
     async with sessionmaker() as s:
         assert await points.balance(s, UID) == (400 if accepted else 600)
         assert await points.daily_used(s, UID, datetime.now(UTC)) == int(accepted)
-        assert (await s.get(PointsAccount, 1)).user_id == (UID if accepted else None)
+        assert (await s.get(ShopAccount, 1)).user_id == (UID if accepted else None)
 
 
 async def test_conflicting_shop_clicks_have_one_result(sessionmaker, bot, press_delivery):

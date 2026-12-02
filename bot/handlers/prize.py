@@ -16,7 +16,7 @@ from sqlalchemy import select
 
 from bot.callbacks.factories import ClaimCb, DeliveryCb, PrizeDraftCb
 from bot.db.base import get_sessionmaker
-from bot.db.models import Giveaway, GiveawayStatus, PointsAccount
+from bot.db.models import Giveaway, GiveawayStatus, PointsAccount, ShopAccount
 from bot.db.prize_repo import WinnerClaim, current_winner_claims
 from bot.db.repo import get_giveaway
 from bot.filters.admin import IsAdmin
@@ -245,16 +245,35 @@ def build_prize_router() -> Router:
             return
         rows = await prize_service.claimed_by(uid)
         async with get_sessionmaker()() as session:
-            accounts = list(await session.scalars(select(PointsAccount).where(
-                PointsAccount.user_id == uid, PointsAccount.claimed_at.is_not(None)
-            ).order_by(PointsAccount.claimed_at.desc())))
-        if not rows and not accounts:
+            guarantees = list(
+                await session.scalars(
+                    select(PointsAccount)
+                    .where(
+                        PointsAccount.giveaway_id.is_not(None),
+                        PointsAccount.user_id == uid,
+                        PointsAccount.claimed_at.is_not(None),
+                    )
+                    .order_by(PointsAccount.claimed_at.desc())
+                )
+            )
+            shop_items = list(
+                await session.scalars(
+                    select(ShopAccount)
+                    .where(
+                        ShopAccount.user_id == uid,
+                        ShopAccount.claimed_at.is_not(None),
+                    )
+                    .order_by(ShopAccount.claimed_at.desc())
+                )
+            )
+        if not rows and not guarantees and not shop_items:
             await message.answer(t("prize.myprizes_empty", lang))
             return
-        lines = [t("prize.myprizes_header", lang, count=len(rows) + len(accounts))]
-        for account in accounts:
-            label = f"抽奖 #{account.giveaway_id} 保底" if account.giveaway_id else "积分兑换"
-            lines.append(f"{label}\n{escape(account.code)}")
+        lines = [t("prize.myprizes_header", lang, count=len(rows) + len(guarantees) + len(shop_items))]
+        for item in shop_items:
+            lines.append(f"积分兑换\n{escape(item.code)}")
+        for account in guarantees:
+            lines.append(f"抽奖 #{account.giveaway_id} 保底\n{escape(account.code)}")
         for row in rows:
             lines.append(
                 t(

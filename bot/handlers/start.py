@@ -20,6 +20,8 @@ def build_start_router() -> Router:
 
     @router.message(CommandStart())
     async def on_start(message: Message, bot: Bot, scheduler: GiveawayScheduler) -> None:
+        if not message.from_user:
+            return
         sm = get_sessionmaker()
         async with sm() as session:
             await ensure_user(session, message.from_user.id, message.from_user.username)
@@ -28,7 +30,7 @@ def build_start_router() -> Router:
         if message.chat.type == "private":
             await message.answer(t("start.welcome", lang), reply_markup=points_menu())
         else:
-            await answer_notice(message, t("start.welcome", lang), scheduler)
+            await answer_notice(message, t("start.group_welcome", lang), scheduler)
         settings = get_settings()
         if (
             settings.mini_app_base_url

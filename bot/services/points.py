@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta, timezone
 from functools import lru_cache
 
-from sqlalchemy import func, select, text
+from sqlalchemy import func, or_, select, text
 
 from bot.db.base import get_sessionmaker
 from bot.db.models import (
@@ -16,10 +16,12 @@ from bot.db.models import (
     CardTable,
     Giveaway,
     GiveawayStatus,
+    GroupSpeech,
     PointsAccount,
     PointsEntry,
     PointsGroup,
     PointsWallet,
+    ShopAccount,
 )
 from bot.db.prize_repo import code_delivered_as_regular_prize, new_unique_codes
 from bot.db.repo import claim_giveaway, is_blacklisted
@@ -30,6 +32,8 @@ PRICE = 200
 DAILY_LIMIT = 3
 BEIJING = timezone(timedelta(hours=8))
 SPEECH_CACHE_SIZE = 32768
+SPEECH_RECORD_COOLDOWN = timedelta(minutes=30)
+ACTIVE_SPEECH_WINDOW = timedelta(days=7)
 EXPIRY_BATCH_SIZE = 64
 
 
@@ -44,6 +48,8 @@ def fmt(units: int) -> str:
 
 
 def day_start(now: datetime) -> datetime:
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=UTC)
     return now.astimezone(BEIJING).replace(hour=0, minute=0, second=0, microsecond=0)
 
 
@@ -80,34 +86,119 @@ def speech_key(uid, when):
 
 
 @lru_cache(maxsize=1)
-def _credited_speech(sessionmaker) -> OrderedDict[str, None]:
-    # A replacement database starts cold. Only committed credits enter this cache.
+def _recorded_speech(sessionmaker) -> OrderedDict[tuple[int, int], datetime]:
+    # A replacement database starts cold. Only committed speech timestamps enter this cache.
     return OrderedDict()
 
 
-async def credit_speech(chat, uid, when):
-    key = speech_key(uid, when)
+def clear_speech_cache(chat: int | None = None) -> None:
+    cache = _recorded_speech(get_sessionmaker())
+    if chat is None:
+        cache.clear()
+        return
+    for key in [entry for entry in cache if entry[0] == chat]:
+        cache.pop(key, None)
+
+
+def _as_utc(when: datetime) -> datetime:
+    return when.replace(tzinfo=UTC) if when.tzinfo is None else when.astimezone(UTC)
+
+
+async def _upsert_group_speech(s, chat: int, uid: int, when: datetime) -> None:
+    row = await s.get(GroupSpeech, (chat, uid))
+    if row is None:
+        s.add(GroupSpeech(chat_id=chat, user_id=uid, last_spoke_at=when))
+    elif row.last_spoke_at < when:
+        row.last_spoke_at = when
+
+
+def _remember_speech(cache: OrderedDict[tuple[int, int], datetime], key: tuple[int, int], when: datetime) -> None:
+    cache[key] = when
+    cache.move_to_end(key)
+    if len(cache) > SPEECH_CACHE_SIZE:
+        cache.popitem(last=False)
+
+
+async def record_speech(chat: int, uid: int, when: datetime) -> None:
+    """记录已开启积分群的成员发言时间，供 7 天活跃奖励统计，不直接加分。"""
+    when = _as_utc(when)
     sm = get_sessionmaker()
-    cache = _credited_speech(sm)
-    if key in cache:
+    cache = _recorded_speech(sm)
+    key = (chat, uid)
+    cached_at = cache.get(key)
+    if cached_at is not None and when >= cached_at and when - cached_at < SPEECH_RECORD_COOLDOWN:
         cache.move_to_end(key)
         return
     async with sm() as s:
-        enabled, credited, banned = (await s.execute(select(
-            select(PointsGroup.chat_id).where(PointsGroup.chat_id == chat).exists(),
-            select(PointsEntry.key).where(PointsEntry.key == key).exists(),
-            select(Blacklist.user_id).where(Blacklist.user_id == uid).exists(),
-        ))).one()
-    if not credited:
-        if not enabled or banned:
+        group = await s.get(PointsGroup, chat)
+        if not group or await is_blacklisted(s, uid):
             return
-        async with write() as s:
-            if not await s.get(PointsGroup, chat) or await is_blacklisted(s, uid):
-                return
-            await change(s, uid, 10, key, "每日文字发言")
-    cache[key] = None
-    if len(cache) > SPEECH_CACHE_SIZE:
-        cache.popitem(last=False)
+        if group.enabled_at is not None and when < group.enabled_at:
+            return
+        row = await s.get(GroupSpeech, key)
+        if row is not None and row.last_spoke_at >= when - SPEECH_RECORD_COOLDOWN:
+            _remember_speech(cache, key, max(when, row.last_spoke_at))
+            return
+    async with write() as s:
+        group = await s.get(PointsGroup, chat)
+        if not group or await is_blacklisted(s, uid):
+            return
+        if group.enabled_at is not None and when < group.enabled_at:
+            return
+        await _upsert_group_speech(s, chat, uid, when)
+    _remember_speech(cache, key, when)
+
+
+async def check_in(chat: int, uid: int, when: datetime) -> tuple[bool, int] | None:
+    """在已开启积分的群内响应「签到」：每天每人在所有群限领 1 次 +1 分。"""
+    when = _as_utc(when)
+    key = speech_key(uid, when)
+    sm = get_sessionmaker()
+    async with sm() as s:
+        group = await s.get(PointsGroup, chat)
+        if not group or await is_blacklisted(s, uid):
+            return None
+    async with write() as s:
+        group = await s.get(PointsGroup, chat)
+        if not group or await is_blacklisted(s, uid):
+            return None
+        if group.enabled_at is None or when >= group.enabled_at:
+            await _upsert_group_speech(s, chat, uid, when)
+        added = await change(s, uid, 10, key, "每日签到")
+        total = await balance(s, uid)
+    _remember_speech(_recorded_speech(sm), (chat, uid), when)
+    return added, total
+
+
+async def award_recent_speakers(
+    s, chat_ids: list[int], units: int, batch_key: str, *, now: datetime | None = None
+) -> int:
+    """给指定已开启积分群 7 天内开启积分后发过言的非黑名单成员批量加分。"""
+    if not chat_ids or units <= 0:
+        return 0
+    cutoff = (now or datetime.now(UTC)) - ACTIVE_SPEECH_WINDOW
+    user_ids = list(
+        await s.scalars(
+            select(GroupSpeech.user_id)
+            .join(PointsGroup, PointsGroup.chat_id == GroupSpeech.chat_id)
+            .where(
+                GroupSpeech.chat_id.in_(chat_ids),
+                GroupSpeech.last_spoke_at >= cutoff,
+                or_(
+                    PointsGroup.enabled_at.is_(None),
+                    GroupSpeech.last_spoke_at >= PointsGroup.enabled_at,
+                ),
+                GroupSpeech.user_id.not_in(select(Blacklist.user_id)),
+            )
+            .distinct()
+            .order_by(GroupSpeech.user_id)
+        )
+    )
+    credited = 0
+    for uid in user_ids:
+        if await change(s, uid, units, f"{batch_key}:{uid}", "7天活跃奖励"):
+            credited += 1
+    return credited
 
 
 async def eligible_count(s):
@@ -125,7 +216,7 @@ async def wallet_text(s, uid, private):
         rows.append(f"🎮 本局已锁定 {fmt(table.stake)} 分")
     if private:
         credited = await s.get(PointsEntry, speech_key(uid, datetime.now(UTC)))
-        rows.append("今日发言积分：" + ("已领取" if credited else "未领取"))
+        rows.append("今日签到：" + ("已签到" if credited else "未签到"))
         entries = await s.scalars(
             select(PointsEntry)
             .where(PointsEntry.user_id == uid)
@@ -136,11 +227,29 @@ async def wallet_text(s, uid, private):
     return "\n".join(rows)
 
 
+async def load_shop_stock(s, codes):
+    """向独立的平时积分兑换奖池录入库存，仅在兑换池内部去重。"""
+    codes = normalize_codes(codes)
+    if not codes or any(len(code) > 2000 for code in codes):
+        raise RuleError("请每行填写一个账户，每条最多 2000 字。")
+    existing = set()
+    for start in range(0, len(codes), 500):
+        batch = codes[start:start + 500]
+        existing.update(
+            await s.scalars(select(ShopAccount.code).where(ShopAccount.code.in_(batch)))
+        )
+    new_codes = [code for code in codes if code not in existing]
+    for code in new_codes:
+        s.add(ShopAccount(code=code))
+    return len(new_codes)
+
+
 async def load_stock(s, gid, codes):
-    if gid is not None:
-        gw = await s.get(Giveaway, gid)
-        if not gw or gw.status != GiveawayStatus.running or gw.prize_mode != "unique":
-            raise RuleError("请选择进行中的一人一码抽奖。")
+    if gid is None:
+        return await load_shop_stock(s, codes)
+    gw = await s.get(Giveaway, gid)
+    if not gw or gw.status != GiveawayStatus.running or gw.prize_mode != "unique":
+        raise RuleError("请选择进行中的一人一码抽奖。")
     codes = normalize_codes(codes)
     if not codes or any(len(code) > 2000 for code in codes):
         raise RuleError("请每行填写一个账户，每条最多 2000 字。")
@@ -150,21 +259,31 @@ async def load_stock(s, gid, codes):
     return len(new_codes)
 
 
+def available_shop():
+    return select(ShopAccount).where(
+        ShopAccount.user_id.is_(None),
+        ShopAccount.claimed_at.is_(None),
+    )
+
+
 def available(gid):
+    if gid is None:
+        return available_shop()
     return select(PointsAccount).where(
-        PointsAccount.giveaway_id == gid, PointsAccount.user_id.is_(None),
-        PointsAccount.claimed_at.is_(None), ~code_delivered_as_regular_prize(PointsAccount.code),
+        PointsAccount.giveaway_id == gid,
+        PointsAccount.user_id.is_(None),
+        PointsAccount.claimed_at.is_(None),
+        ~code_delivered_as_regular_prize(PointsAccount.code),
     )
 
 
 async def daily_used(s, uid, now):
     return await s.scalar(
         select(func.count())
-        .select_from(PointsAccount)
+        .select_from(ShopAccount)
         .where(
-            PointsAccount.giveaway_id.is_(None),
-            PointsAccount.user_id == uid,
-            PointsAccount.claimed_at >= day_start(now),
+            ShopAccount.user_id == uid,
+            ShopAccount.claimed_at >= day_start(now),
         )
     )
 
@@ -178,18 +297,34 @@ async def redeem_account(s, uid, receipt):
     if await is_blacklisted(s, uid):
         raise RuleError("当前无法兑换。")
     key = f"shop:{uid}:{receipt}"
-    prior = await s.scalar(select(PointsAccount).where(PointsAccount.receipt == key))
+    prior = await s.scalar(select(ShopAccount).where(ShopAccount.receipt == key))
     if prior:
         return prior.code
     now = datetime.now(UTC)
     if await daily_used(s, uid, now) >= DAILY_LIMIT:
         raise RuleError("今天的兑换名额已用完，北京时间零点刷新。")
-    item = await s.scalar(available(None).order_by(PointsAccount.id).limit(1))
+    item = await s.scalar(available_shop().order_by(ShopAccount.id).limit(1))
     if not item:
         raise RuleError("兑换库存已用完。")
     await change(s, uid, -PRICE, key, "兑换咕咕嘎嘎号")
     item.user_id, item.claimed_at, item.receipt = uid, now, key
     return item.code
+
+
+async def release_guarantee_to_shop(s, gid: int, count: int) -> int:
+    """将已结束抽奖的空闲保底账户转入独立的积分兑换奖池。"""
+    rows = list(
+        await s.scalars(
+            available(gid)
+            .where(~select(ShopAccount.id).where(ShopAccount.code == PointsAccount.code).exists())
+            .order_by(PointsAccount.id)
+            .limit(count)
+        )
+    )
+    for row in rows:
+        s.add(ShopAccount(code=row.code))
+        await s.delete(row)
+    return len(rows)
 
 
 async def reservation(s, gid, uid):
@@ -240,7 +375,9 @@ async def close_pool(s, gid, valid):
 
 async def expire_reservations():
     due = select(PointsAccount).where(
-        PointsAccount.claimed_at.is_(None), PointsAccount.deadline <= datetime.now(UTC)
+        PointsAccount.giveaway_id.is_not(None),
+        PointsAccount.claimed_at.is_(None),
+        PointsAccount.deadline <= datetime.now(UTC),
     ).order_by(PointsAccount.deadline, PointsAccount.id)
     async with get_sessionmaker()() as s:
         if not await s.scalar(due.with_only_columns(PointsAccount.id).limit(1)):

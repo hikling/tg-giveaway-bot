@@ -33,11 +33,12 @@ async def _feed_message(bot: Bot, scheduler: GiveawayScheduler, chat: Chat, text
 @pytest.mark.parametrize(
     ("chat_type", "command", "notice"),
     [
-        (ChatType.GROUP, "/start", "欢迎使用"),
-        (ChatType.SUPERGROUP, "/start", "欢迎使用"),
+        (ChatType.GROUP, "/start", "玩法速览"),
+        (ChatType.SUPERGROUP, "/start", "古诗词抽奖"),
         (ChatType.SUPERGROUP, "/help", "命令列表"),
         (ChatType.SUPERGROUP, "/lang", "仅支持中文"),
         (ChatType.SUPERGROUP, "/me", "参与过"),
+        (ChatType.SUPERGROUP, "/points", "当前可用积分"),
         (ChatType.SUPERGROUP, "/claim", "用法"),
         (ChatType.SUPERGROUP, "/myprizes", "私聊"),
         (ChatType.SUPERGROUP, "/list", "没有进行中的抽奖"),
@@ -46,7 +47,7 @@ async def _feed_message(bot: Bot, scheduler: GiveawayScheduler, chat: Chat, text
         (ChatType.PRIVATE, "/help", "命令列表"),
     ],
 )
-async def test_command_and_reply_each_expire_after_ten_seconds_in_groups(
+async def test_command_and_reply_expire_after_fifteen_seconds_in_groups(
     sessionmaker, chat_type, command, notice
 ):
     if command in {"/list", "/prizestatus"}:
@@ -63,9 +64,9 @@ async def test_command_and_reply_each_expire_after_ten_seconds_in_groups(
         bot.session.make_request = requests
         scheduler = GiveawayScheduler(bot)
 
-        before = datetime.now(UTC) + timedelta(seconds=10)
+        before = datetime.now(UTC) + timedelta(seconds=15)
         await _feed_message(bot, scheduler, chat, command)
-        after = datetime.now(UTC) + timedelta(seconds=10)
+        after = datetime.now(UTC) + timedelta(seconds=15)
 
         requests.assert_awaited_once()
         sent = requests.await_args.args[1]
