@@ -22,13 +22,82 @@ class AdminError(Exception):
         self.status = status
 
 
+_FIELD_LABELS = {
+    "title": "抽奖标题",
+    "description": "抽奖说明",
+    "channels": "必加频道",
+    "groups": "必加群组",
+    "publish_to_channels": "同时发布到频道",
+    "condition": "开奖条件",
+    "prize_mode": "发奖方式",
+    "guarantee_codes": "保底账户",
+    "tiers": "奖项设置",
+    "request_id": "请求标识",
+    "codes": "奖品内容",
+    "tier": "奖项",
+    "action": "操作类型",
+    "user_id": "用户编号",
+    "reason": "原因",
+    "group": "群组",
+    "kind": "地点类型",
+    "reference": "地点引用",
+}
+
+_TIER_SUBFIELD_LABELS = {
+    "name": "奖项名称",
+    "count": "中奖名额",
+    "codes": "独立码",
+}
+
+
+def _field_label(loc: tuple[str | int, ...]) -> str | None:
+    if len(loc) >= 3 and loc[0] == "tiers" and isinstance(loc[1], int):
+        sub = _TIER_SUBFIELD_LABELS.get(str(loc[2]))
+        if sub:
+            return f"第 {loc[1] + 1} 档{sub}"
+    if loc:
+        return _FIELD_LABELS.get(str(loc[-1]))
+    return None
+
+
+def _format_validation_error(exc: ValidationError) -> str:
+    """Return a clear field error without echoing submitted secrets."""
+    for err in exc.errors():
+        err_type = err.get("type", "")
+        if err_type == "json_invalid":
+            return "提交的数据格式有误，请刷新页面后重试。"
+        if err_type == "extra_forbidden":
+            return "提交了不支持的字段，请刷新页面后重试。"
+        loc = tuple(err.get("loc") or ())
+        label = _field_label(loc)
+        ctx = err.get("ctx") or {}
+        if not label:
+            continue
+        if err_type in {"missing", "string_too_short", "too_short"}:
+            return f"请填写「{label}」。"
+        if err_type == "string_too_long" and "max_length" in ctx:
+            return f"「{label}」内容过长，最多 {ctx['max_length']} 字。"
+        if err_type == "too_long" and "max_length" in ctx:
+            return f"「{label}」最多只能设置 {ctx['max_length']} 项。"
+        if err_type in {"int_type", "int_parsing", "int_from_float"}:
+            return f"「{label}」必须填写整数。"
+        if err_type == "greater_than_equal" and "ge" in ctx:
+            return f"「{label}」不能小于 {ctx['ge']}。"
+        if err_type == "less_than_equal" and "le" in ctx:
+            return f"「{label}」不能大于 {ctx['le']}。"
+        if err_type in {"uuid_parsing", "uuid_type", "uuid_version"}:
+            return f"「{label}」无效，请刷新页面后重试。"
+        return f"「{label}」格式或长度有误，请检查后重试。"
+    return "填写内容有误，请检查必填项、格式和长度。"
+
+
 async def read_payload(request: web.Request, schema: type[Payload]) -> Payload:
     if request.content_type != "application/json":
         raise AdminError("请求格式有误。", 415)
     try:
         return schema.model_validate_json(await request.read())
     except ValidationError as exc:
-        raise AdminError("填写内容有误，请检查必填项、格式和长度。") from exc
+        raise AdminError(_format_validation_error(exc)) from exc
 
 
 def validate_prize_content(codes: Sequence[str]) -> None:

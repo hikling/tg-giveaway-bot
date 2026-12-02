@@ -1023,6 +1023,7 @@ function renderShopStock(initial) {
     const label = element("label", "兑换账户，每行一个", "field-group");
     const codes = element("textarea");
     codes.rows = 5;
+    codes.maxLength = 65536;
     codes.required = true;
     codes.spellcheck = false;
     codes.setAttribute("autocapitalize", "none");
@@ -1162,6 +1163,7 @@ function renderStock(giveaway) {
     const codeLabel = element("label", giveaway.prize_mode === "shared" ? "共享文本" : "独立码，每行一条");
     codesControl = element("textarea");
     codesControl.rows = 4;
+    codesControl.maxLength = 65536;
     codesControl.required = true;
     codesControl.spellcheck = false;
     codesControl.placeholder = giveaway.prize_mode === "shared"
@@ -1642,7 +1644,7 @@ function renderCreate() {
         const timed = fields.draw_mode.value !== "count";
         const count = fields.draw_mode.value !== "time";
         const relative = fields.time_mode.value === "relative";
-        const deadline = relative ? Number(fields.duration.value) + fields.duration_unit.value : fields.deadline.value;
+        const deadline = relative ? Number(fields.duration.value) + fields.duration_unit.value : fields.deadline.value.trim();
         const condition = [timed ? deadline : "", count ? "满" + Number(fields.target.value) + "人" : ""]
             .filter(Boolean).join("或");
         return {
@@ -1900,7 +1902,7 @@ function renderJoinGates(initialRules) {
     const form = element("form", undefined, "stack");
     form.autocomplete = "off";
     const groupField = textField("要验证的群组", {
-        name: "group", maxLength: 33, required: true, placeholder: "@mygroup 或 -1001234567890",
+        name: "group", maxLength: 128, required: true, placeholder: "@mygroup 或 -1001234567890",
     });
     const group = groupField.querySelector("input");
     group.spellcheck = false;

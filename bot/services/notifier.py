@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from weakref import WeakValueDictionary
 
 from aiogram import Bot
-from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRetryAfter
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -150,10 +150,21 @@ async def _publish_announcements(bot: Bot, gid: int) -> None:
 
     for row in rows:
         try:
-            sent = await bot.send_message(
-                row.chat_id, row.body, reply_to_message_id=row.reply_to_message_id,
-                allow_sending_without_reply=True,
-            )
+            try:
+                sent = await bot.send_message(
+                    row.chat_id, row.body, reply_to_message_id=row.reply_to_message_id,
+                    allow_sending_without_reply=True,
+                )
+            except TelegramBadRequest as exc:
+                reason = exc.message.lower()
+                if row.reply_to_message_id and (
+                    ("repl" in reason and "not found" in reason)
+                    or "thread not found" in reason
+                    or "message_thread_not_found" in reason
+                ):
+                    sent = await bot.send_message(row.chat_id, row.body)
+                else:
+                    raise
         except (TelegramAPIError, TimeoutError, OSError) as exc:
             delay = max(60, exc.retry_after) if isinstance(exc, TelegramRetryAfter) else 60
             async with get_sessionmaker().begin() as session:
