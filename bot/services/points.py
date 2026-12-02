@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import secrets
 from collections import OrderedDict
 from contextlib import asynccontextmanager
@@ -38,10 +39,19 @@ SPEECH_CACHE_SIZE = 32768
 SPEECH_RECORD_COOLDOWN = timedelta(minutes=30)
 ACTIVE_SPEECH_WINDOW = timedelta(days=7)
 EXPIRY_BATCH_SIZE = 64
+_AMOUNT_RE = re.compile(r"[0-9]{1,5}(?:\.[0-9])?")
 
 
 class RuleError(ValueError):
     pass
+
+
+def parse_units(value: str) -> int | None:
+    if not _AMOUNT_RE.fullmatch(value):
+        return None
+    whole, _, fraction = value.partition(".")
+    units = int(whole) * 10 + int(fraction or "0")
+    return units if 1 <= units <= 100_000 else None
 
 
 def fmt(units: int) -> str:
@@ -68,7 +78,7 @@ async def balance(s, uid):
     return await s.scalar(select(PointsWallet.units).where(PointsWallet.user_id == uid)) or 0
 
 
-async def change(s, uid, units, key, reason):
+async def change(s, uid, units, key, reason, *, created_at=None):
     if await s.get(PointsEntry, key):
         return False
     wallet = await s.get(PointsWallet, uid)
@@ -79,7 +89,7 @@ async def change(s, uid, units, key, reason):
         s.add(PointsWallet(user_id=uid, units=total))
     else:
         wallet.units = total
-    s.add(PointsEntry(key=key, user_id=uid, units=units, reason=reason))
+    s.add(PointsEntry(key=key, user_id=uid, units=units, reason=reason, created_at=created_at))
     await s.flush()
     return True
 
@@ -93,8 +103,18 @@ async def transfer(chat_id: int, message_id: int, sender_id: int, recipient_id: 
             return False
         if await blacklist_ids(s, (sender_id, recipient_id)):
             raise RuleError("转账双方均须符合积分系统的使用条件。")
-        await change(s, sender_id, -units, f"{key}:out", "积分转出")
-        await change(s, recipient_id, units, f"{key}:in", "积分转入")
+        now = datetime.now(UTC)
+        start = day_start(now)
+        received_today = await s.scalar(select(PointsEntry.key).where(
+            PointsEntry.user_id == recipient_id,
+            PointsEntry.reason == "积分转入",
+            PointsEntry.created_at >= start,
+            PointsEntry.created_at < start + timedelta(days=1),
+        ).limit(1))
+        if received_today is not None:
+            raise RuleError("对方今天已收过一笔转账。每天最多收一次，北京时间零点刷新。")
+        await change(s, sender_id, -units, f"{key}:out", "积分转出", created_at=now)
+        await change(s, recipient_id, units, f"{key}:in", "积分转入", created_at=now)
     return True
 
 

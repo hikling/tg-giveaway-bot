@@ -1,4 +1,5 @@
-from datetime import UTC, datetime
+import asyncio
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -120,3 +121,37 @@ async def test_transfer_still_posts_to_group_if_private_notice_is_blocked(sessio
     async with sessionmaker() as session:
         assert await points.balance(session, _ADMIN.id) == 75
         assert await points.balance(session, _RECIPIENT.id) == 25
+
+
+async def test_daily_incoming_limit_spans_senders_and_groups_and_resets_at_midnight(sessionmaker, monkeypatch):
+    now = datetime(2026, 12, 2, 15, 59, tzinfo=UTC)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz) if tz else now.replace(tzinfo=None)
+
+    monkeypatch.setattr(points, "datetime", Clock)
+    async with points.write() as session:
+        for sender in (11, 12):
+            await points.change(session, sender, 50, f"opening:{sender}", "测试")
+        await points.change(session, 26, 10, "transfer:-2:333:in", "积分转入", created_at=now)
+    with pytest.raises(points.RuleError, match="已收过"):
+        await points.transfer(-1, 5, 11, 26, 10)
+
+    outcomes = await asyncio.gather(
+        points.transfer(-1, 6, 11, 25, 10), points.transfer(-2, 6, 12, 25, 10),
+        return_exceptions=True,
+    )
+    assert outcomes.count(True) == 1
+    assert sum(isinstance(result, points.RuleError) for result in outcomes) == 1
+    winner = outcomes.index(True)
+    assert await points.transfer(-1 - winner, 6, 11 + winner, 25, 10) is False
+    async with sessionmaker() as session:
+        assert await points.balance(session, 25) == 10
+        assert sum([await points.balance(session, sender) for sender in (11, 12)]) == 90
+
+    now += timedelta(minutes=1)
+    assert await points.transfer(-3, 6, 12, 25, 10) is True
+    async with sessionmaker() as session:
+        assert await points.balance(session, 25) == 20

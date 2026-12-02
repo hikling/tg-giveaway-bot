@@ -1,0 +1,226 @@
+"""Group red packets using the shared points wallet and ledger."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import secrets
+from datetime import UTC, datetime, timedelta
+from itertools import pairwise
+from weakref import WeakValueDictionary
+
+from aiogram import Bot
+from aiogram.exceptions import (
+    TelegramAPIError,
+    TelegramBadRequest,
+    TelegramForbiddenError,
+    TelegramRetryAfter,
+)
+from aiogram.filters.callback_data import CallbackData
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from pydantic import Field
+from sqlalchemy import select, update
+
+from bot.db.base import get_sessionmaker
+from bot.db.models import PointsRedPacket
+from bot.db.repo import is_blacklisted
+from bot.services import points
+from bot.utils.esc import esc, user_mention
+from bot.utils.ids import DatabaseId
+
+SLOTS = 9
+STOP = SLOTS
+LIFETIME = timedelta(minutes=10)
+_refresh_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
+log = logging.getLogger(__name__)
+
+
+class RedPacketButton(CallbackData, prefix="red_packet"):
+    packet_id: DatabaseId
+    slot: int = Field(ge=0, le=STOP)
+
+
+async def open_packet(chat_id: int, command_id: int, sender_id: int, sender_name: str, units: int):
+    if not SLOTS <= units <= 100_000:
+        raise points.RuleError("红包总额须为 0.9 至 10000 积分，每份至少 0.1 分。")
+    async with points.write() as session:
+        if await session.scalar(select(PointsRedPacket.id).where(
+            PointsRedPacket.chat_id == chat_id, PointsRedPacket.command_id == command_id,
+        )):
+            return None
+        if await is_blacklisted(session, sender_id):
+            raise points.RuleError("当前无法发红包。")
+        cuts = (0, *sorted(secrets.SystemRandom().sample(range(1, units), SLOTS - 1)), units)
+        packet = PointsRedPacket(
+            chat_id=chat_id, command_id=command_id, sender_id=sender_id, sender_name=sender_name[:64],
+            amounts=[right - left for left, right in pairwise(cuts)],
+            expires_at=datetime.now(UTC) + LIFETIME,
+        )
+        session.add(packet)
+        await session.flush()
+        await points.change(session, sender_id, -units, f"red-packet:{packet.id}:open", "发红包")
+        return packet
+
+
+async def bind_message(packet_id: int, message_id: int) -> None:
+    async with points.write() as session:
+        packet = await session.get(PointsRedPacket, packet_id)
+        packet.message_id = message_id
+        if packet.closed is None:
+            packet.expires_at = datetime.now(UTC) + LIFETIME
+        else:
+            packet.refresh_after = datetime.now(UTC)
+
+
+def unclaimed_units(packet: PointsRedPacket) -> int:
+    claimed = {claim["slot"] for claim in packet.claims}
+    return sum(amount for slot, amount in enumerate(packet.amounts) if slot not in claimed)
+
+
+async def _close(session, packet: PointsRedPacket, reason: str) -> None:
+    remaining = unclaimed_units(packet)
+    if remaining:
+        await points.change(session, packet.sender_id, remaining, f"red-packet:{packet.id}:refund", "红包退回")
+    packet.closed = reason
+    if packet.message_id is not None and packet.refresh_after is None:
+        packet.refresh_after = datetime.now(UTC)
+    packet.revision += 1
+
+
+async def cancel_unpublished(packet_id: int) -> None:
+    async with points.write() as session:
+        packet = await session.get(PointsRedPacket, packet_id)
+        if packet is not None and packet.message_id is None and packet.closed is None:
+            await _close(session, packet, "failed")
+
+
+async def _active(session, packet_id: int, chat_id: int, message_id: int) -> PointsRedPacket:
+    packet = await session.get(PointsRedPacket, packet_id)
+    if packet is None or packet.chat_id != chat_id or packet.message_id != message_id:
+        raise points.RuleError("请在红包原消息上操作。")
+    if packet.closed is not None or packet.expires_at <= datetime.now(UTC):
+        raise points.RuleError("这个红包已结束。")
+    return packet
+
+
+async def grab(packet_id: int, chat_id: int, message_id: int, slot: int, user_id: int, name: str) -> int:
+    if not 0 <= slot < SLOTS:
+        raise points.RuleError("无效的红包位置。")
+    async with points.write() as session:
+        packet = await _active(session, packet_id, chat_id, message_id)
+        if user_id == packet.sender_id or await is_blacklisted(session, user_id):
+            raise points.RuleError("你不能领取这个红包。")
+        if any(claim["user_id"] == user_id for claim in packet.claims):
+            raise points.RuleError("你已抢过这个红包。")
+        if any(claim["slot"] == slot for claim in packet.claims):
+            raise points.RuleError("这个红包格已被抢走。")
+        amount = packet.amounts[slot]
+        await points.change(session, user_id, amount, f"red-packet:{packet_id}:grab:{slot}", "抢红包")
+        packet.claims = [*packet.claims, {"slot": slot, "user_id": user_id, "name": name[:48]}]
+        if len(packet.claims) == SLOTS:
+            packet.closed = "full"
+        packet.revision += 1
+        if packet.refresh_after is None:
+            packet.refresh_after = datetime.now(UTC)
+        return amount
+
+
+async def stop_packet(packet_id: int, chat_id: int, message_id: int) -> None:
+    async with points.write() as session:
+        packet = await _active(session, packet_id, chat_id, message_id)
+        await _close(session, packet, "stopped")
+
+
+def render(packet: PointsRedPacket) -> tuple[str, InlineKeyboardMarkup | None]:
+    remaining = SLOTS - len(packet.claims)
+    lines = [
+        f"🧧 {user_mention(packet.sender_id, packet.sender_name)} 发了红包",
+        f"分值：{points.fmt(sum(packet.amounts))} 积分 · 份数：{SLOTS}",
+        f"余位：{remaining}/{SLOTS}",
+    ]
+    if packet.claims:
+        lines.extend(["", "领取记录"])
+        lines.extend(
+            f"• {esc(claim['name'])} +{points.fmt(packet.amounts[claim['slot']])} 分"
+            for claim in packet.claims
+        )
+    if packet.closed:
+        if packet.closed == "full":
+            lines.extend(["", "✅ 红包已抢完"])
+        else:
+            title = "红包已过期" if packet.closed == "expired" else "红包已终止"
+            lines.extend(["", f"{title}，剩余 {points.fmt(unclaimed_units(packet))} 积分已退回。"])
+        return "\n".join(lines), None
+    lines.extend(["", "每人限抢 1 份 · 10 分钟内有效"])
+    taken = {claim["slot"] for claim in packet.claims}
+    buttons = [
+        InlineKeyboardButton(
+            text=f"{'✅' if slot in taken else '🧧'} {slot + 1}",
+            callback_data=RedPacketButton(packet_id=packet.id, slot=slot).pack(),
+        )
+        for slot in range(SLOTS)
+    ]
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=[
+        buttons[:3], buttons[3:6], buttons[6:],
+        [InlineKeyboardButton(
+            text="🛑 终止（管理员）", callback_data=RedPacketButton(packet_id=packet.id, slot=STOP).pack(),
+        )],
+    ])
+
+
+async def refresh(bot: Bot, packet_id: int) -> None:
+    async with _refresh_locks.setdefault(packet_id, asyncio.Lock()):
+        async with get_sessionmaker()() as session:
+            packet = await session.get(PointsRedPacket, packet_id)
+        if packet is None or packet.message_id is None or packet.refresh_after is None:
+            return
+        if packet.refresh_after > datetime.now(UTC):
+            return
+        text, markup = render(packet)
+        retry_after = None
+        try:
+            await bot.edit_message_text(
+                text=text, chat_id=packet.chat_id, message_id=packet.message_id,
+                reply_markup=markup, request_timeout=5,
+            )
+        except (TelegramForbiddenError, TelegramBadRequest) as exc:
+            if "message is not modified" not in str(exc).lower():
+                disappeared = any(
+                    error in str(exc).lower() for error in ("message to edit not found", "message can't be edited")
+                )
+                if not isinstance(exc, TelegramForbiddenError) and not disappeared:
+                    log.warning("红包 %s 更新失败（%s）", packet_id, type(exc).__name__)
+                    retry_after = datetime.now(UTC) + timedelta(seconds=30)
+                else:
+                    async with points.write() as session:
+                        row = await session.get(PointsRedPacket, packet_id)
+                        if row.closed is None:
+                            await _close(session, row, "failed")
+                        row.refresh_after = None
+                    return
+        except (TelegramAPIError, TimeoutError) as exc:
+            log.info("红包 %s 更新延后（%s）", packet_id, type(exc).__name__)
+            wait = max(10, exc.retry_after) if isinstance(exc, TelegramRetryAfter) else 30
+            retry_after = datetime.now(UTC) + timedelta(seconds=wait)
+        async with get_sessionmaker().begin() as session:
+            await session.execute(update(PointsRedPacket).where(
+                PointsRedPacket.id == packet_id, PointsRedPacket.revision == packet.revision,
+            ).values(refresh_after=retry_after))
+
+
+async def sweep(bot: Bot) -> None:
+    now = datetime.now(UTC)
+    due = (PointsRedPacket.closed.is_(None), PointsRedPacket.expires_at <= now)
+    async with get_sessionmaker()() as session:
+        expired = (await session.scalars(select(PointsRedPacket.id).where(*due).limit(64))).all()
+    if expired:
+        async with points.write() as session:
+            rows = await session.scalars(select(PointsRedPacket).where(*due, PointsRedPacket.id.in_(expired)))
+            for packet in rows:
+                await _close(session, packet, "expired")
+    async with get_sessionmaker()() as session:
+        pending = (await session.scalars(select(PointsRedPacket.id).where(
+            PointsRedPacket.message_id.is_not(None), PointsRedPacket.refresh_after <= datetime.now(UTC),
+        ).order_by(PointsRedPacket.refresh_after, PointsRedPacket.id).limit(24))).all()
+    for start in range(0, len(pending), 6):
+        await asyncio.gather(*(refresh(bot, packet_id) for packet_id in pending[start:start + 6]))

@@ -17,7 +17,7 @@ from bot.filters.admin import IsAdmin
 from bot.handlers.common import answer_notice, is_group_command
 from bot.i18n import t
 from bot.keyboards.delivery import delivery_keyboard
-from bot.services import cards, points
+from bot.services import cards, points, points_ranking
 from bot.services.scheduler import GiveawayScheduler
 from bot.utils.esc import user_mention
 from bot.utils.ids import parse_id
@@ -29,19 +29,10 @@ GAME = re.compile(r"斗牛\s*([12])\s*(?:积分|分)?")
 GAME_PREFIX = re.compile(r"^斗牛(?:\s|[0-9]|$)")
 KEYCAP_EMOJI = re.compile(r"[0-9#*]\ufe0f?\u20e3")
 _GROUP_REF_RE = re.compile(r"-[1-9][0-9]{0,16}")
-_POINTS_AMOUNT_RE = re.compile(r"[0-9]{1,5}(?:\.[0-9])?")
-
-
-def _parse_points_units(token: str) -> int | None:
-    if not _POINTS_AMOUNT_RE.fullmatch(token):
-        return None
-    whole, _, frac = token.partition(".")
-    units = int(whole) * 10 + (int(frac) if frac else 0)
-    return units if 1 <= units <= 100_000 else None
 
 
 def _parse_award(args: list[str]) -> tuple[int | None, int | None, int] | None:
-    if len(args) == 2 and (user_id := parse_id(args[0])) and (units := _parse_points_units(args[1])):
+    if len(args) == 2 and (user_id := parse_id(args[0])) and (units := points.parse_units(args[1])):
         return user_id, None, units
 
     target_chat = None
@@ -49,7 +40,7 @@ def _parse_award(args: list[str]) -> tuple[int | None, int | None, int] | None:
     for token in args:
         if target_chat is None and _GROUP_REF_RE.fullmatch(token):
             target_chat = int(token)
-        elif units is None and (amount := _parse_points_units(token)) is not None:
+        elif units is None and (amount := points.parse_units(token)) is not None:
             units = amount
         else:
             return None
@@ -205,7 +196,7 @@ def build_points_router():
             return
         parts = m.text.strip().split(maxsplit=1)
         amount = re.sub(r"\s*(?:积分|分)$", "", parts[1]) if len(parts) == 2 else ""
-        units = _parse_points_units(amount)
+        units = points.parse_units(amount)
         if units is None:
             await m.reply("请输入 0.1 至 10000 的分值，最多一位小数。例如「转账 20」或「转账 2.5」。")
             return
@@ -331,6 +322,28 @@ def build_points_router():
                 response = await points.wallet_text(s, uid, True)
             await cq.message.answer(response, reply_markup=points_menu())
         await cq.answer()
+
+    @router.message(GROUP, F.text.strip() == "积分排行榜", ~F.forward_origin, ~F.via_bot)
+    async def ranking(m: Message, scheduler: GiveawayScheduler | None = None):
+        if m.from_user is None or m.from_user.is_bot:
+            return
+        if scheduler is not None:
+            scheduler.schedule_group_message_deletion(m.chat.id, m.message_id)
+        try:
+            leaders = await points_ranking.top_members(m.bot, m.chat.id)
+        except points.RuleError as exc:
+            await answer_notice(m, str(exc), scheduler)
+            return
+        except (TelegramAPIError, TimeoutError):
+            await answer_notice(m, "暂时无法完整核对本群成员，请稍后再查排行榜。", scheduler)
+            return
+        lines = ["🏆 <b>本群积分排行榜</b>"]
+        for rank, (user_id, name, units) in enumerate(leaders, 1):
+            icon = ("🥇", "🥈", "🥉")[rank - 1] if rank <= 3 else f"{rank}."
+            lines.append(f"{icon} {user_mention(user_id, name)} · <b>{points.fmt(units)}</b> 分")
+        if not leaders:
+            lines.append("本群暂无可上榜的普通成员。")
+        await answer_notice(m, "\n".join(lines), scheduler)
 
     @router.callback_query(F.data.regexp(r"^cards:[1-9][0-9]{0,17}$"))
     async def join(cq: CallbackQuery, scheduler: GiveawayScheduler):

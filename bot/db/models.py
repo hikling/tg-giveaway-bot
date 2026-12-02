@@ -293,12 +293,14 @@ class HiddenLocation(Base):
 
 class PointsWallet(Base):
     __tablename__ = "points_wallets"
+    __table_args__ = (Index("ix_points_wallets_ranking", "units", "user_id"),)
     user_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     units: Mapped[int] = mapped_column(Integer, default=0)
 
 
 class PointsEntry(Base):
     __tablename__ = "points_entries"
+    __table_args__ = (Index("ix_points_entries_transfer_in", "user_id", "reason", "created_at"),)
     key: Mapped[str] = mapped_column(String(100), primary_key=True)
     user_id: Mapped[int] = mapped_column(BigInteger, index=True)
     units: Mapped[int] = mapped_column(Integer)
@@ -312,6 +314,26 @@ class PointsAwardBatch(Base):
     __tablename__ = "points_award_batches"
     chat_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     message_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+
+
+class PointsRedPacket(Base):
+    __tablename__ = "points_red_packets"
+    __table_args__ = (
+        UniqueConstraint("chat_id", "command_id"),
+        Index("ix_points_red_packets_expiry", "closed", "expires_at"),
+    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    chat_id: Mapped[int] = mapped_column(BigInteger)
+    command_id: Mapped[int] = mapped_column(BigInteger)
+    message_id: Mapped[int | None] = mapped_column(BigInteger)
+    sender_id: Mapped[int] = mapped_column(BigInteger)
+    sender_name: Mapped[str] = mapped_column(String(64))
+    amounts: Mapped[list[int]] = mapped_column(JSON)
+    claims: Mapped[list[dict]] = mapped_column(JSON, default=list)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    closed: Mapped[str | None] = mapped_column(String(12))
+    revision: Mapped[int] = mapped_column(Integer, default=0)
+    refresh_after: Mapped[datetime | None] = mapped_column(UTCDateTime, index=True)
 
 
 class JoinGate(Base):

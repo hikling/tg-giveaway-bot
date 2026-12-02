@@ -12,6 +12,7 @@ from bot.handlers.join_members import build_join_members_router
 from bot.handlers.participate import build_participate_router
 from bot.handlers.points import build_points_router
 from bot.handlers.prize import build_prize_admin_router, build_prize_router
+from bot.handlers.red_packets import build_red_packet_router
 from bot.handlers.start import build_start_router
 
 
@@ -37,6 +38,7 @@ def build_router() -> Router:
     root.include_router(build_join_members_router())
     root.include_router(build_start_router())
     root.include_router(build_participate_router())
+    root.include_router(build_red_packet_router())
     root.include_router(build_points_router())
     root.include_router(build_admin_create_router())
     root.include_router(build_prize_router())

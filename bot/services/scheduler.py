@@ -84,6 +84,7 @@ class GiveawayScheduler:
         from bot.services.join_members import sweep_unverified_members
         from bot.services.notifier import notify_guarantees, retry_announcements
         from bot.services.points import expire_reservations
+        from bot.services.red_packets import sweep
         self._scheduler.add_job(
             retry_announcements, "interval", seconds=15, kwargs={"bot": self._bot},
             max_instances=1, coalesce=True, id="giveaway-announcements",
@@ -97,6 +98,8 @@ class GiveawayScheduler:
                                 max_instances=1, coalesce=True, id="card-announcements")
         self._scheduler.add_job(expire_reservations, "interval", seconds=30,
                                 max_instances=1, coalesce=True, id="points-expiry")
+        self._scheduler.add_job(sweep, "interval", seconds=10, kwargs={"bot": self._bot},
+                                max_instances=1, coalesce=True, id="red-packet-expiry")
         self._scheduler.add_job(
             sweep_unverified_members,
             "interval",

@@ -168,6 +168,12 @@ async def _apply_lightweight_migrations(conn) -> None:
         "CREATE INDEX IF NOT EXISTS ix_prize_codes_code ON prize_codes (code)"
     )
     await conn.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_points_entries_transfer_in ON points_entries (user_id, reason, created_at)"
+    )
+    await conn.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_points_wallets_ranking ON points_wallets (units, user_id)"
+    )
+    await conn.exec_driver_sql(
         "CREATE INDEX IF NOT EXISTS ix_winner_logs_unattempted ON winner_logs (giveaway_id, id) "
         "WHERE notified_at IS NULL AND replaced_at IS NULL"
     )
