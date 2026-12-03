@@ -11,13 +11,15 @@ from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.methods import DeleteMessage, PinChatMessage, SendMessage
 from aiogram.types import Chat, Message, Update, User
+from sqlalchemy import select
 
-from bot.db.models import Giveaway, GiveawayPost, GiveawayStatus
+from bot.db.models import Giveaway, GiveawayPost, GiveawayStatus, PendingGroupDeletion
 from bot.db.repo import add_admin, log_winners
 from bot.filters import admin as admin_filter
 from bot.handlers import build_router
 from bot.handlers import start as start_handler
 from bot.services import prize as prize_service
+from bot.services import scheduler as scheduler_module
 from bot.services.scheduler import GiveawayScheduler
 
 _USER = User(id=1001, is_bot=False, first_name="Alice")
@@ -263,21 +265,127 @@ async def test_group_republish_keeps_the_giveaway_post(sessionmaker, new_giveawa
         assert [job.kwargs["message_id"] for job in scheduler._scheduler.get_jobs()] == [8, 10]
 
 
-async def test_scheduled_notice_delete_handles_throttling_and_already_deleted_messages():
+async def test_scheduled_notice_delete_handles_throttling_and_already_deleted_messages(sessionmaker):
     method = DeleteMessage(chat_id=-1001234, message_id=9)
     bot = SimpleNamespace(
-        delete_message=AsyncMock(
-            side_effect=[
-                TelegramRetryAfter(method=method, message="Too Many Requests", retry_after=0),
-                TelegramBadRequest(method=method, message="message to delete not found"),
-            ]
-        ),
+        delete_message=AsyncMock(side_effect=TelegramRetryAfter(method=method, message="Busy", retry_after=0)),
+        delete_messages=AsyncMock(side_effect=TelegramBadRequest(method=method, message="message not found")),
     )
     scheduler = GiveawayScheduler(bot)
     await asyncio.wait_for(
         scheduler._delete_group_message(method.chat_id, method.message_id), timeout=1
     )
-    assert [call.kwargs for call in bot.delete_message.await_args_list] == [
-        {"chat_id": method.chat_id, "message_id": method.message_id},
-        {"chat_id": method.chat_id, "message_id": method.message_id},
-    ]
+    await scheduler.retry_group_deletions()
+    await scheduler.retry_group_deletions()
+    bot.delete_message.assert_awaited_once_with(chat_id=method.chat_id, message_id=method.message_id)
+    bot.delete_messages.assert_awaited_once_with(chat_id=method.chat_id, message_ids=[method.message_id])
+    async with sessionmaker() as session:
+        assert (await session.scalars(select(PendingGroupDeletion))).all() == []
+
+
+async def test_delete_backlog_survives_restart_and_obeys_new_flood_wait(sessionmaker, bot, monkeypatch):
+    now = datetime.now(UTC)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr(scheduler_module, "datetime", Clock)
+    monkeypatch.setattr(scheduler_module, "_DELETE_BATCH_SIZE", 2)
+    method = DeleteMessage(chat_id=_GROUP.id, message_id=1)
+    bot.delete_message = AsyncMock(side_effect=TelegramRetryAfter(method, "Busy", retry_after=90))
+    bot.delete_messages = AsyncMock(side_effect=[TelegramRetryAfter(method, "Busy", retry_after=30), True, True])
+    scheduler = GiveawayScheduler(bot)
+    for mid in (1, 2, 2, 3):
+        await asyncio.wait_for(scheduler._delete_group_message(_GROUP.id, mid), timeout=2)
+    bot.delete_message.assert_awaited_once()
+    assert scheduler._scheduler.get_jobs() == []
+
+    scheduler = GiveawayScheduler(bot)
+    await scheduler.restore_from_db()
+    await scheduler.retry_group_deletions()
+    bot.delete_messages.assert_not_awaited()
+    now += timedelta(seconds=90)
+    await scheduler.retry_group_deletions()
+    assert bot.delete_messages.await_count == 1
+
+    scheduler = GiveawayScheduler(bot)
+    await scheduler.restore_from_db()
+    now += timedelta(seconds=29)
+    await scheduler.retry_group_deletions()
+    assert bot.delete_messages.await_count == 1
+    now += timedelta(seconds=1)
+    for _ in range(3):
+        await scheduler.retry_group_deletions()
+    assert bot.delete_messages.await_count == 3
+    batches = [call.kwargs["message_ids"] for call in bot.delete_messages.await_args_list]
+    assert batches[0] == [1, 2] and sorted(batches[1] + batches[2]) == [1, 2, 3]
+    assert all(len(batch) <= 2 for batch in batches)
+
+
+async def test_expired_deletion_is_discarded_during_flood_wait(sessionmaker, bot):
+    now = datetime.now(UTC)
+    async with sessionmaker.begin() as session:
+        session.add(PendingGroupDeletion(chat_id=_GROUP.id, message_id=7,
+                                         retry_at=now + timedelta(hours=2), expires_at=now))
+    scheduler = GiveawayScheduler(bot)
+    await scheduler.restore_from_db()
+    await scheduler.retry_group_deletions()
+    async with sessionmaker() as session:
+        assert (await session.scalars(select(PendingGroupDeletion))).all() == []
+
+
+async def test_bad_message_does_not_discard_its_neighbors_and_network_errors_retry(sessionmaker, bot):
+    now = datetime.now(UTC)
+    async with sessionmaker.begin() as session:
+        session.add_all([PendingGroupDeletion(chat_id=_GROUP.id, message_id=mid, retry_at=now,
+                                              expires_at=now + timedelta(hours=2)) for mid in (1, 2, 3)])
+    method = DeleteMessage(chat_id=_GROUP.id, message_id=2)
+    bad = TelegramBadRequest(method=method, message="message can't be deleted")
+    bot.delete_messages = AsyncMock(side_effect=[bad, True, bad, TimeoutError()])
+    scheduler = GiveawayScheduler(bot)
+    await scheduler.restore_from_db()
+    await scheduler.retry_group_deletions()
+    assert [c.kwargs["message_ids"] for c in bot.delete_messages.await_args_list] == [[1, 2, 3], [1], [2], [3]]
+    async with sessionmaker() as session:
+        remaining, = (await session.scalars(select(PendingGroupDeletion))).all()
+        assert remaining.message_id == 3 and remaining.retry_at >= now + timedelta(seconds=30)
+        remaining.retry_at = now
+        await session.commit()
+
+    bot.delete_messages = AsyncMock(return_value=True)
+    scheduler = GiveawayScheduler(bot)
+    await scheduler.restore_from_db()
+    await scheduler.retry_group_deletions()
+    bot.delete_messages.assert_awaited_once_with(chat_id=_GROUP.id, message_ids=[3])
+    await scheduler.retry_group_deletions()
+    assert scheduler._delete_after is None
+
+
+async def test_new_retry_wakes_worker_as_empty_scan_finishes(sessionmaker, bot, monkeypatch):
+    scheduler = GiveawayScheduler(bot)
+    scheduler._delete_after = datetime.now(UTC)
+    queried, resume = asyncio.Event(), asyncio.Event()
+    real_scalar = sessionmaker.class_.scalar
+
+    async def pause_after_watermark(session, statement, *args, **kwargs):
+        result = await real_scalar(session, statement, *args, **kwargs)
+        if "max(pending_group_deletions.retry_at)" in str(statement):
+            queried.set()
+            await resume.wait()
+        return result
+
+    monkeypatch.setattr(sessionmaker.class_, "scalar", pause_after_watermark)
+    worker = asyncio.create_task(scheduler.retry_group_deletions())
+    try:
+        await asyncio.wait_for(queried.wait(), timeout=2)
+        method = DeleteMessage(chat_id=_GROUP.id, message_id=7)
+        bot.delete_message = AsyncMock(side_effect=TelegramRetryAfter(method, "Busy", retry_after=0))
+        await scheduler._delete_group_message(_GROUP.id, 7)
+    finally:
+        resume.set()
+        await worker
+    bot.delete_messages = AsyncMock(return_value=True)
+    await scheduler.retry_group_deletions()
+    bot.delete_messages.assert_awaited_once_with(chat_id=_GROUP.id, message_ids=[7])

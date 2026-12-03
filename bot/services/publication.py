@@ -6,6 +6,7 @@ import asyncio
 import logging
 import time
 import weakref
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -33,11 +34,23 @@ log = logging.getLogger(__name__)
 _publish_locks: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _post_edit_locks: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictionary()
 # 记录已展示的报名人数和抽奖状态，避免重复编辑帖子。
-_last_displayed_states: dict[tuple[str, int, int, int], tuple[int, GiveawayStatus]] = {}
+_last_displayed_states: OrderedDict[tuple[str, int, int, int], tuple[int, GiveawayStatus]] = OrderedDict()
 _SYNC_MIN_INTERVAL = 2.0
-_last_sync_at: dict[int, float] = {}
+_SYNC_CACHE_SIZE = 4096
+_MAX_SYNC_TASKS = 16
+_SCAN_PAGE_SIZE = 64
+_last_sync_at: OrderedDict[int, float] = OrderedDict()
 _pending_sync_tasks: dict[int, asyncio.Task[None]] = {}
 _sync_dirty: set[int] = set()
+_bulk_sync_task: asyncio.Task[None] | None = None
+_bulk_sync_dirty = False
+
+
+def _remember_recent(cache: OrderedDict, key, value) -> None:
+    cache[key] = value
+    cache.move_to_end(key)
+    if len(cache) > _SYNC_CACHE_SIZE:
+        cache.popitem(last=False)
 
 
 @dataclass(frozen=True)
@@ -161,7 +174,9 @@ async def publish_all(bot: Bot, gid: int) -> PublicationResult:
                     gw.chat_id, gw.message_id = chat_id, sent.message_id
                 commit_key = gw.draw_commit or ""
                 await session.commit()
-            _last_displayed_states[(commit_key, gid, chat_id, sent.message_id)] = (count, GiveawayStatus.running)
+            _remember_recent(
+                _last_displayed_states, (commit_key, gid, chat_id, sent.message_id), (count, GiveawayStatus.running),
+            )
             if getattr(sent.chat, "type", None) == "channel":
                 await record_channel_post(bot, gid, chat_id, sent.message_id)
         await _pin_group_posts(bot, gid)
@@ -253,7 +268,7 @@ async def _edit_post_count(
                 reply_markup=markup,
                 link_preview_options={"is_disabled": True},
             )
-            _last_displayed_states[cache_key] = state
+            _remember_recent(_last_displayed_states, cache_key, state)
             return True
         except TelegramRetryAfter as exc:
             if attempt == 0:
@@ -262,7 +277,7 @@ async def _edit_post_count(
             log.warning("刷新抽奖%s人数失败（TelegramRetryAfter）", gid)
         except TelegramBadRequest as exc:
             if "message is not modified" in str(exc).lower():
-                _last_displayed_states[cache_key] = state
+                _remember_recent(_last_displayed_states, cache_key, state)
             else:
                 log.warning("刷新抽奖%s人数失败：%s", gid, exc)
             return False
@@ -336,26 +351,18 @@ async def refresh_running_post_counts(bot: Bot) -> int:
     """定时刷新进行中抽奖帖的已报名人数，避免帖子长期停留在 0 人。"""
     if not hasattr(bot, "edit_message_text"):
         return 0
-    async with get_sessionmaker()() as session:
-        running_ids = list(
-            await session.scalars(
-                select(Giveaway.id)
-                .where(Giveaway.status == GiveawayStatus.running, Giveaway.publishing.is_(False))
-                .order_by(Giveaway.id)
-            )
-        )
-    active_ids = set(running_ids)
-    for key in list(_last_displayed_states):
-        if key[1] not in active_ids:
-            _last_displayed_states.pop(key, None)
-    for gid in list(_last_sync_at):
-        if gid not in active_ids:
-            _last_sync_at.pop(gid, None)
-
     updated = 0
-    for gid in running_ids:
-        updated += await refresh_giveaway_post_count(bot, gid)
-    return updated
+    after_id = 0
+    while True:
+        async with get_sessionmaker()() as session:
+            ids = (await session.scalars(select(Giveaway.id).where(
+                Giveaway.status == GiveawayStatus.running, Giveaway.publishing.is_(False), Giveaway.id > after_id,
+            ).order_by(Giveaway.id).limit(_SCAN_PAGE_SIZE))).all()
+        for gid in ids:
+            updated += await refresh_giveaway_post_count(bot, gid)
+        if len(ids) < _SCAN_PAGE_SIZE:
+            return updated
+        after_id = ids[-1]
 
 
 async def _sync_worker(bot: Bot, gid: int) -> None:
@@ -366,7 +373,7 @@ async def _sync_worker(bot: Bot, gid: int) -> None:
             if elapsed < _SYNC_MIN_INTERVAL:
                 await asyncio.sleep(_SYNC_MIN_INTERVAL - elapsed)
                 _sync_dirty.discard(gid)
-            _last_sync_at[gid] = time.monotonic()
+            _remember_recent(_last_sync_at, gid, time.monotonic())
             await refresh_giveaway_post_count(bot, gid)
     except asyncio.CancelledError:
         raise
@@ -382,30 +389,43 @@ def schedule_post_count_sync(bot: Bot, gid: int) -> None:
     """报名人数变化后节流触发实时刷新，兼顾即时更新与防限流。"""
     if not hasattr(bot, "edit_message_text"):
         return
-    _sync_dirty.add(gid)
     existing = _pending_sync_tasks.get(gid)
     if existing is not None and not existing.done():
+        _sync_dirty.add(gid)
         return
     try:
-        asyncio.get_running_loop()
+        loop = asyncio.get_running_loop()
     except RuntimeError:
         return
-    _pending_sync_tasks[gid] = asyncio.create_task(_sync_worker(bot, gid))
+    if len(_pending_sync_tasks) >= _MAX_SYNC_TASKS:
+        _schedule_bulk_sync(bot)
+        return
+    _sync_dirty.add(gid)
+    _pending_sync_tasks[gid] = loop.create_task(_sync_worker(bot, gid))
+
+
+async def _bulk_sync_worker(bot: Bot) -> None:
+    global _bulk_sync_dirty, _bulk_sync_task
+    try:
+        while _bulk_sync_dirty:
+            _bulk_sync_dirty = False
+            await refresh_running_post_counts(bot)
+    except Exception:
+        log.exception("批量刷新抽奖报名人数失败")
+    finally:
+        _bulk_sync_task = None
+
+
+def _schedule_bulk_sync(bot: Bot) -> None:
+    global _bulk_sync_dirty, _bulk_sync_task
+    _bulk_sync_dirty = True
+    if _bulk_sync_task is None:
+        _bulk_sync_task = asyncio.create_task(_bulk_sync_worker(bot))
 
 
 async def schedule_running_post_counts_sync(bot: Bot) -> None:
-    if not hasattr(bot, "edit_message_text"):
-        return
-    async with get_sessionmaker()() as session:
-        running_ids = list(
-            await session.scalars(
-                select(Giveaway.id).where(
-                    Giveaway.status == GiveawayStatus.running, Giveaway.publishing.is_(False)
-                )
-            )
-        )
-    for gid in running_ids:
-        schedule_post_count_sync(bot, gid)
+    if hasattr(bot, "edit_message_text"):
+        _schedule_bulk_sync(bot)
 
 
 def cancel_post_count_sync(gid: int) -> None:
@@ -421,5 +441,7 @@ async def flush_post_count_sync(gid: int | None = None) -> None:
         if gid is not None and gid in _pending_sync_tasks
         else list(_pending_sync_tasks.values())
     )
+    if _bulk_sync_task is not None:
+        tasks.append(_bulk_sync_task)
     if tasks:
         await asyncio.gather(*tasks, return_exceptions=True)

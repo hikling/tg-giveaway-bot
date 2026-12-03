@@ -500,7 +500,7 @@ async def test_sweep_cancels_stuck_legacy_and_overdue_verifications_on_startup(s
     async with Bot("777000:fake-token") as bot:
         bot.session.make_request = calls = AsyncMock(side_effect=telegram)
         scheduler = GiveawayScheduler(bot)
-        kicked = await sweep_unverified_members(bot, scheduler=scheduler, startup=True)
+        kicked = await sweep_unverified_members(bot, scheduler=scheduler, startup=True, limit=1)
         assert kicked == 1
         actions = [call.args[1] for call in calls.await_args_list]
         assert any(isinstance(a, BanChatMember) and a.user_id == legacy_uid for a in actions)
@@ -511,6 +511,30 @@ async def test_sweep_cancels_stuck_legacy_and_overdue_verifications_on_startup(s
     async with sessionmaker() as session:
         assert await session.get(JoinGateRestriction, (GROUP.id, legacy_uid)) is None
         assert await session.get(JoinGateRestriction, (GROUP.id, fresh_uid)) is not None
+
+
+async def test_group_release_resumes_after_failed_page_without_skipping_members(sessionmaker, monkeypatch):
+    from collections import Counter
+
+    from bot.services import join_members
+
+    async with sessionmaker.begin() as session:
+        session.add_all(JoinGateRestriction(
+            chat_id=GROUP.id, user_id=uid, until_timestamp=1234,
+        ) for uid in range(1, 19))
+    attempts = Counter()
+
+    async def release(bot, row):
+        attempts[row.user_id] += 1
+        if row.user_id == 5 and attempts[5] == 1:
+            return None
+        await join_members._delete_row(row.chat_id, row.user_id, row.until_timestamp)
+        return True
+
+    monkeypatch.setattr(join_members, "clear_restriction", release)
+    assert not await release_group_restrictions(None, GROUP.id)
+    assert await release_group_restrictions(None, GROUP.id)
+    assert attempts == Counter([*range(1, 19), 5])
 
 
 async def test_join_message_arriving_after_chat_member_and_late_click_still_kick(sessionmaker):

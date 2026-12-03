@@ -133,7 +133,7 @@ async def test_admin_ban_and_unban_sync_with_known_groups_and_track_bot_membersh
         User,
     )
 
-    from bot.db.models import BotGroup, JoinGateRestriction, PointsGroup
+    from bot.db.models import BotGroup, CardTable, JoinGateRestriction, PointsGroup
     from bot.filters import admin as admin_filter
     from bot.handlers import build_router
     from bot.services.scheduler import GiveawayScheduler
@@ -147,6 +147,9 @@ async def test_admin_ban_and_unban_sync_with_known_groups_and_track_bot_membersh
     async with sessionmaker.begin() as session:
         await add_participant(session, giveaway_id=gid, user_id=5555, username="target")
         session.add(PointsGroup(chat_id=group_points))
+        session.add_all(CardTable(
+            chat_id=group_points, command_id=i, kind="bw", stake=10, closes_at=datetime.now(UTC), players=[],
+        ) for i in range(30))
         session.add(
             JoinGateRestriction(
                 chat_id=group_tracked.id,

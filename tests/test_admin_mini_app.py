@@ -98,6 +98,57 @@ async def test_enabled_mini_app_serves_page_and_assets(mini_app):
         assert sha256(content).hexdigest()[:16] == version[1]
 
 
+async def test_gate_distribution_counts_only_verified_and_uses_upper_middle(sessionmaker, new_giveaway):
+    from bot.db.repo import ParticipantDistribution, participant_distribution
+
+    gid = await new_giveaway()
+    async with sessionmaker.begin() as session:
+        assert await participant_distribution(session, gid, 30) is None
+        for uid in (50, 10, 40, 20):
+            await add_participant(session, giveaway_id=gid, user_id=uid, username=None)
+        await add_participant(session, giveaway_id=gid, user_id=1, username=None, verified=False)
+        assert await participant_distribution(session, gid, 40) == ParticipantDistribution(4, 10, 40, 50, 2)
+
+
+async def test_paged_winners_and_legacy_detail_show_all_current_rows(mini_app, sessionmaker, new_giveaway):
+    from bot.db.models import PrizeClaim
+
+    client, _, _ = mini_app
+    gid = await new_giveaway(prize_mode="unique")
+    other = await new_giveaway()
+    async with sessionmaker.begin() as session:
+        gw = await session.get(Giveaway, gid)
+        gw.status = GiveawayStatus.finished
+        rows = await log_winners(session, gid, [(uid, "Steam card") for uid in range(1, 54)])
+        rows[0].replaced_at = datetime.now(UTC)
+        rows[-1].drawn_at -= CLAIM_WINDOW
+        await mark_winner_notified(session, rows[-1].id, ok=False, error="DM closed")
+        await ensure_user(session, 53, "last")
+        code = PrizeCode(giveaway_id=gid, tier_name="Steam card", code="private-test-account")
+        session.add(code)
+        await session.flush()
+        session.add(PrizeClaim(giveaway_id=gid, user_id=2, tier_name="Steam card", code_id=code.id))
+        await log_winners(session, other, [(99, "Steam card")])
+    path = f"/admin/api/giveaways/{gid}"
+    headers = admin_headers()
+    first = await (await client.get(path + "?winners=page", headers=headers)).json()
+    assert [row["user_id"] for row in first["winners"]] == [str(uid) for uid in range(2, 52)]
+    assert first["winners"][0]["claimed"] and not first["tiers"][0]["rerollable"]
+    assert first["pending_notifications"] == 50
+    next_url = path + "/winners?after=" + str(first["next_winner_after"])
+    assert (await client.get(next_url)).status == 401
+    last = await (await client.get(next_url, headers=headers)).json()
+    assert last["next_winner_after"] is None
+    assert [row["user_id"] for row in last["winners"]] == ["52", "53"]
+    assert last["winners"][-1]["claim_expired"]
+    assert last["winners"][-1]["username"] == "last" and last["winners"][-1]["notify_error"] == "DM closed"
+    legacy = await (await client.get(path, headers=headers)).json()
+    assert legacy["winners"] == first["winners"] + last["winners"]
+    hidden = await (await client.get(f"/admin/api/giveaways/{other}/winners", headers=headers)).json()
+    assert hidden == {"winners": [], "next_winner_after": None}
+    assert (await client.get(path + "/winners?after=-1", headers=headers)).status == 400
+
+
 async def test_admin_rank_is_shared_for_five_minutes_and_survives_lookup_failure(mini_app, monkeypatch):
     from bot.web import admin_points
 

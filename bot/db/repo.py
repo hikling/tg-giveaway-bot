@@ -30,6 +30,32 @@ def _now() -> datetime:
 
 
 @dataclass(frozen=True, slots=True)
+class ParticipantDistribution:
+    count: int
+    low: int
+    median: int
+    high: int
+    below: int
+
+
+async def participant_distribution(
+    session: AsyncSession, giveaway_id: int, min_user_id: int,
+) -> ParticipantDistribution | None:
+    uid = Participant.user_id
+    verified = (Participant.giveaway_id == giveaway_id, Participant.verified.is_(True))
+    count = select(func.count(uid)).where(*verified).correlate(None).scalar_subquery()
+    # Preserve the upper middle ID for even counts, in the same database snapshot.
+    median = (
+        select(uid).where(*verified).order_by(uid).limit(1).offset(count // 2)
+        .correlate(None).scalar_subquery()
+    )
+    row = (await session.execute(select(
+        func.count(uid), func.min(uid), median, func.max(uid), func.count(uid).filter(uid < min_user_id),
+    ).where(*verified))).one()
+    return ParticipantDistribution(*row) if row[0] else None
+
+
+@dataclass(frozen=True, slots=True)
 class GiveawayView:
     """An immutable snapshot of the fields ``publish_winners()`` needs.
 
@@ -489,6 +515,11 @@ async def pending_notifications(
         WinnerLog.giveaway_id == giveaway_id, WinnerLog.id > after_id,
     ).order_by(WinnerLog.id).limit(limit)
     return (await session.scalars(stmt)).all()
+
+
+async def count_pending_notifications(session: AsyncSession, giveaway_id: int) -> int:
+    stmt = _pending_notifications(only_unattempted=False).where(WinnerLog.giveaway_id == giveaway_id)
+    return await session.scalar(stmt.with_only_columns(func.count(WinnerLog.id)))
 
 
 async def begin_winner_notification(

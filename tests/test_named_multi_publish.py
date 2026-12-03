@@ -524,3 +524,39 @@ async def test_realtime_count_sync_on_join_ban_startup_and_burst_throttle(
     await scheduler.restore_from_db()
     assert len(bot.edited) == 8
     assert all("已报名：2 人" in text for _, _, text, _ in bot.edited[-2:])
+
+
+async def test_burst_sync_is_bounded_and_updates_every_post(sessionmaker, new_giveaway, monkeypatch):
+    from collections import OrderedDict
+
+    from bot.services import publication
+
+    monkeypatch.setattr(publication, "_SCAN_PAGE_SIZE", 2)
+    monkeypatch.setattr(publication, "_MAX_SYNC_TASKS", 2)
+    monkeypatch.setattr(publication, "_SYNC_CACHE_SIZE", 3)
+    monkeypatch.setattr(publication, "_last_displayed_states", OrderedDict())
+    monkeypatch.setattr(publication, "_last_sync_at", OrderedDict())
+    edits = set()
+
+    async def edit(text, *, message_id, **kwargs):
+        edits.add(message_id)
+
+    bot = SimpleNamespace(edit_message_text=edit)
+    gids = [await new_giveaway() for _ in range(7)]
+    async with sessionmaker.begin() as session:
+        for gid in gids:
+            gw = await session.get(Giveaway, gid)
+            gw.chat_id, gw.message_id = -100222, gid
+    for gid in gids:
+        publication.schedule_post_count_sync(bot, gid)
+    bulk = publication._bulk_sync_task
+    assert bulk is not None
+    await publication.schedule_running_post_counts_sync(bot)
+    assert publication._bulk_sync_task is bulk
+    assert len(publication._pending_sync_tasks) == 2
+    assert len(publication._sync_dirty) == 2
+    await publication.flush_post_count_sync()
+    assert edits == set(gids)
+    assert len(publication._last_displayed_states) == 3
+    assert not publication._pending_sync_tasks and not publication._sync_dirty
+    assert publication._bulk_sync_task is None

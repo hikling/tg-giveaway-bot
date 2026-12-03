@@ -455,17 +455,25 @@ async def refund_failed(s, gid, uid):
 
 async def close_pool(s, gid, valid):
     deadline = datetime.now(UTC) + CLAIM_WINDOW
-    items = await s.scalars(select(PointsAccount).where(
+    pending = select(PointsAccount).where(
         PointsAccount.giveaway_id == gid,
         PointsAccount.user_id.is_not(None),
         PointsAccount.claimed_at.is_(None),
-    ))
-    for item in items:
-        if item.user_id in valid:
-            item.deadline = deadline
-            item.notify_after = datetime.now(UTC)
-        else:
-            await refund(s, item)
+    ).order_by(PointsAccount.id)
+    after_id = 0
+    while True:
+        items = (await s.scalars(pending.where(PointsAccount.id > after_id).limit(EXPIRY_BATCH_SIZE))).all()
+        for item in items:
+            if item.user_id in valid:
+                item.deadline = deadline
+                item.notify_after = datetime.now(UTC)
+            else:
+                await refund(s, item)
+        if len(items) < EXPIRY_BATCH_SIZE:
+            return
+        after_id = items[-1].id
+        # Release pending ORM state between batches, keeping the draw atomic.
+        await s.flush()
 
 
 async def expire_reservations():

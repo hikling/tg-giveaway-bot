@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import logging
+from collections import OrderedDict
 from contextlib import suppress
 from datetime import UTC, datetime
 from html import escape, unescape
+from time import monotonic
 
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatType
@@ -46,25 +48,33 @@ class AddCodesDraft(StatesGroup):
     waiting_review = State()
 
 
-# Giveaways whose creator was already warned that a tier ran dry, so a
-# hundred disappointed winners do not produce a hundred DMs.
-_warned: set[tuple[int, str]] = set()
+# Suppress duplicate stock alerts during the claim window. This cache contains
+# no claim or accounting state and does not grow with historical giveaways.
+_MAX_STOCK_ALERTS = 4096
+_warned: OrderedDict[tuple[int, str], float] = OrderedDict()
 
 
 async def _warn_creator(bot: Bot, giveaway_id: int, creator_id: int, tier: str) -> None:
     key = (giveaway_id, tier)
+    now = monotonic()
+    while _warned and next(iter(_warned.values())) <= now:
+        _warned.popitem(last=False)
     if key in _warned:
         return
-    _warned.add(key)
-    lang = await lang_of(creator_id)
+    if len(_warned) >= _MAX_STOCK_ALERTS:
+        _warned.popitem(last=False)
+    expires = now + CLAIM_WINDOW.total_seconds()
+    _warned[key] = expires
     try:
+        lang = await lang_of(creator_id)
         await bot.send_message(
             creator_id,
             t("prize.stock_alert", lang, id=giveaway_id, tier=tier),
             request_timeout=5,
         )
     except (TelegramAPIError, TimeoutError):
-        _warned.discard(key)
+        if _warned.get(key) == expires:
+            del _warned[key]
         log.warning("could not warn creator %s about empty stock", creator_id)
 
 

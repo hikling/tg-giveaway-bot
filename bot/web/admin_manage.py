@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import re
 from datetime import UTC, datetime
@@ -19,19 +20,19 @@ from bot.db.models import (
     GiveawayPost,
     GiveawayStatus,
     HiddenLocation,
-    Participant,
     PrizeClaim,
+    User,
+    WinnerLog,
 )
 from bot.db.prize_repo import stock_by_tier
 from bot.db.repo import (
     add_admin,
     count_participants,
+    count_pending_notifications,
     get_giveaway,
-    get_user_names,
     is_admin_db,
     list_admins,
-    list_winners,
-    pending_notifications,
+    participant_distribution,
     remove_admin,
 )
 from bot.prize_policy import CLAIM_WINDOW, SELF_SERVICE_MODES
@@ -54,6 +55,7 @@ from bot.web.admin_common import AdminError, read_payload, validate_prize_conten
 
 log = logging.getLogger(__name__)
 _PAGE_SIZE = 25
+_WINNER_PAGE_SIZE = 50
 
 
 class GiveawayAction(BaseModel):
@@ -107,18 +109,6 @@ def _gate(settings: Settings) -> dict:
     return {"enabled": settings.account_age_gate, "min_user_id": settings.min_user_id}
 
 
-def _distribution(ids: list[int], min_user_id: int) -> dict | None:
-    if not ids:
-        return None
-    return {
-        "count": len(ids),
-        "low": str(ids[0]),
-        "median": str(ids[len(ids) // 2]),
-        "high": str(ids[-1]),
-        "below": sum(uid < min_user_id for uid in ids),
-    }
-
-
 async def giveaway_index(request: web.Request) -> web.Response:
     status = request.query.get("status", "running")
     if status not in {"all", *(status.value for status in GiveawayStatus)}:
@@ -158,6 +148,56 @@ async def giveaway_index(request: web.Request) -> web.Response:
     return web.json_response({"items": items, "next_before": next_before, "tz": tz, "counts": counts})
 
 
+async def _winner_page(session, gw: Giveaway, after: int = 0) -> tuple[list[dict], int | None]:
+    if gw.status != GiveawayStatus.finished or gw.publishing:
+        return [], None
+    claimed = select(PrizeClaim.id).where(
+        PrizeClaim.giveaway_id == WinnerLog.giveaway_id, PrizeClaim.user_id == WinnerLog.user_id,
+        PrizeClaim.tier_name == WinnerLog.tier_name,
+    ).exists()
+    rows = (await session.execute(select(WinnerLog, User.username, claimed)
+        .outerjoin(User, User.user_id == WinnerLog.user_id)
+        .where(WinnerLog.giveaway_id == gw.id, WinnerLog.replaced_at.is_(None), WinnerLog.id > after)
+        .order_by(WinnerLog.id).limit(_WINNER_PAGE_SIZE + 1))).all()
+    cutoff = datetime.now(UTC) - CLAIM_WINDOW
+    items = [
+        {
+            "user_id": str(row.user_id), "username": username or None, "tier": row.tier_name,
+            "notified_ok": row.notified_ok, "notified_at": row.notified_at.isoformat() if row.notified_at else None,
+            "notify_error": row.notify_error, "claimed": received,
+            "claim_expired": gw.prize_mode in SELF_SERVICE_MODES and row.drawn_at <= cutoff and not received,
+        }
+        for row, username, received in rows[:_WINNER_PAGE_SIZE]
+    ]
+    return items, rows[_WINNER_PAGE_SIZE - 1][0].id if len(rows) > _WINNER_PAGE_SIZE else None
+
+
+async def giveaway_winners(request: web.Request) -> web.Response:
+    gid = _id(request.match_info["id"], "抽奖编号无效。")
+    after = _id(request.query["after"], "中奖名单页码无效。") if "after" in request.query else 0
+    async with get_sessionmaker()() as session:
+        gw = await get_giveaway(session, gid)
+        if gw is None:
+            raise AdminError("找不到这场抽奖。", status=404)
+        winners, next_after = await _winner_page(session, gw, after)
+    return web.json_response({"winners": winners, "next_winner_after": next_after})
+
+
+async def _legacy_detail_body(detail: dict, gw: Giveaway, winners: list[dict], cursor: int):
+    # Older panels expect one JSON array. Write pages under HTTP backpressure,
+    # with no database connection held while a slow client receives a chunk.
+    yield (json.dumps(detail, ensure_ascii=False)[:-1] + ',"winners":[').encode()
+    while True:
+        yield json.dumps(winners, ensure_ascii=False)[1:-1].encode()
+        if cursor is None:
+            break
+        async with get_sessionmaker()() as session:
+            winners, cursor = await _winner_page(session, gw, cursor)
+        if winners:
+            yield b","
+    yield b"]}"
+
+
 async def giveaway_detail(request: web.Request) -> web.Response:
     gid = _id(request.match_info["id"], "抽奖编号无效。")
     settings = request.app["settings"]
@@ -165,15 +205,8 @@ async def giveaway_detail(request: web.Request) -> web.Response:
         gw = await get_giveaway(session, gid)
         if gw is None:
             raise AdminError("找不到这场抽奖。", status=404)
-        ids = list(
-            await session.scalars(
-                select(Participant.user_id)
-                .where(Participant.giveaway_id == gid, Participant.verified.is_(True))
-                .order_by(Participant.user_id)
-            )
-        )
+        stats = await participant_distribution(session, gid, settings.min_user_id)
         stock = await stock_by_tier(session, gid)
-        pending = await pending_notifications(session, gid)
         unpins = await pending_unpin_groups(session, gid)
         posts = {
             post.chat_id: {
@@ -189,18 +222,12 @@ async def giveaway_detail(request: web.Request) -> web.Response:
                 .order_by(GiveawayPost.chat_id)
             )
         }
-        claim_rows = (
-            await session.execute(
-                select(PrizeClaim.user_id, PrizeClaim.tier_name).where(
-                    PrizeClaim.giveaway_id == gid
-                )
-            )
-        ).all()
-        claimed_pairs = {(uid, tier) for uid, tier in claim_rows}
-        claimed_tiers = {tier for _, tier in claim_rows}
+        claimed_tiers = set(await session.scalars(
+            select(PrizeClaim.tier_name).where(PrizeClaim.giveaway_id == gid).distinct(),
+        ))
         drawn = gw.status == GiveawayStatus.finished and not gw.publishing
-        winner_rows = await list_winners(session, gid) if drawn else []
-        winner_names = await get_user_names(session, [row.user_id for row in winner_rows])
+        pending = await count_pending_notifications(session, gid) if drawn else 0
+        winners, next_after = await _winner_page(session, gw)
     if gw.chat_id and gw.message_id:
         posts.setdefault(gw.chat_id, {
             "name": f"聊天 {gw.chat_id}", "sent": True, "pin_pending": False, "error": None,
@@ -222,51 +249,36 @@ async def giveaway_detail(request: web.Request) -> web.Response:
                 "rerollable": drawn and name not in claimed_tiers,
             }
         )
-    cutoff = datetime.now(UTC) - CLAIM_WINDOW
-    winners = [
-        {
-            "user_id": str(row.user_id),
-            "username": winner_names.get(row.user_id),
-            "tier": row.tier_name,
-            "notified_ok": row.notified_ok,
-            "notified_at": row.notified_at.isoformat() if row.notified_at else None,
-            "notify_error": row.notify_error,
-            "claimed": (row.user_id, row.tier_name) in claimed_pairs,
-            "claim_expired": (
-                gw.prize_mode in SELF_SERVICE_MODES
-                and row.drawn_at <= cutoff
-                and (row.user_id, row.tier_name) not in claimed_pairs
-            ),
-        }
-        for row in winner_rows
-    ]
-    return web.json_response(
-        {
-            **_summary(gw, len(ids), settings.tz),
-            "description": gw.description,
-            "prize_mode": gw.prize_mode,
-            "can_withdraw_codes": gw.creator_id == request["admin_id"] and gw.prize_mode == "unique",
-            "tiers": tiers,
-            "channels": [display_requirement(raw) for raw in gw.required_channels or []],
-            "groups": [display_requirement(raw) for raw in gw.required_groups or []],
-            "requirements": {
-                "channels": [
-                    {"name": display_requirement(raw), "url": requirement_url(raw)}
-                    for raw in gw.required_channels or []
-                ],
-                "groups": [
-                    {"name": display_requirement(raw), "url": requirement_url(raw)}
-                    for raw in gw.required_groups or []
-                ],
-            },
-            "posts": list(posts.values()),
-            "pending_notifications": len(pending) if drawn else 0,
-            "winners": winners,
-            "draw_commit": gw.draw_commit,
-            "draw_seed": gw.draw_seed if drawn else None,
-            "gate": {**_gate(settings), "distribution": _distribution(ids, settings.min_user_id)},
-        }
-    )
+    detail = {
+        **_summary(gw, stats.count if stats else 0, settings.tz),
+        "description": gw.description,
+        "prize_mode": gw.prize_mode,
+        "can_withdraw_codes": gw.creator_id == request["admin_id"] and gw.prize_mode == "unique",
+        "tiers": tiers,
+        "channels": [display_requirement(raw) for raw in gw.required_channels or []],
+        "groups": [display_requirement(raw) for raw in gw.required_groups or []],
+        "requirements": {
+            "channels": [
+                {"name": display_requirement(raw), "url": requirement_url(raw)}
+                for raw in gw.required_channels or []
+            ],
+            "groups": [
+                {"name": display_requirement(raw), "url": requirement_url(raw)}
+                for raw in gw.required_groups or []
+            ],
+        },
+        "posts": list(posts.values()),
+        "pending_notifications": pending,
+        "draw_commit": gw.draw_commit,
+        "draw_seed": gw.draw_seed if drawn else None,
+        "gate": {**_gate(settings), "distribution": {
+            "count": stats.count, "low": str(stats.low), "median": str(stats.median),
+            "high": str(stats.high), "below": stats.below,
+        } if stats else None},
+    }
+    if next_after is not None and request.query.get("winners") != "page":
+        return web.Response(body=_legacy_detail_body(detail, gw, winners, next_after), content_type="application/json")
+    return web.json_response({**detail, "winners": winners, "next_winner_after": next_after})
 
 
 async def _stock_action(gw: Giveaway, payload: GiveawayAction, tier: str) -> dict:

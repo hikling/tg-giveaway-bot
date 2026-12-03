@@ -64,8 +64,11 @@ async def known_group_ids(session: AsyncSession, *, include_chat_id: int | None 
         select(CardTable.chat_id),
         select(GiveawayChannelPost.group_id).where(GiveawayChannelPost.group_id.is_not(None)),
     ):
-        ids.update(cid for cid in await session.scalars(stmt) if cid is not None and cid < 0)
-    for groups in await session.scalars(select(Giveaway.required_groups)):
+        ids.update(cid for cid in await session.scalars(stmt.distinct()) if cid is not None and cid < 0)
+    # Historical configurations may all refer to the same group. SQLAlchemy's
+    # normal scalars() buffers every JSON value before yielding the first one.
+    history = await session.stream_scalars(select(Giveaway.required_groups).execution_options(yield_per=100))
+    async for groups in history:
         for raw in groups or ():
             head = str(raw).split("|", 1)[0].strip()
             if _NEG_ID_RE.fullmatch(head):

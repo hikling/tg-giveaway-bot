@@ -2,8 +2,15 @@
 # Needs a .env in the repository root (copy .env.example and fill it in first).
 # DOMAIN is only used by Caddy to obtain an HTTPS certificate; without a domain
 # use <your-public-ip>.nip.io, e.g. DOMAIN=1.2.3.4.nip.io
+x-logging: &rotating-logs
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   bot:
+    logging: *rotating-logs
     build:
       context: ..
       dockerfile: deploy/Dockerfile
@@ -19,6 +26,7 @@ services:
       - "8080"
 
   caddy:
+    logging: *rotating-logs
     image: caddy:2-alpine
     depends_on:
       - bot

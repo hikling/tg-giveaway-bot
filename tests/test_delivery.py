@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -136,7 +137,7 @@ async def test_claim_deadline_is_rechecked_after_prompt(
 async def test_guarantee_delivery_alerts_creator_if_regular_stock_needs_restock(
     sessionmaker, new_giveaway, bot, press_delivery, monkeypatch
 ):
-    monkeypatch.setattr(prize_handler, "_warned", set())
+    monkeypatch.setattr(prize_handler, "_warned", OrderedDict())
     gid = await new_giveaway(prize_mode="unique", draw_mode="count", target_participants=1)
     async with points.write() as s:
         await fund(s, UID, points.GUARANTEE_PRICE)

@@ -53,6 +53,30 @@ async def record_old_delivery(session, gid, code, uid=91):
     session.add(PrizeClaim(giveaway_id=gid, user_id=uid, tier_name="Steam card", code_id=stock.id))
 
 
+async def test_closing_reservations_keeps_all_pages_in_the_draw_transaction(sessionmaker, new_giveaway, monkeypatch):
+    gid = await new_giveaway()
+    monkeypatch.setattr(points, "EXPIRY_BATCH_SIZE", 2)
+    async with points.write() as s:
+        s.add_all([PointsAccount(giveaway_id=gid, code=f"test-{uid}", user_id=uid,
+                                 receipt=f"reserve:{uid}") for uid in range(1, 6)])
+    valid = {1, 3, 5}
+    with pytest.raises(RuntimeError, match="interrupted"):
+        async with points.write() as s:
+            await points.close_pool(s, gid, valid)
+            raise RuntimeError("interrupted draw")
+    async with points.write() as s:
+        for uid in range(1, 6):
+            assert (await points.reservation(s, gid, uid)).deadline is None
+            assert await points.balance(s, uid) == 0
+        await points.close_pool(s, gid, valid)
+    async with sessionmaker() as s:
+        for uid in valid:
+            assert (await points.reservation(s, gid, uid)).deadline is not None
+        for uid in (2, 4):
+            assert await points.reservation(s, gid, uid) is None
+            assert await points.balance(s, uid) == points.LEGACY_GUARANTEE_PRICE
+
+
 async def test_old_button_requires_new_price_confirmation_and_two_available_codes(sessionmaker, new_giveaway, bot):
     gid = await new_giveaway(prize_mode="unique")
     async with points.write() as session:

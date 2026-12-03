@@ -5,17 +5,26 @@ import logging
 from datetime import UTC, datetime, timedelta
 
 from aiogram import Bot
-from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
+from aiogram.exceptions import (
+    TelegramAPIError,
+    TelegramBadRequest,
+    TelegramForbiddenError,
+    TelegramNotFound,
+    TelegramRetryAfter,
+)
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.date import DateTrigger
-from sqlalchemy import select
+from sqlalchemy import delete, func, select, update
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from bot.db.base import get_sessionmaker
-from bot.db.models import Giveaway, GiveawayStatus
+from bot.db.models import Giveaway, GiveawayStatus, PendingGroupDeletion
 from bot.db.repo import list_running_giveaways, unattempted_notification_giveaways
 
 log = logging.getLogger("bot.services.scheduler")
 _GROUP_MESSAGE_LIFETIME = timedelta(seconds=15)
+_DELETE_BATCH_SIZE = 100  # Telegram deleteMessages limit
+_DELETE_RETRY_WINDOW = timedelta(hours=48) - _GROUP_MESSAGE_LIFETIME
 _RESTORE_RETRY_SECONDS = 30
 
 
@@ -46,6 +55,8 @@ class GiveawayScheduler:
         self._scheduler = AsyncIOScheduler(timezone=tz)
         self._shutdown_requested = False
         self._recovery_task: asyncio.Task | None = None
+        self._delete_after: datetime | None = None
+        self._delete_generation = 0
 
     def start(self) -> None:
         from bot.services.poetry import expire_due_questions
@@ -70,6 +81,10 @@ class GiveawayScheduler:
             coalesce=True,
             max_instances=1,
             kwargs={"bot": self._bot},
+        )
+        self._scheduler.add_job(
+            self.retry_group_deletions, "interval", seconds=5, id="group-deletion-retries",
+            replace_existing=True, coalesce=True, max_instances=1,
         )
         self._scheduler.add_job(
             self.finalize_overdue,
@@ -129,6 +144,7 @@ class GiveawayScheduler:
         # rounds keep their deadline. Telegram retries below never restart a table.
         await settle_due(restart=True)
         async with get_sessionmaker()() as session:
+            self._delete_after = await session.scalar(select(func.max(PendingGroupDeletion.retry_at)))
             running = await list_running_giveaways(session)
             unfinished_notices = set(await unattempted_notification_giveaways(session))
         log.info("restoring %d running giveaway(s)", len(running))
@@ -175,18 +191,18 @@ class GiveawayScheduler:
             if pending:
                 await asyncio.sleep(_RESTORE_RETRY_SECONDS)
         # These tasks also have regular jobs, so a failed early run is retried.
-        for func, args, kwargs in (
+        for task, args, kwargs in (
             (expire_reservations, (), {}),
             (expire_due_questions, (self._bot,), {}),
             (refresh_running_post_counts, (self._bot,), {}),
             (sweep_unverified_members, (self._bot,), {"scheduler": self, "startup": True}),
         ):
             try:
-                await func(*args, **kwargs)
+                await task(*args, **kwargs)
             except Exception:
                 if not retry:
                     raise
-                log.exception("恢复任务 %s 失败，将由定时任务重试", func.__name__)
+                log.exception("恢复任务 %s 失败，将由定时任务重试", task.__name__)
 
     async def stop_recovery(self) -> None:
         if self._recovery_task is not None:
@@ -250,20 +266,84 @@ class GiveawayScheduler:
             kwargs={"chat_id": chat_id, "message_id": message_id},
         )
 
+    def _defer_deletions(self, retry_after: int) -> datetime:
+        until = datetime.now(UTC) + timedelta(seconds=retry_after)
+        self._delete_after = max(self._delete_after or until, until)
+        return self._delete_after
+
     async def _delete_group_message(self, chat_id: int, message_id: int) -> None:
-        try:
+        now = datetime.now(UTC)
+        until = self._delete_after
+        if until is None or until <= now:
             try:
                 await self._bot.delete_message(chat_id=chat_id, message_id=message_id)
+                return
             except TelegramRetryAfter as exc:
-                await asyncio.sleep(exc.retry_after)
-                await self._bot.delete_message(chat_id=chat_id, message_id=message_id)
-        except TelegramAPIError as exc:
-            log.debug(
-                "群消息删除失败，聊天 %s，消息 %s（%s）",
-                chat_id,
-                message_id,
-                type(exc).__name__,
-            )
+                until = self._defer_deletions(exc.retry_after)
+            except (TelegramAPIError, TimeoutError) as exc:
+                log.debug("群消息删除失败，聊天 %s，消息 %s（%s）", chat_id, message_id, type(exc).__name__)
+                return
+
+        row = sqlite_insert(PendingGroupDeletion).values(
+            chat_id=chat_id, message_id=message_id, retry_at=until, expires_at=now + _DELETE_RETRY_WINDOW,
+        )
+        async with get_sessionmaker().begin() as session:
+            await session.execute(row.on_conflict_do_update(
+                index_elements=[PendingGroupDeletion.chat_id, PendingGroupDeletion.message_id],
+                set_={"retry_at": row.excluded.retry_at},
+                where=PendingGroupDeletion.retry_at < row.excluded.retry_at,
+            ))
+        # Publish the wakeup *after* commit so an idle scan cannot miss a new row.
+        self._delete_generation += 1
+        self._delete_after = max(self._delete_after or until, until)
+
+    async def retry_group_deletions(self) -> None:
+        if self._delete_after is None:
+            return
+        generation = self._delete_generation
+        now = datetime.now(UTC)
+        queue = PendingGroupDeletion
+        async with get_sessionmaker()() as session:
+            if await session.scalar(select(queue.message_id).where(queue.expires_at <= now).limit(1)) is not None:
+                await session.execute(delete(queue).where(queue.expires_at <= now))
+                await session.commit()
+            if self._delete_after > now:
+                return
+            due = (await session.execute(
+                select(queue.chat_id, queue.message_id).where(queue.retry_at <= now)
+                .order_by(queue.retry_at, queue.message_id).limit(_DELETE_BATCH_SIZE)
+            )).all()
+            if not due:
+                latest = await session.scalar(select(func.max(queue.retry_at)))
+                if self._delete_generation == generation:
+                    self._delete_after = latest
+                return
+        chat_id = due[0].chat_id
+        ids = [row.message_id for row in due if row.chat_id == chat_id]
+        await self._retry_delete_batch(chat_id, ids)
+
+    async def _retry_delete_batch(self, chat_id: int, ids: list[int]) -> None:
+        queue = PendingGroupDeletion
+        batch = (queue.chat_id == chat_id) & queue.message_id.in_(ids)
+        try:
+            await self._bot.delete_messages(chat_id=chat_id, message_ids=ids)
+        except (TelegramBadRequest, TelegramNotFound):
+            if len(ids) > 1:
+                # One undeletable message must not discard its batchmates.
+                for mid in ids:
+                    if self._delete_after and self._delete_after > datetime.now(UTC):
+                        break
+                    await self._retry_delete_batch(chat_id, [mid])
+                return
+        except TelegramForbiddenError:
+            log.debug("没有权限删除群 %s 的消息", chat_id)
+        except (TelegramAPIError, TimeoutError) as exc:
+            until = self._defer_deletions(exc.retry_after if isinstance(exc, TelegramRetryAfter) else 30)
+            async with get_sessionmaker().begin() as session:
+                await session.execute(update(queue).where(batch, queue.retry_at < until).values(retry_at=until))
+            return
+        async with get_sessionmaker().begin() as session:
+            await session.execute(delete(queue).where(batch))
 
     async def _expire_join_verification(self, chat_id: int, user_id: int) -> None:
         from bot.services.join_members import expire_unverified_member

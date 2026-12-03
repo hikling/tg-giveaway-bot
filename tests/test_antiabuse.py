@@ -94,17 +94,24 @@ async def test_new_giveaway_commits_to_a_seed_before_it_opens(sessionmaker) -> N
 
 
 def test_tier_draw_is_reproducible_from_the_seed() -> None:
-    people = [SimpleNamespace(user_id=5000 + i) for i in range(25)]
+    people = list(range(5000, 5025))
 
-    first, _ = _pick_tier(people, "Gold", 3, set(), set(), seed="deadbeef")
-    second, _ = _pick_tier(people, "Gold", 3, set(), set(), seed="deadbeef")
-    assert [p.user_id for p in first] == [p.user_id for p in second]
+    first, _ = _pick_tier(people, "Gold", 3, set(), seed="deadbeef")
+    second, _ = _pick_tier(people, "Gold", 3, set(), seed="deadbeef")
+    assert first == second
 
     expected = [people[i] for i in draw_indices("deadbeef|Gold", 25, 3)]
-    assert [p.user_id for p in first] == [p.user_id for p in expected]
+    assert first == expected
 
-    other, _ = _pick_tier(people, "Gold", 3, set(), set(), seed="cafebabe")
-    assert [p.user_id for p in other] != [p.user_id for p in first]
+    other, _ = _pick_tier(people, "Gold", 3, set(), seed="cafebabe")
+    assert other != first
+
+
+def test_sparse_and_dense_draws_match_historical_replays():
+    assert draw_indices("compatibility", 200, 8) == [166, 125, 8, 49, 177, 112, 142, 47]
+    assert draw_indices("compatibility", 17, 16) == [
+        12, 2, 14, 0, 5, 16, 15, 10, 9, 1, 11, 3, 4, 7, 13, 8,
+    ]
 
 
 @pytest.mark.asyncio

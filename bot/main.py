@@ -23,12 +23,18 @@ UPDATE_CONCURRENCY = 24
 
 
 def _setup_logging(level: str) -> None:
+    configured_level = getattr(logging, level.upper(), logging.INFO)
     logging.basicConfig(
-        level=getattr(logging, level.upper(), logging.INFO),
+        level=configured_level,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         stream=sys.stdout,
     )
     logging.getLogger("aiogram.event").setLevel(logging.WARNING)
+    # Several periodic jobs run every second. Show their routine scheduling and
+    # completion messages only when the operator explicitly enables debugging.
+    logging.getLogger("apscheduler").setLevel(
+        logging.WARNING if configured_level == logging.INFO else configured_level
+    )
 
 
 def _banner(settings) -> None:

@@ -283,3 +283,86 @@ async def test_failed_upload_or_disabled_points_never_keep_players_stakes(sessio
         await cards.close_group_table(session, -1)
     async with sessionmaker() as session:
         assert all([await points.balance(session, uid) == 200 for uid in (1, 2, 3)])
+
+
+async def test_interrupted_tie_refund_retries_after_restart_and_failed_notice(sessionmaker, monkeypatch):
+    await game_setup(4)
+    bot = photo_bot(1710)
+    tid = await start_table(bot, stake=20)
+    for uid, side in enumerate("bwbw", 1):
+        await choose(tid, uid, side)
+    await expire_table(tid)
+    change = points.change
+
+    async def interrupt_refund(session, uid, units, key, reason):
+        applied = await change(session, uid, units, key, reason)
+        if reason == "黑白局退款" and uid == 2:
+            raise RuntimeError("refund interrupted")
+        return applied
+
+    with monkeypatch.context() as patch:
+        patch.setattr(points, "change", interrupt_refund)
+        with pytest.raises(RuntimeError, match="refund interrupted"):
+            await cards.settle_due()
+    async with sessionmaker() as session:
+        assert (await session.get(CardTable, tid)).active
+        assert all([await points.balance(session, uid) == 0 for uid in range(1, 5)])
+        assert not await session.scalar(select(PointsEntry.key).where(PointsEntry.reason == "黑白局退款"))
+
+    url = get_engine().url.render_as_string()
+    await get_engine().dispose()
+    await init_db(url)
+    await asyncio.gather(cards.settle_due(restart=True), cards.settle_due())
+    bot.send_message.side_effect = TimeoutError()
+    await cards.announce_pending(bot)
+    assert bot.send_message.await_count == 1
+    async with points.write() as session:
+        table = await session.get(CardTable, tid)
+        assert not table.active and not table.announced and "双方平票" in table.result
+        table.retry_at = datetime.now(UTC) - timedelta(seconds=1)
+    bot.send_message.side_effect = None
+    await asyncio.gather(cards.tick(bot, restart=True), cards.announce_pending(bot))
+    assert bot.send_message.await_count == 2
+    async with points.write() as session:
+        assert (await session.get(CardTable, tid)).announced
+        rows = (await session.execute(
+            select(PointsEntry.reason, PointsEntry.user_id, PointsEntry.units)
+            .where(PointsEntry.reason.in_(["黑白局下注", "黑白局退款", "黑白局派奖"]))
+        )).all()
+        expected = [(reason, uid, units) for uid in range(1, 5)
+                    for reason, units in (("黑白局下注", -200), ("黑白局退款", 200))]
+        assert sorted(rows) == sorted(expected)
+        assert all([await points.balance(session, uid) == 200 for uid in range(1, 5)])
+
+
+async def test_cancel_and_timeout_cannot_both_credit_the_same_round(sessionmaker):
+    await game_setup(5)
+    tid = await start_table(photo_bot(1711), stake=1)
+    for uid, side in enumerate("bbwww", 1):
+        await choose(tid, uid, side)
+    await expire_table(tid)
+
+    async def cancel():
+        async with points.write() as session:
+            await cards.close_group_table(session, -1)
+
+    await asyncio.gather(cards.settle_due(), cancel(), cards.settle_due(restart=True))
+    with pytest.raises(points.RuleError, match="已停止入场"):
+        await choose(tid, 1, "w")
+    async with sessionmaker() as session:
+        table = await session.get(CardTable, tid)
+        assert not table.active
+        credits = (await session.execute(
+            select(PointsEntry.user_id, PointsEntry.reason, PointsEntry.units)
+            .where(PointsEntry.reason.in_(["黑白局退款", "黑白局派奖"]))
+            .order_by(PointsEntry.user_id)
+        )).all()
+        if "取消" in table.result:
+            assert credits == [(uid, "黑白局退款", 10) for uid in range(1, 6)]
+        else:
+            assert "黑方胜出" in table.result
+            assert [(uid, reason) for uid, reason, _ in credits] == [(1, "黑白局派奖"), (2, "黑白局派奖")]
+            assert sorted(units for _, _, units in credits) == [22, 23]
+        paid = {uid: units for uid, _, units in credits}
+        for uid in range(1, 6):
+            assert await points.balance(session, uid) == 190 + paid.get(uid, 0)

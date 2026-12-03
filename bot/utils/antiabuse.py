@@ -73,11 +73,21 @@ def draw_indices(seed: str, n: int, k: int) -> list[int]:
     """
     if n <= 0 or k <= 0:
         return []
-    idx = list(range(n))
-    counter = 0
-    for i in range(min(k, n)):
-        counter += 1
-        r = int.from_bytes(_keystream(seed, counter), "big")
+    count = min(k, n)
+    # Both representations replay the same partial Fisher-Yates shuffle.
+    # With few prizes only positions touched by previous swaps need storage.
+    positions = list(range(n)) if count * 4 >= n else None
+    swaps: dict[int, int] = {}
+    picked = []
+    for i in range(count):
+        r = int.from_bytes(_keystream(seed, i + 1), "big")
         j = i + r % (n - i)
-        idx[i], idx[j] = idx[j], idx[i]
-    return idx[: min(k, n)]
+        if positions is not None:
+            positions[i], positions[j] = positions[j], positions[i]
+        else:
+            value = swaps.get(j, j)
+            replacement = swaps.pop(i, i)
+            if i != j:
+                swaps[j] = replacement
+            picked.append(value)
+    return positions[:count] if positions is not None else picked

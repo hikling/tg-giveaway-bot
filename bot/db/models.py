@@ -347,6 +347,17 @@ class JoinGate(Base):
     invite_link: Mapped[str] = mapped_column(Text)
 
 
+class PendingGroupDeletion(Base):
+    """Temporary group messages which Telegram asked us to delete later."""
+
+    __tablename__ = "pending_group_deletions"
+    __table_args__ = (Index("ix_pending_group_deletions_due", "retry_at", "message_id"),)
+    chat_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    message_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    retry_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime, index=True)
+
+
 class BotGroup(Base):
     """Groups where the bot has been added, tracked for moderation actions."""
 

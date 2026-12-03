@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from collections import OrderedDict
+from unittest.mock import AsyncMock
+
 import pytest
 
 from bot.callbacks.factories import ClaimCb
@@ -145,3 +148,24 @@ async def test_accepted_claim_sends_the_code_and_warns_the_host_once(
     for uid in (1002, 1003):
         assert any(chat == uid and "暂时发完" in body for chat, body, _ in bot.sent)
     assert sum(chat == ADMIN_ID for chat, _, _ in bot.sent) == 1
+
+
+async def test_stock_alert_cache_expires_and_stays_bounded(bot, monkeypatch):
+    warned = OrderedDict()
+    now = 10.0
+    monkeypatch.setattr(prize_handlers, "_warned", warned)
+    monkeypatch.setattr(prize_handlers, "monotonic", lambda: now)
+    monkeypatch.setattr(prize_handlers, "_MAX_STOCK_ALERTS", 2)
+    for gid in (1, 2, 3, 3):
+        await prize_handlers._warn_creator(bot, gid, ADMIN_ID, TIER)
+    assert list(warned) == [(2, TIER), (3, TIER)]
+    assert len(bot.sent) == 3
+
+    now += prize_handlers.CLAIM_WINDOW.total_seconds()
+    await prize_handlers._warn_creator(bot, 3, ADMIN_ID, TIER)
+    assert list(warned) == [(3, TIER)]
+    assert len(bot.sent) == 4
+
+    monkeypatch.setattr(bot, "send_message", AsyncMock(side_effect=TimeoutError))
+    await prize_handlers._warn_creator(bot, 4, ADMIN_ID, TIER)
+    assert (4, TIER) not in warned

@@ -14,7 +14,7 @@ from bot.db.repo import (
     count_participants,
     list_admins,
     list_giveaways_by_creator,
-    list_participants,
+    participant_distribution,
 )
 from bot.filters.admin import IsAdmin, is_admin
 from bot.handlers.common import answer_notice, lang_of
@@ -181,22 +181,18 @@ def build_admin_manage_router() -> Router:
         if gid is not None:
             sm = get_sessionmaker()
             async with sm() as session:
-                people = await list_participants(session, gid, verified_only=True)
-            ids = sorted(p.user_id for p in people)
-            if ids:
-                below = (
-                    sum(1 for i in ids if i < settings.min_user_id) if settings.min_user_id else 0
-                )
+                stats = await participant_distribution(session, gid, settings.min_user_id)
+            if stats:
                 lines.append(
                     t(
                         "admin.gate_dist",
                         lang,
                         id=gid,
-                        n=len(ids),
-                        low=ids[0],
-                        mid=ids[len(ids) // 2],
-                        high=ids[-1],
-                        blocked=below,
+                        n=stats.count,
+                        low=stats.low,
+                        mid=stats.median,
+                        high=stats.high,
+                        blocked=stats.below,
                     )
                 )
             else:

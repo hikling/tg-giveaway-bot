@@ -12,9 +12,14 @@ from typing import TYPE_CHECKING
 from weakref import WeakValueDictionary
 
 from aiogram import Bot
-from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError
+from aiogram.exceptions import (
+    TelegramAPIError,
+    TelegramBadRequest,
+    TelegramForbiddenError,
+    TelegramNetworkError,
+)
 from aiogram.types import ChatMember, ChatPermissions
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, tuple_
 
 from bot.db.base import get_sessionmaker
 from bot.db.models import JoinGateRestriction
@@ -254,6 +259,32 @@ async def expire_unverified_member(
         return kicked
 
 
+async def _restriction_pages(size: int, *, chat_id: int | None = None, due_at: datetime | None = None):
+    records = select(JoinGateRestriction)
+    if chat_id is not None:
+        records = records.where(JoinGateRestriction.chat_id == chat_id)
+    if due_at is not None:
+        due = records.where(or_(JoinGateRestriction.expires_at.is_(None), JoinGateRestriction.expires_at <= due_at))
+        async with get_sessionmaker()() as session:
+            rows = (await session.scalars(due.order_by(JoinGateRestriction.expires_at).limit(size))).all()
+        yield rows
+        return
+
+    key = tuple_(JoinGateRestriction.chat_id, JoinGateRestriction.user_id)
+    ordered = records.order_by(JoinGateRestriction.chat_id, JoinGateRestriction.user_id).limit(size)
+    page = ordered
+    while True:
+        async with get_sessionmaker()() as session:
+            rows = (await session.scalars(page)).all()
+        if not rows:
+            return
+        yield rows
+        if len(rows) < size:
+            return
+        last = rows[-1]
+        page = ordered.where(key > (last.chat_id, last.user_id))
+
+
 async def sweep_unverified_members(
     bot: Bot,
     *,
@@ -262,40 +293,23 @@ async def sweep_unverified_members(
     limit: int = 50,
 ) -> int:
     now = datetime.now(UTC)
-    async with get_sessionmaker()() as session:
-        if startup:
-            rows = (await session.scalars(select(JoinGateRestriction))).all()
-        else:
-            rows = (
-                await session.scalars(
-                    select(JoinGateRestriction)
-                    .where(
-                        or_(
-                            JoinGateRestriction.expires_at.is_(None),
-                            JoinGateRestriction.expires_at <= now,
-                        )
-                    )
-                    .order_by(JoinGateRestriction.expires_at)
-                    .limit(limit)
-                )
-            ).all()
-
     kicked = 0
-    for row in rows:
-        if startup and row.expires_at is not None and row.expires_at > now:
-            if scheduler is not None:
-                scheduler.schedule_join_verification(row.chat_id, row.user_id, row.expires_at)
-            continue
-        try:
-            if await expire_unverified_member(bot, row.chat_id, row.user_id, scheduler=scheduler):
-                kicked += 1
-        except (TelegramAPIError, TimeoutError) as exc:
-            log.warning(
-                "群组 %s 检查超时未验证成员 %s 失败（%s）",
-                row.chat_id,
-                row.user_id,
-                type(exc).__name__,
-            )
+    if limit <= 0:
+        return kicked
+    async for rows in _restriction_pages(limit, due_at=None if startup else now):
+        for row in rows:
+            if startup and row.expires_at is not None and row.expires_at > now:
+                if scheduler is not None:
+                    scheduler.schedule_join_verification(row.chat_id, row.user_id, row.expires_at)
+                continue
+            try:
+                if await expire_unverified_member(bot, row.chat_id, row.user_id, scheduler=scheduler):
+                    kicked += 1
+            except (TelegramAPIError, TimeoutError) as exc:
+                log.warning(
+                    "群组 %s 检查超时未验证成员 %s 失败（%s）",
+                    row.chat_id, row.user_id, type(exc).__name__,
+                )
     return kicked
 
 
@@ -303,11 +317,6 @@ async def release_group_restrictions(
     bot: Bot, chat_id: int, *, scheduler: GiveawayScheduler | None = None
 ) -> bool:
     """Called under the group rule write lock when turning the gate off."""
-    async with get_sessionmaker()() as session:
-        records = (await session.scalars(select(JoinGateRestriction).where(
-            JoinGateRestriction.chat_id == chat_id,
-        ))).all()
-
     async def _release(record: JoinGateRestriction) -> bool | None:
         result = await clear_restriction(bot, record)
         if result is not None:
@@ -316,10 +325,8 @@ async def release_group_restrictions(
                 scheduler.cancel_join_verification(chat_id, record.user_id)
         return result
 
-    for start in range(0, len(records), 8):
-        results = await asyncio.gather(*(
-            _release(record) for record in records[start:start + 8]
-        ), return_exceptions=True)
+    async for records in _restriction_pages(8, chat_id=chat_id):
+        results = await asyncio.gather(*(_release(record) for record in records), return_exceptions=True)
         if any(result is None or isinstance(result, BaseException) for result in results):
             log.warning("群组 %s 的入群验证禁言未全部解除", chat_id)
             return False

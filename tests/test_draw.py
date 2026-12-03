@@ -9,9 +9,12 @@ could not be filled shrank in silence.
 
 from __future__ import annotations
 
-import pytest
+import hashlib
 
-from bot.db.models import GiveawayStatus
+import pytest
+from sqlalchemy import insert
+
+from bot.db.models import Blacklist, GiveawayStatus, Participant
 from bot.db.prize_repo import CLAIM_EXPIRED, CLAIM_OK
 from bot.db.repo import (
     add_participant,
@@ -38,6 +41,23 @@ async def _status(sessionmaker, gid):
     async with sessionmaker() as session:
         gw = await get_giveaway(session, gid)
         return gw.status
+
+
+async def test_draw_pool_digest_across_batches_keeps_verified_ids_in_historical_order(
+    sessionmaker, new_giveaway,
+):
+    gid = await new_giveaway()
+    verified = list(range(1001, 2101))
+    blocked = set(verified[:512]) | {verified[-1]}
+    async with sessionmaker.begin() as session:
+        await session.execute(insert(Participant), [
+            {"giveaway_id": gid, "user_id": uid, "verified": uid != 1000}
+            for uid in range(2100, 999, -1)
+        ])
+        await session.execute(insert(Blacklist), [{"user_id": uid} for uid in blocked])
+        eligible, digest = await gw_service._draw_pool(session, gid)
+    assert eligible == [uid for uid in verified if uid not in blocked]
+    assert digest == hashlib.sha256(",".join(map(str, verified)).encode()).hexdigest()
 
 
 @pytest.mark.parametrize("draw_mode", ["time", "either"])

@@ -6,30 +6,31 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from aiogram import Bot
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.db.base import get_sessionmaker
 from bot.db.models import (
+    Blacklist,
     Giveaway,
     GiveawayCreationRequest,
     GiveawayPost,
     GiveawayStatus,
+    Participant,
     RerollRequest,
+    WinnerLog,
 )
 from bot.db.prize_repo import add_codes as store_codes
 from bot.db.prize_repo import claimed_user_ids, has_claim, stock_by_tier
 from bot.db.repo import (
     GiveawayView,
     TierShortfall,
-    blacklist_ids,
     claim_giveaway,
     count_participants,
     create_giveaway,
     current_winner_ids,
     get_giveaway,
     invalidate_undrawn_winners,
-    list_participants,
-    list_winners,
     log_winners,
     replace_tier_winners,
     set_giveaway_message,
@@ -164,43 +165,49 @@ class RerollError(RuntimeError):
     """Why a reroll was refused.  The handler turns this into user text."""
 
 
-def _pool_digest(participants) -> str:
-    """Fingerprint of the eligible pool, so the draw can be replayed later.
-
-    Sorted by user_id, so the digest does not depend on join order.
-    """
-    ids = ",".join(str(p.user_id) for p in sorted(participants, key=lambda p: p.user_id))
-    return hashlib.sha256(ids.encode()).hexdigest()
+async def _draw_pool(session: AsyncSession, giveaway_id: int) -> tuple[list[int], str]:
+    """Keep only eligible IDs in memory; the published digest covers all verified IDs."""
+    query = (
+        select(Participant.user_id, Blacklist.user_id)
+        .outerjoin(Blacklist, Blacklist.user_id == Participant.user_id)
+        .where(Participant.giveaway_id == giveaway_id, Participant.verified.is_(True))
+        .order_by(Participant.user_id)
+        .execution_options(yield_per=512)
+    )
+    eligible = []
+    digest = hashlib.sha256()
+    rows = await session.stream(query)
+    try:
+        first_batch = True
+        async for batch in rows.partitions(512):
+            if not first_batch:
+                digest.update(b",")
+            first_batch = False
+            digest.update(",".join(str(uid) for uid, _ in batch).encode("ascii"))
+            eligible.extend(uid for uid, banned in batch if banned is None)
+    finally:
+        await rows.close()
+    return eligible, digest.hexdigest()
 
 
 def _pick_tier(
-    participants,
+    eligible: list[int],
     tier_name: str,
     count: int,
     already: set[int],
-    banned: set[int],
     *,
     seed: str | None = None,
     salt_suffix: str = "",
-) -> tuple[list, TierShortfall | None]:
-    """Draw ``count`` winners, honouring both exclusion sets.
-
-    ``already`` = winners from other tiers of this giveaway; ``banned`` =
-    accounts blacklisted after they entered.  Both were ignored before, so
-    one person could collect every tier and a banned user could still win.
-
-    A tier that cannot be filled in full returns a :class:`TierShortfall`
-    instead of quietly handing out fewer prizes (P1-5).
-    """
-    pool = [p for p in participants if p.user_id not in already and p.user_id not in banned]
+) -> tuple[list[int], TierShortfall | None]:
+    """Draw from ordered eligible IDs, excluding people who have already won."""
+    pool = [uid for uid in eligible if uid not in already] if already else eligible
     if seed:
         # Deterministic by construction: the same seed, tier and pool always
         # produce the same winners, which is what makes the public commit
         # meaningful.  Falling back to SystemRandom is only for giveaways
         # created before commit-reveal existed.
-        ordered = sorted(pool, key=lambda p: p.user_id)
-        indices = draw_indices(f"{seed}|{tier_name}{salt_suffix}", len(ordered), count)
-        picked = [ordered[i] for i in indices]
+        indices = draw_indices(f"{seed}|{tier_name}{salt_suffix}", len(pool), count)
+        picked = [pool[i] for i in indices]
     else:
         picked = sample_winners(pool, count)
     if len(picked) < count:
@@ -250,7 +257,7 @@ async def _reroll_tier(
         if await has_claim(session, giveaway_id=giveaway_id, tier_name=tier_name):
             raise RerollError("claimed")
 
-        participants = await list_participants(session, giveaway_id, verified_only=True)
+        eligible, digest = await _draw_pool(session, giveaway_id)
         if request_key is not None:
             session.add(RerollRequest(request_key=request_key, giveaway_id=giveaway_id))
 
@@ -258,18 +265,17 @@ async def _reroll_tier(
         # rerolled (its rows are about to be superseded).
         winners_elsewhere = await current_winner_ids(session, giveaway_id)
         winners_elsewhere.update(await claimed_user_ids(session, giveaway_id))
-        banned = await blacklist_ids(session, [p.user_id for p in participants])
         # Preserve the historical salt derived from the previous winner count.
         # The announcement publishes its identifier for deterministic replay.
-        prior = await list_winners(session, giveaway_id, include_replaced=True)
-        replay_id = sum(1 for w in prior if w.tier_name == tier_name) + 1
-        digest = _pool_digest(participants)
+        prior_count = await session.scalar(select(func.count(WinnerLog.id)).where(
+            WinnerLog.giveaway_id == giveaway_id, WinnerLog.tier_name == tier_name,
+        ))
+        replay_id = prior_count + 1
         picked, shortfall = _pick_tier(
-            participants,
+            eligible,
             tier_name,
             count,
             winners_elsewhere,
-            banned,
             seed=gw.draw_seed,
             salt_suffix=f"|r{replay_id}",
         )
@@ -282,7 +288,7 @@ async def _reroll_tier(
             if stock is None or stock.remaining < len(picked):
                 raise RerollError("insufficient_stock")
         await replace_tier_winners(session, giveaway_id, tier_name)
-        picks = [(p.user_id, tier_name) for p in picked]
+        picks = [(uid, tier_name) for uid in picked]
         await log_winners(session, giveaway_id, picks)
         view = GiveawayView.of(gw)
         await queue_announcement(
@@ -306,8 +312,7 @@ async def _draw_locked(session: AsyncSession, gw: Giveaway) -> DrawResult:
     """调用方已取得抽奖写锁；开奖状态、名单和最后一次报名一起提交。"""
     await invalidate_undrawn_winners(session, gw.id)
     gw.status = GiveawayStatus.finished
-    participants = await list_participants(session, gw.id, verified_only=True)
-    banned = await blacklist_ids(session, [p.user_id for p in participants])
+    eligible, digest = await _draw_pool(session, gw.id)
     picks: list[tuple[int, str]] = []
     already_awarded = await claimed_user_ids(session, gw.id)
     shortfalls: list[TierShortfall] = []
@@ -317,16 +322,16 @@ async def _draw_locked(session: AsyncSession, gw: Giveaway) -> DrawResult:
         if count <= 0:
             continue
         picked, shortfall = _pick_tier(
-            participants, name, count, already_awarded, banned, seed=gw.draw_seed
+            eligible, name, count, already_awarded, seed=gw.draw_seed
         )
-        picks.extend((p.user_id, name) for p in picked)
-        already_awarded.update(p.user_id for p in picked)
+        picks.extend((uid, name) for uid in picked)
+        already_awarded.update(picked)
         if shortfall is not None:
             shortfalls.append(shortfall)
-    await close_pool(session, gw.id, {p.user_id for p in participants} - banned)
+    await close_pool(session, gw.id, set(eligible))
     await log_winners(session, gw.id, picks)
     view = GiveawayView.of(gw)
-    await queue_announcement(session, view, len(picks), shortfalls=shortfalls, pool_digest=_pool_digest(participants))
+    await queue_announcement(session, view, len(picks), shortfalls=shortfalls, pool_digest=digest)
     return DrawResult(view, picks)
 
 

@@ -65,6 +65,7 @@ def register_web_routes(app: web.Application) -> None:
         app.router.add_get(
             "/admin/api/giveaways/{id}", admin_endpoint(admin_manage.giveaway_detail)
         )
+        app.router.add_get("/admin/api/giveaways/{id}/winners", admin_endpoint(admin_manage.giveaway_winners))
         app.router.add_post(
             "/admin/api/giveaways/{id}/actions", admin_endpoint(admin_manage.giveaway_action)
         )

@@ -443,7 +443,7 @@ async function openPage(page, id) {
             const data = await api("/join-gates");
             if (version === navigationVersion) renderJoinGates(data.items);
         } else if (page === "detail") {
-            const data = await api("/giveaways/" + id);
+            const data = await api("/giveaways/" + id + "?winners=page");
             if (version === navigationVersion) renderDetail(data);
         } else if (page === "create") {
             renderCreate();
@@ -885,7 +885,7 @@ function renderWinners(giveaway) {
         return section;
     }
     const list = element("ul", undefined, "plain-list");
-    for (const winner of winners) {
+    function appendWinner(winner) {
         const row = element("li", undefined, "winner-row");
         const left = element("div", undefined, "winner-main");
         const nameText = winner.username ? `${winner.user_id} (@${winner.username})` : winner.user_id;
@@ -916,7 +916,18 @@ function renderWinners(giveaway) {
         row.append(left, right);
         list.append(row);
     }
+    winners.forEach(appendWinner);
     section.append(list);
+    let after = giveaway.next_winner_after;
+    if (after) {
+        const more = button("加载更多中奖记录", "secondary", () => withButton(more, "正在加载…", async () => {
+            const page = await api("/giveaways/" + giveaway.id + "/winners?after=" + after);
+            page.winners.forEach(appendWinner);
+            after = page.next_winner_after;
+            if (!after) more.remove();
+        }));
+        section.append(more);
+    }
     if (giveaway.pending_notifications > 0) {
         section.append(
             giveawayAction(
