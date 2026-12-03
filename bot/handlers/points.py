@@ -18,7 +18,7 @@ from bot.handlers.common import answer_notice, is_group_command
 from bot.i18n import t
 from bot.keyboards.delivery import delivery_keyboard
 from bot.service_scope import GROUP_ID, SCOPE_NOTICE
-from bot.services import cards, points, points_ranking
+from bot.services import blackwhite, cards, points, points_ranking
 from bot.services.scheduler import GiveawayScheduler
 from bot.utils.esc import user_mention
 from bot.utils.ids import parse_id
@@ -26,8 +26,8 @@ from bot.utils.ids import parse_id
 log = logging.getLogger(__name__)
 GROUP = F.chat.type.in_({"group", "supergroup"})
 PRIVATE = F.chat.type == "private"
-GAME = re.compile(r"斗牛\s*([1-9][0-9]?)\s*(?:积分|分)?")
-GAME_PREFIX = re.compile(r"^斗牛(?:\s|[0-9]|$)")
+GAME = re.compile(r"(斗牛|黑白)\s*([1-9][0-9]?)\s*(?:积分|分)?")
+GAME_PREFIX = re.compile(r"^(斗牛|黑白)(?=\s|[0-9]|$)")
 KEYCAP_EMOJI = re.compile(r"[0-9#*]\ufe0f?\u20e3")
 _GROUP_REF_RE = re.compile(r"-[1-9][0-9]{0,16}")
 
@@ -386,18 +386,33 @@ def build_points_router():
         finally:
             await cards.publish(cq.bot, tid, scheduler=scheduler)
 
+    @router.callback_query(blackwhite.Choice.filter())
+    async def select_color(cq: CallbackQuery, callback_data: blackwhite.Choice):
+        if not cq.message or cq.message.chat.type not in {"group", "supergroup"} or cq.from_user.is_bot:
+            await cq.answer("请在本桌原消息上选色。", show_alert=True)
+            return
+        try:
+            notice = await blackwhite.choose(
+                cq.message.chat.id, cq.message.message_id, callback_data.table_id,
+                cq.from_user.id, cq.from_user.full_name, callback_data.side,
+            )
+        except points.RuleError as exc:
+            await cq.answer(str(exc), show_alert=True)
+            return
+        await cq.answer(notice, show_alert=True)
+
     @router.message(GROUP, StateFilter(None), F.text, ~F.func(is_group_command))
     async def speech(m: Message, scheduler: GiveawayScheduler):
         if not m.from_user or m.from_user.is_bot or m.sender_chat or m.forward_origin or m.via_bot:
             return
         body = m.text.strip()
-        if GAME_PREFIX.match(body):
+        if command := GAME_PREFIX.match(body):
             scheduler.schedule_group_message_deletion(m.chat.id, m.message_id)
             match = GAME.fullmatch(body)
             if not match:
                 await answer_notice(
                     m,
-                    "发送「斗牛 10」开桌，每人可押 1～20 整数积分。",
+                    f"发送「{command[1]} 2」开桌，每人可押 1～20 整数积分。",
                     scheduler,
                     reply=True,
                 )
@@ -406,8 +421,8 @@ def build_points_router():
                 tid = await cards.open_table(
                     m.chat.id,
                     m.message_id,
-                    cards.BULL_KIND,
-                    int(match[1]),
+                    cards.BULL_KIND if match[1] == "斗牛" else blackwhite.KIND,
+                    int(match[2]),
                     m.from_user.id,
                     m.from_user.full_name,
                 )

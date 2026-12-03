@@ -125,8 +125,8 @@ class GiveawayScheduler:
     async def restore_from_db(self, *, background: bool = False) -> None:
         from bot.services.cards import settle_due
 
-        # Refund old tables exactly once before admitting new updates. Retrying
-        # the slower Telegram recovery below must never cancel a newly opened table.
+        # Resolve interrupted tables before admitting updates. Published black/white
+        # rounds keep their deadline. Telegram retries below never restart a table.
         await settle_due(restart=True)
         async with get_sessionmaker()() as session:
             running = await list_running_giveaways(session)

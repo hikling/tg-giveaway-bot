@@ -429,6 +429,8 @@ class CardTable(Base):
     active: Mapped[int | None] = mapped_column(Integer, unique=True)
     chat_id: Mapped[int] = mapped_column(BigInteger)
     command_id: Mapped[int] = mapped_column(BigInteger)
+    host_id: Mapped[int | None] = mapped_column(BigInteger)
+    host_name: Mapped[str | None] = mapped_column(String(40))
     message_id: Mapped[int | None] = mapped_column(BigInteger)
     photo_post: Mapped[bool] = mapped_column(Boolean, default=False)
     kind: Mapped[str] = mapped_column(String(8))

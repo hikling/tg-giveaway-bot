@@ -61,6 +61,8 @@ _LIGHTWEIGHT_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("poetry_attempts", "sent_at", "DATETIME"),
     ("prize_codes", "withdrawn_at", "DATETIME"),
     ("card_tables", "photo_post", "BOOLEAN NOT NULL DEFAULT 0"),
+    ("card_tables", "host_id", "BIGINT"),
+    ("card_tables", "host_name", "VARCHAR(40)"),
     ("giveaway_posts", "pin_pending", "BOOLEAN NOT NULL DEFAULT 0"),
     ("giveaway_channel_posts", "unpin_pending", "BOOLEAN NOT NULL DEFAULT 0"),
     ("points_groups", "enabled_at", "DATETIME"),
