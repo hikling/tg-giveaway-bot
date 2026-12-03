@@ -22,7 +22,7 @@ from pydantic import Field
 from sqlalchemy import select, update
 
 from bot.db.base import get_sessionmaker
-from bot.db.models import PointsRedPacket
+from bot.db.models import Blacklist, PointsRedPacket, PointsWallet
 from bot.db.repo import is_blacklisted
 from bot.services import points
 from bot.utils.esc import esc, user_mention
@@ -114,8 +114,7 @@ async def cancel_unpublished(packet_id: int) -> None:
             await _close(session, packet, "failed")
 
 
-async def _active(session, packet_id: int, chat_id: int, message_id: int) -> PointsRedPacket:
-    packet = await session.get(PointsRedPacket, packet_id)
+def _active(packet: PointsRedPacket | None, chat_id: int, message_id: int) -> PointsRedPacket:
     if packet is None or packet.chat_id != chat_id or packet.message_id != message_id:
         raise points.RuleError("请在红包原消息上操作。")
     if packet.closed is not None or packet.expires_at <= datetime.now(UTC):
@@ -123,25 +122,47 @@ async def _active(session, packet_id: int, chat_id: int, message_id: int) -> Poi
     return packet
 
 
-async def grab(packet_id: int, chat_id: int, message_id: int, slot: int, user_id: int, name: str) -> int:
+async def _claimable_slot(
+    session, packet_id: int, chat_id: int, message_id: int, slot: int, user_id: int,
+) -> tuple[PointsRedPacket, int]:
     if not 0 <= slot < SLOTS:
         raise points.RuleError("无效的红包位置。")
+    # All three lookups use primary keys and observe the same SQLite snapshot.
+    blocked = select(Blacklist.user_id).where(Blacklist.user_id == user_id).exists()
+    units = select(PointsWallet.units).where(PointsWallet.user_id == user_id).scalar_subquery()
+    row = (await session.execute(
+        select(PointsRedPacket, blocked, units).where(PointsRedPacket.id == packet_id)
+    )).one_or_none()
+    packet, blacklisted, balance = row if row is not None else (None, False, 0)
+    packet = _active(packet, chat_id, message_id)
+    if user_id == packet.sender_id or blacklisted:
+        raise points.RuleError("你不能领取这个红包。")
+    if any(claim["user_id"] == user_id for claim in packet.claims):
+        raise points.RuleError("你已抢过这个红包。")
+    if any(claim["slot"] == slot for claim in packet.claims):
+        raise points.RuleError("这个红包格已被抢走。")
+    available = balance or 0
+    if 0 in packet.amounts and available < 1:
+        raise points.RuleError("抢含雷红包至少需要 0.1 积分。")
+    return packet, available
+
+
+async def check_click(packet_id: int, chat_id: int, message_id: int, slot: int, user_id: int) -> None:
+    """Reject stale buttons before a network call. The write transaction checks again."""
+    async with get_sessionmaker()() as session:
+        if slot == STOP:
+            _active(await session.get(PointsRedPacket, packet_id), chat_id, message_id)
+        else:
+            await _claimable_slot(session, packet_id, chat_id, message_id, slot, user_id)
+
+
+async def grab(packet_id: int, chat_id: int, message_id: int, slot: int, user_id: int, name: str) -> int:
     async with points.write() as session:
-        packet = await _active(session, packet_id, chat_id, message_id)
-        if user_id == packet.sender_id or await is_blacklisted(session, user_id):
-            raise points.RuleError("你不能领取这个红包。")
-        if any(claim["user_id"] == user_id for claim in packet.claims):
-            raise points.RuleError("你已抢过这个红包。")
-        if any(claim["slot"] == slot for claim in packet.claims):
-            raise points.RuleError("这个红包格已被抢走。")
+        packet, available = await _claimable_slot(session, packet_id, chat_id, message_id, slot, user_id)
         amount = packet.amounts[slot]
-        if 0 in packet.amounts:
-            available = await points.balance(session, user_id)
-            if available < 1:
-                raise points.RuleError("抢含雷红包至少需要 0.1 积分。")
-            if amount == 0:
-                limit = min(available, _mine_limit(sum(packet.amounts)))
-                amount = -(1 + secrets.randbelow(limit))
+        if amount == 0:
+            limit = min(available, _mine_limit(sum(packet.amounts)))
+            amount = -(1 + secrets.randbelow(limit))
         reason = "红包踩雷回收" if amount < 0 else "抢红包"
         await points.change(session, user_id, amount, f"red-packet:{packet_id}:grab:{slot}", reason)
         packet.claims = [*packet.claims, {"slot": slot, "user_id": user_id, "name": name[:48], "units": amount}]
@@ -155,7 +176,7 @@ async def grab(packet_id: int, chat_id: int, message_id: int, slot: int, user_id
 
 async def stop_packet(packet_id: int, chat_id: int, message_id: int) -> None:
     async with points.write() as session:
-        packet = await _active(session, packet_id, chat_id, message_id)
+        packet = _active(await session.get(PointsRedPacket, packet_id), chat_id, message_id)
         await _close(session, packet, "stopped")
 
 
@@ -246,9 +267,13 @@ async def refresh(bot: Bot, packet_id: int) -> None:
             wait = max(10, exc.retry_after) if isinstance(exc, TelegramRetryAfter) else 30
             retry_after = datetime.now(UTC) + timedelta(seconds=wait)
         async with get_sessionmaker().begin() as session:
-            await session.execute(update(PointsRedPacket).where(
-                PointsRedPacket.id == packet_id, PointsRedPacket.revision == packet.revision,
-            ).values(refresh_after=retry_after))
+            stmt = update(PointsRedPacket).where(PointsRedPacket.id == packet_id)
+            if retry_after is not None:
+                # Flood control also covers claims that arrived during the edit.
+                stmt = stmt.where(PointsRedPacket.refresh_after < retry_after)
+            else:
+                stmt = stmt.where(PointsRedPacket.revision == packet.revision)
+            await session.execute(stmt.values(refresh_after=retry_after))
 
 
 async def sweep(bot: Bot) -> None:

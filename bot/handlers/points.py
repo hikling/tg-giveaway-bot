@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from contextlib import suppress
@@ -23,6 +24,7 @@ from bot.db.base import get_sessionmaker
 from bot.db.models import Giveaway, GiveawayStatus, GroupSpeech, PointsGroup, PointsStockRelease
 from bot.filters.admin import IsAdmin
 from bot.handlers.common import answer_notice, is_group_command
+from bot.handlers.wallet_queries import WalletQueries
 from bot.i18n import t
 from bot.keyboards.delivery import delivery_keyboard
 from bot.service_scope import GROUP_ID, SCOPE_NOTICE
@@ -100,7 +102,15 @@ async def _notify_transfer(
     ))
 
 
-async def shop(message, uid):
+async def shop(message, uid, queries: WalletQueries | None = None):
+    offer = t("delivery.redeem_price") + "\n" + t("delivery.terms")
+    if queries is not None and queries.admit(uid)[0]:
+        # The confirmation transaction checks today's quota, funds and stock.
+        # A recent wallet query needn't block the purchase or read the balance again.
+        if queries.offer_checkout(uid):
+            async with asyncio.timeout(5):
+                await message.answer(offer, reply_markup=delivery_keyboard(uid))
+        return
     async with get_sessionmaker()() as s:
         available = await s.scalar(
             select(func.count()).select_from(points.available_shop().subquery())
@@ -111,17 +121,19 @@ async def shop(message, uid):
         f"🎁 咕咕嘎嘎账户 · 20 积分/个\n可用积分：{points.fmt(balance)} 分\n"
         f"剩余库存：{available} 个　今日可兑：{remaining} 个"
     )
-    if available and remaining > 0 and balance >= points.PRICE:
-        await message.answer(
-            info + "\n\n" + t("delivery.redeem_price") + "\n" + t("delivery.terms"),
-            reply_markup=delivery_keyboard(uid),
-        )
-    else:
-        await message.answer(info)
+    can_buy = available and remaining > 0 and balance >= points.PRICE
+    async with asyncio.timeout(5):
+        if can_buy:
+            await message.answer(info + "\n\n" + offer, reply_markup=delivery_keyboard(uid))
+            if queries is not None:
+                queries.offer_checkout(uid)
+        else:
+            await message.answer(info)
 
 
 def build_points_router():
     router = Router(name="points")
+    queries = WalletQueries()
 
     @router.message(Command("pointsgroup"), IsAdmin())
     async def group_config(
@@ -393,7 +405,7 @@ def build_points_router():
 
     @router.message(PRIVATE, Command("redeem"))
     async def redeem_menu(m: Message):
-        await shop(m, m.from_user.id)
+        await shop(m, m.from_user.id, queries)
 
     @router.message(Command("points"))
     @router.message(GROUP | PRIVATE, StateFilter(None), F.text.strip() == "积分", ~F.forward_origin, ~F.via_bot)
@@ -403,12 +415,17 @@ def build_points_router():
         private = m.chat.type == "private"
         if not private and command is None:
             scheduler.schedule_group_message_deletion(m.chat.id, m.message_id)
+        wait, remind = queries.admit(m.from_user.id, private_message=private)
+        if wait:
+            if remind:
+                await m.bot(m.reply(f"请在 {wait} 秒后再查询积分。"), request_timeout=5)
+            return
+        if not private:
+            await queries.reply_in_group(m, scheduler)
+            return
         async with get_sessionmaker()() as s:
-            response = await points.wallet_text(s, m.from_user.id, private)
-        if private:
-            await m.reply(response, reply_markup=points_menu())
-        else:
-            await answer_notice(m, response, scheduler, reply=True)
+            response = await points.wallet_text(s, m.from_user.id, True)
+        await m.bot(m.reply(response, reply_markup=points_menu()), request_timeout=5)
 
     @router.callback_query(F.data.in_({"pts:wallet", "pts:shop", "pts:buy"}))
     async def menu(cq: CallbackQuery):
@@ -429,11 +446,19 @@ def build_points_router():
                     await cq.answer("请在私聊发送 /redeem 打开新的兑换提示。", show_alert=True)
                     return
         elif cq.data == "pts:shop":
-            await shop(cq.message, uid)
+            await shop(cq.message, uid, queries)
         else:
+            wait, _ = queries.admit(uid)
+            if wait:
+                with suppress(TelegramAPIError, TimeoutError):
+                    await cq.bot.answer_callback_query(cq.id, text=f"请在 {wait} 秒后再查询积分。", request_timeout=4)
+                return
+            with suppress(TelegramAPIError, TimeoutError):
+                await cq.bot.answer_callback_query(cq.id, request_timeout=4)
             async with get_sessionmaker()() as s:
                 response = await points.wallet_text(s, uid, True)
-            await cq.message.answer(response, reply_markup=points_menu())
+            await cq.bot.send_message(uid, response, reply_markup=points_menu(), request_timeout=5)
+            return
         await cq.answer()
 
     @router.message(GROUP, F.text.strip() == "积分排行榜", ~F.forward_origin, ~F.via_bot)
@@ -525,7 +550,7 @@ def build_points_router():
                 return
             await cards.publish(m.bot, tid, scheduler=scheduler)
         elif body == "签到":
-            outcome = await points.check_in(m.chat.id, m.from_user.id, m.date)
+            outcome = await points.check_in(m.chat.id, m.from_user.id, m.date, include_repeat_balance=False)
             if outcome is None:
                 return
             scheduler.schedule_group_message_deletion(m.chat.id, m.message_id)
@@ -537,7 +562,7 @@ def build_points_router():
                     "为避免机器人集体签到，已调整每日签到积分。"
                 )
             else:
-                notice = f"今天已经签到过了，今日积分已领取。当前可用积分：{points.fmt(total_units)} 分。"
+                notice = "今天已经签到过了，今日积分已领取。"
             await answer_notice(m, notice, scheduler, reply=True)
         elif any(c.isalnum() for c in KEYCAP_EMOJI.sub("", body)):
             await points.record_speech(m.chat.id, m.from_user.id, m.date)

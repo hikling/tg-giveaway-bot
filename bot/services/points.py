@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import secrets
 from collections import OrderedDict
@@ -72,9 +73,17 @@ def day_start(now: datetime) -> datetime:
     return now.astimezone(BEIJING).replace(hour=0, minute=0, second=0, microsecond=0)
 
 
+@lru_cache(maxsize=1)
+def _writer_lock(sessionmaker) -> asyncio.Lock:
+    return asyncio.Lock()
+
+
 @asynccontextmanager
 async def write():
-    async with get_sessionmaker()() as session:
+    # Wait for the single SQLite writer before occupying a pooled connection.
+    # BEGIN IMMEDIATE still serializes us with writers outside this helper.
+    sm = get_sessionmaker()
+    async with _writer_lock(sm), sm() as session:
         await session.execute(text("BEGIN IMMEDIATE"))
         yield session
         await session.commit()
@@ -283,8 +292,8 @@ async def record_speech(chat: int, uid: int, when: datetime) -> None:
         if group.enabled_at is not None and when < group.enabled_at:
             return
         row = await s.get(GroupSpeech, key)
-        if row is not None and row.last_spoke_at >= when - SPEECH_RECORD_COOLDOWN:
-            _remember_speech(cache, key, max(when, row.last_spoke_at))
+        if row is not None and row.last_spoke_at > when - SPEECH_RECORD_COOLDOWN:
+            _remember_speech(cache, key, row.last_spoke_at)
             return
     async with write() as s:
         group = await s.get(PointsGroup, chat)
@@ -296,7 +305,9 @@ async def record_speech(chat: int, uid: int, when: datetime) -> None:
     _remember_speech(cache, key, when)
 
 
-async def check_in(chat: int, uid: int, when: datetime) -> tuple[bool, int] | None:
+async def check_in(
+    chat: int, uid: int, when: datetime, *, include_repeat_balance: bool = True,
+) -> tuple[bool, int | None] | None:
     """在已开启积分的群内响应「签到」：每天每人在所有群限领一次。"""
     when = _as_utc(when)
     key = speech_key(uid, when)
@@ -305,6 +316,13 @@ async def check_in(chat: int, uid: int, when: datetime) -> tuple[bool, int] | No
         group = await s.get(PointsGroup, chat)
         if not group or await is_blacklisted(s, uid):
             return None
+        if group.enabled_at is not None and when < group.enabled_at:
+            return None
+        last_spoke = _recorded_speech(sm).get((chat, uid))
+        if last_spoke and when - SPEECH_RECORD_COOLDOWN < last_spoke <= when:
+            if await s.get(PointsEntry, key) is not None:
+                total = await balance(s, uid) if include_repeat_balance else None
+                return False, total
     async with write() as s:
         group = await s.get(PointsGroup, chat)
         if not group or await is_blacklisted(s, uid):
@@ -313,7 +331,7 @@ async def check_in(chat: int, uid: int, when: datetime) -> tuple[bool, int] | No
             return None
         await _upsert_group_speech(s, chat, uid, when)
         added = await change(s, uid, CHECKIN_REWARD_UNITS, key, "每日签到")
-        total = await balance(s, uid)
+        total = await balance(s, uid) if added or include_repeat_balance else None
     _remember_speech(_recorded_speech(sm), (chat, uid), when)
     return added, total
 
@@ -382,16 +400,28 @@ async def eligible_count(s):
     )
 
 
+async def wallet_summaries(s, user_ids: list[int]) -> dict[int, str]:
+    rows = await s.execute(
+        select(PointsWallet.user_id, PointsWallet.units, CardTable.stake, CardTable.players)
+        .select_from(PointsWallet).outerjoin(CardTable, CardTable.active == 1)
+        .where(PointsWallet.user_id.in_(user_ids))
+    )
+    summaries = dict.fromkeys(user_ids, "💰 当前可用积分：0 分")
+    for uid, units, stake, players in rows:
+        summary = f"💰 当前可用积分：{fmt(units)} 分"
+        if players and any(player[0] == uid for player in players):
+            summary += f"\n🎮 本局已锁定 {fmt(stake)} 分"
+        summaries[uid] = summary
+    return summaries
+
+
 async def wallet_text(s, uid, private):
-    rows = [f"💰 当前可用积分：{fmt(await balance(s, uid))} 分"]
-    table = await s.scalar(select(CardTable).where(CardTable.active == 1))
-    if table and any(p[0] == uid for p in table.players):
-        rows.append(f"🎮 本局已锁定 {fmt(table.stake)} 分")
+    rows = [(await wallet_summaries(s, [uid]))[uid]]
     if private:
         credited = await s.get(PointsEntry, speech_key(uid, datetime.now(UTC)))
         rows.append("今日签到：" + ("已签到" if credited else "未签到"))
-        entries = await s.scalars(
-            select(PointsEntry)
+        entries = await s.execute(
+            select(PointsEntry.reason, PointsEntry.units)
             .where(PointsEntry.user_id == uid)
             .order_by(PointsEntry.created_at.desc())
             .limit(10)
@@ -457,12 +487,14 @@ def available(gid):
 
 
 async def daily_used(s, uid, now):
+    start = day_start(now)
     return await s.scalar(
         select(func.count())
         .select_from(ShopAccount)
         .where(
             ShopAccount.user_id == uid,
-            ShopAccount.claimed_at >= day_start(now),
+            ShopAccount.claimed_at >= start,
+            ShopAccount.claimed_at < start + timedelta(days=1),
         )
     )
 

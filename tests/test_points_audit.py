@@ -8,8 +8,52 @@ import pytest
 from sqlalchemy import event, select
 
 from bot.db.base import get_engine, init_db
-from bot.db.models import PointsAccount, PointsEntry, PointsGroup, PrizeCode, ShopAccount
+from bot.db.models import GroupSpeech, PointsAccount, PointsEntry, PointsGroup, PrizeCode, ShopAccount
 from bot.services import points
+
+
+async def test_reloaded_speech_cache_uses_the_persisted_timestamp(sessionmaker):
+    when = datetime.now(UTC)
+    async with sessionmaker.begin() as session:
+        session.add(PointsGroup(chat_id=-1))
+        session.add(GroupSpeech(chat_id=-1, user_id=100, last_spoke_at=when))
+    await points.record_speech(-1, 100, when + timedelta(minutes=29))
+    await points.record_speech(-1, 100, when + timedelta(minutes=30))
+    async with sessionmaker() as session:
+        assert (await session.get(GroupSpeech, (-1, 100))).last_spoke_at == when + timedelta(minutes=30)
+
+
+async def test_redemption_quota_counts_only_the_requested_beijing_day(sessionmaker):
+    start = datetime(2026, 10, 3, 16, tzinfo=UTC)
+    times = (start - timedelta(seconds=1), start, start + timedelta(hours=23), start + timedelta(days=1))
+    async with sessionmaker.begin() as session:
+        session.add_all([ShopAccount(code=str(i), user_id=100, claimed_at=timestamp) for i, timestamp in enumerate(times)])
+    async with sessionmaker() as session:
+        assert await points.daily_used(session, 100, start + timedelta(hours=1)) == 2
+
+
+async def test_upgrade_keeps_outstanding_gate_and_indexes_wallet_history(sessionmaker):
+    from bot.db.base import _apply_lightweight_migrations
+
+    async with get_engine().begin() as conn:
+        await conn.exec_driver_sql("DROP INDEX ix_points_entries_history")
+        await conn.exec_driver_sql("DROP TABLE join_gate_restrictions")
+        await conn.exec_driver_sql(
+            "CREATE TABLE join_gate_restrictions (chat_id BIGINT, user_id BIGINT, until_timestamp BIGINT, "
+            "expires_at DATETIME, prompt_message_id BIGINT, join_message_id BIGINT, PRIMARY KEY (chat_id, user_id))"
+        )
+        await conn.exec_driver_sql("INSERT INTO join_gate_restrictions VALUES (-1, 72, 12345, NULL, 11, 12)")
+        for _ in range(2):
+            await _apply_lightweight_migrations(conn)
+        saved = (await conn.exec_driver_sql(
+            "SELECT until_timestamp, prompt_message_id, join_message_id, retry_at FROM join_gate_restrictions"
+        )).one()
+        assert tuple(saved) == (12345, 11, 12, None)
+        plan = await conn.exec_driver_sql(
+            "EXPLAIN QUERY PLAN SELECT units, reason FROM points_entries WHERE user_id = 72 "
+            "ORDER BY created_at DESC LIMIT 10"
+        )
+        assert any("ix_points_entries_history" in row[-1] for row in plan)
 
 
 async def test_only_committed_speech_record_skips_later_database_access(sessionmaker, monkeypatch):

@@ -24,7 +24,7 @@ from bot.services.channels import (
     requirement_buttons,
     unlinked_requirement_notice,
 )
-from bot.services.join_gate import gate_access, get_rule
+from bot.services.join_gate import gate_access, get_rule, member_is_blacklisted, member_lock
 from bot.services.join_members import (
     VERIFY_WINDOW,
     attach_join_message,
@@ -32,7 +32,6 @@ from bot.services.join_members import (
     consume_join_message,
     expire_unverified_member,
     get_restriction,
-    member_lock,
     remember_join_message,
     restrict_joined_member,
     set_prompt_message,
@@ -96,6 +95,9 @@ def build_join_members_router() -> Router:
             async with member_lock(chat_id, user.id), gate_access(chat_id).approval():
                 rule = await get_rule(chat_id)
                 if rule is None or not rule.channels:
+                    return
+                if await member_is_blacklisted(user.id):
+                    await bot.ban_chat_member(chat_id, user.id, request_timeout=4)
                     return
                 mention = user_mention(user.id, user.full_name)
                 missing = await _missing(bot, user.id, rule.channels)
@@ -182,6 +184,9 @@ def build_join_members_router() -> Router:
                 if record is None or record.until_timestamp != callback_data.until_timestamp:
                     await query.answer("这条验证已失效。", show_alert=True)
                     return
+                if await member_is_blacklisted(uid):
+                    await query.answer("无法通过这次入群验证，请联系群管理员。", show_alert=True)
+                    return
                 if record.expires_at is not None and record.expires_at <= datetime.now(UTC):
                     expired = True
                 else:
@@ -212,7 +217,7 @@ def build_join_members_router() -> Router:
         if expired:
             with suppress(TelegramAPIError, TimeoutError):
                 await query.answer("验证已超时（超过 60 秒），将被移出群组。", show_alert=True)
-            await expire_unverified_member(bot, chat_id, uid, force=True, scheduler=scheduler)
+            await expire_unverified_member(bot, chat_id, uid, scheduler=scheduler)
             return
 
         if lifted is None:

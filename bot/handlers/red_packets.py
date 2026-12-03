@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import re
 from contextlib import suppress
+from math import ceil
+from time import monotonic
 
 from aiogram import F, Router
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 from aiogram.types import CallbackQuery, Message
 
 from bot.handlers.common import answer_notice
@@ -17,6 +19,10 @@ _GROUPS = {"group", "supergroup"}
 
 def build_red_packet_router() -> Router:
     router = Router(name="red_packets")
+    # Only membership checks in progress hold these keys. No ledger or Telegram
+    # state is cached; a failed check immediately releases the user and slot.
+    pending: set[tuple[int, int, int, str, int]] = set()
+    membership_retry_at = 0.0
 
     @router.message(F.chat.type.in_(_GROUPS), F.text.strip().regexp(r"^红包(?:\s|$)"), ~F.forward_origin, ~F.via_bot)
     async def on_open(message: Message, scheduler: GiveawayScheduler | None = None) -> None:
@@ -54,45 +60,59 @@ def build_red_packet_router() -> Router:
 
     @router.callback_query(RedPacketButton.filter())
     async def on_click(query: CallbackQuery, callback_data: RedPacketButton) -> None:
+        nonlocal membership_retry_at
         message = query.message
         if (
             not isinstance(message, Message) or message.chat.type not in _GROUPS
             or message.from_user is None or message.from_user.id != query.bot.id
-            or query.from_user.is_bot
+            or message.forward_origin or query.from_user.is_bot
         ):
             await query.answer("请在群内原红包消息上操作。", show_alert=True)
             return
 
         chat_id, message_id, packet_id = message.chat.id, message.message_id, callback_data.packet_id
         user = query.from_user
-        try:
-            member = await query.bot.get_chat_member(chat_id, user.id, request_timeout=4)
-        except (TelegramAPIError, TimeoutError):
-            await query.answer("暂时无法核对群成员身份，请重试。", show_alert=True)
-            return
-        admin = member.status in {"administrator", "creator"}
-        if not (admin or member.status == "member" or (member.status == "restricted" and member.is_member)):
-            await query.answer("只有本群成员可以抢红包。", show_alert=True)
+        keys = {(chat_id, message_id, packet_id, "user", user.id)}
+        if callback_data.slot != red_packets.STOP:
+            keys.add((chat_id, message_id, packet_id, "slot", callback_data.slot))
+        if pending.intersection(keys):
+            with suppress(TelegramAPIError, TimeoutError):
+                await query.bot.answer_callback_query(query.id, text="正在处理领取请求，请稍后再试。", request_timeout=4)
             return
 
+        pending.update(keys)
         try:
+            wait = ceil(membership_retry_at - monotonic())
+            if wait > 0:
+                raise points.RuleError(f"群成员查询暂时限流，请在 {wait} 秒后重试。")
+            await red_packets.check_click(packet_id, chat_id, message_id, callback_data.slot, user.id)
+            try:
+                member = await query.bot.get_chat_member(chat_id, user.id, request_timeout=4)
+            except TelegramRetryAfter as exc:
+                wait = max(1, exc.retry_after)
+                membership_retry_at = max(membership_retry_at, monotonic() + wait)
+                raise points.RuleError(f"群成员查询暂时限流，请在 {wait} 秒后重试。") from exc
+            except (TelegramAPIError, TimeoutError) as exc:
+                raise points.RuleError("暂时无法核对群成员身份，请重试。") from exc
+            admin = member.status in {"administrator", "creator"}
             if callback_data.slot == red_packets.STOP:
                 if not admin:
-                    await query.answer("只有本群管理员可以终止红包。", show_alert=True)
-                    return
+                    raise points.RuleError("只有本群管理员可以终止红包。")
                 await red_packets.stop_packet(packet_id, chat_id, message_id)
                 notice = "红包已终止，剩余积分已退回。"
             else:
+                if not (admin or member.status == "member" or (member.status == "restricted" and member.is_member)):
+                    raise points.RuleError("只有本群成员可以抢红包。")
                 amount = await red_packets.grab(packet_id, chat_id, message_id, callback_data.slot, user.id, user.full_name)
                 if amount < 0:
                     notice = f"💥 踩雷了！系统已回收 {points.fmt(-amount)} 积分。"
                 else:
                     notice = f"🧧 抢到 {points.fmt(amount)} 积分！"
         except points.RuleError as exc:
-            await query.answer(str(exc), show_alert=True)
-            return
+            notice = str(exc)
+        finally:
+            pending.difference_update(keys)
         with suppress(TelegramAPIError, TimeoutError):
-            await query.answer(notice, show_alert=True)
-        await red_packets.refresh(query.bot, packet_id)
+            await query.bot.answer_callback_query(query.id, text=notice, show_alert=True, request_timeout=4)
 
     return router

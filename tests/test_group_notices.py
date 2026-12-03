@@ -26,6 +26,20 @@ _USER = User(id=1001, is_bot=False, first_name="Alice")
 _GROUP = Chat(id=-1001234, type=ChatType.SUPERGROUP)
 
 
+async def test_concurrent_cleanup_batches_messages_and_persists_failed_batch(sessionmaker):
+    method = DeleteMessage(chat_id=_GROUP.id, message_id=1)
+    bot = SimpleNamespace(delete_message=AsyncMock(), delete_messages=AsyncMock(
+        side_effect=TelegramRetryAfter(method, "Busy", retry_after=45)))
+    scheduler = GiveawayScheduler(bot)
+    await asyncio.gather(*(scheduler._delete_group_message(_GROUP.id, mid) for mid in range(1, 41)))
+    bot.delete_message.assert_not_called()
+    bot.delete_messages.assert_awaited_once_with(chat_id=_GROUP.id, message_ids=list(range(1, 41)))
+    async with sessionmaker() as session:
+        rows = (await session.scalars(select(PendingGroupDeletion))).all()
+        assert {row.message_id for row in rows} == set(range(1, 41))
+        assert len({row.retry_at for row in rows}) == 1
+
+
 async def _feed_message(bot: Bot, scheduler: GiveawayScheduler, chat: Chat, text: str) -> None:
     dispatcher = Dispatcher(scheduler=scheduler)
     dispatcher.include_router(build_router())

@@ -37,6 +37,95 @@ async def fund_players(user_ids, units):
             await points.change(session, uid, units, f"opening:{uid}", "测试")
 
 
+@pytest.mark.parametrize("rate_limited", [False, True])
+async def test_contended_button_shares_neither_network_calls_nor_failed_claims(sessionmaker, monkeypatch, rate_limited):
+    clock = 100.0
+    monkeypatch.setattr("bot.handlers.red_packets.monotonic", lambda: clock)
+    await fund_host()
+    await fund_players([20, 21, 23], 10)
+    async with sessionmaker.begin() as session:
+        await ban_user(session, 23)
+    packet = await red_packets.open_packet(GROUP.id, 1, HOST.id, HOST.full_name, 90)
+    await red_packets.bind_message(packet.id, 20)
+    slot = next(i for i, amount in enumerate(packet.amounts) if amount)
+    started, finish = asyncio.Event(), asyncio.Event()
+    async with Bot("777000:fake-token") as bot:
+        posted = Message(chat=GROUP, date=datetime.now(UTC), message_id=20,
+                         from_user=User(id=bot.id, is_bot=True, first_name="机器人"))
+        checks = 0
+
+        async def telegram(_bot, method, timeout=None):
+            nonlocal checks
+            if isinstance(method, GetChatMember):
+                checks += 1
+                if checks == 1:
+                    started.set()
+                    await finish.wait()
+                    if rate_limited:
+                        raise TelegramRetryAfter(method, "Busy", retry_after=45)
+                    raise TimeoutError
+                return SimpleNamespace(status="member")
+            assert isinstance(method, AnswerCallbackQuery)
+            return True
+
+        bot.session.make_request = telegram
+        dp = Dispatcher()
+        dp.include_router(build_router())
+
+        async def click(uid, number, which):
+            query = CallbackQuery(id=str(number), data=red_packets.RedPacketButton(
+                packet_id=packet.id, slot=which).pack(), chat_instance="test", message=posted,
+                from_user=User(id=uid, first_name=str(uid), is_bot=False))
+            await dp.feed_update(bot, Update(update_id=number, callback_query=query))
+
+        await click(22, 30, slot)
+        await click(23, 31, slot)
+        assert checks == 0
+        first = asyncio.create_task(click(20, 1, slot))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            await asyncio.gather(*(click(21, i, slot) for i in range(2, 22)),
+                                 click(20, 22, (slot + 1) % 9))
+            assert checks == 1
+        finally:
+            finish.set()
+            await first
+        if rate_limited:
+            clock += 44.99
+            await click(21, 26, slot)
+            assert checks == 1
+            clock = 145.0
+        await click(21, 23, slot)
+        await click(20, 24, slot)
+        await click(21, 25, (slot + 1) % 9)
+        assert checks == 2
+        async with sessionmaker() as session:
+            live = await session.get(PointsRedPacket, packet.id)
+            assert [claim["user_id"] for claim in live.claims] == [21]
+            assert await points.balance(session, 21) == 10 + packet.amounts[slot]
+
+
+async def test_red_packet_revisions_respect_flood_wait_during_another_claim(sessionmaker):
+    await fund_host()
+    await fund_players([20, 21], 10)
+    packet = await red_packets.open_packet(GROUP.id, 1, HOST.id, HOST.full_name, 90)
+    await red_packets.bind_message(packet.id, 20)
+    await red_packets.grab(packet.id, GROUP.id, 20, 0, 20, "甲")
+
+    async def edit(**kwargs):
+        await red_packets.grab(packet.id, GROUP.id, 20, 1, 21, "乙")
+        raise TelegramRetryAfter(EditMessageText(text="红包"), "Busy", retry_after=45)
+
+    bot = SimpleNamespace(edit_message_text=AsyncMock(side_effect=edit))
+    now = datetime.now(UTC)
+    await red_packets.sweep(bot)
+    await red_packets.sweep(bot)
+    bot.edit_message_text.assert_awaited_once()
+    async with sessionmaker() as session:
+        current = await session.get(PointsRedPacket, packet.id)
+        assert len(current.claims) == 2 and current.refresh_after >= now + timedelta(seconds=45)
+
+
 async def test_red_packet_concurrent_claims_charge_and_credit_exactly_once(sessionmaker):
     await fund_host()
     await fund_players(range(20, 28), 1)
@@ -171,17 +260,21 @@ async def test_group_text_posts_nine_buttons_and_admin_stop_returns_remaining(se
             refused = calls.await_args.args[1]
             assert isinstance(refused, AnswerCallbackQuery) and "只有本群管理员" in refused.text
             await click(keyboard[0][0], 3)
+            assert isinstance(calls.await_args.args[1], AnswerCallbackQuery)
+            await red_packets.sweep(bot)
             edited = calls.await_args.args[1]
             assert isinstance(edited, EditMessageText) and "余位：8/9" in edited.text
             assert edited.reply_markup.inline_keyboard[0][0].text.startswith("✅")
             await click(keyboard[2][2], 4, mine_player)
-            mine_alert = calls.await_args_list[-2].args[1]
+            mine_alert = calls.await_args.args[1]
             assert isinstance(mine_alert, AnswerCallbackQuery) and "系统已回收 0.6 积分" in mine_alert.text
+            await red_packets.sweep(bot)
             mine_edit = calls.await_args.args[1]
             assert "踩雷人 -0.6 分" in mine_edit.text
             assert mine_edit.reply_markup.inline_keyboard[2][2].text == "💥 9"
             role = "administrator"
             await click(keyboard[3][0], 5)
+            await red_packets.sweep(bot)
             closed = calls.await_args.args[1]
             assert isinstance(closed, EditMessageText) and closed.reply_markup is None
             assert "已终止" in closed.text

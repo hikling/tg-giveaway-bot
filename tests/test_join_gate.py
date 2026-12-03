@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from aiogram import Bot, Dispatcher
-from aiogram.exceptions import TelegramForbiddenError
+from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
 from aiogram.methods import (
     AnswerCallbackQuery,
     ApproveChatJoinRequest,
@@ -55,6 +55,72 @@ async def _add_gate(sessionmaker):
             channels=REQUIRED_CHANNELS,
             invite_link="https://t.me/+group_approval",
         ))
+
+
+@pytest.mark.parametrize("failure", ["permission", "rate", "not_kicked"])
+async def test_gate_keeps_owned_mute_until_cleanup_succeeds(sessionmaker, failure):
+    await _add_gate(sessionmaker)
+    now = datetime.now(UTC)
+    until = int((now + timedelta(days=365)).timestamp())
+    async with sessionmaker.begin() as session:
+        session.add(JoinGateRestriction(chat_id=GROUP.id, user_id=APPLICANT.id,
+            expires_at=now - timedelta(seconds=1), until_timestamp=until, prompt_message_id=13))
+    member = SimpleNamespace(status="restricted", is_member=True, until_date=datetime.fromtimestamp(until, UTC))
+    method = GetChatMember(chat_id=GROUP.id, user_id=APPLICANT.id)
+    if failure == "permission":
+        lookups = [TelegramForbiddenError(method, "Forbidden"), member]
+    elif failure == "rate":
+        lookups = [TelegramRetryAfter(method, "Busy", retry_after=90), member]
+    else:
+        lookups = [member, member]
+    bot = SimpleNamespace(get_chat_member=AsyncMock(side_effect=lookups),
+                          ban_chat_member=AsyncMock(side_effect=[False, True] if failure == "not_kicked" else [True]),
+                          unban_chat_member=AsyncMock(), delete_message=AsyncMock())
+
+    assert await sweep_unverified_members(bot) == 0
+    record = await get_restriction(GROUP.id, APPLICANT.id)
+    assert record.expires_at < now
+    assert record.retry_at >= now + timedelta(seconds=90 if failure == "rate" else 60)
+    assert await sweep_unverified_members(bot) == 0
+    bot.get_chat_member.assert_awaited_once()
+    bot.delete_message.assert_not_awaited()
+    async with sessionmaker.begin() as session:
+        record = await session.get(JoinGateRestriction, (GROUP.id, APPLICANT.id))
+        record.retry_at = now
+    assert await sweep_unverified_members(bot) == 1
+    assert await get_restriction(GROUP.id, APPLICANT.id) is None
+    bot.delete_message.assert_awaited_once()
+
+
+async def test_gate_expiry_respects_manual_unmute(sessionmaker):
+    await _add_gate(sessionmaker)
+    now = datetime.now(UTC)
+    async with sessionmaker.begin() as session:
+        session.add(JoinGateRestriction(chat_id=GROUP.id, user_id=APPLICANT.id,
+            expires_at=now - timedelta(seconds=1), until_timestamp=12345, prompt_message_id=13, join_message_id=14))
+    bot = SimpleNamespace(get_chat_member=AsyncMock(return_value=SimpleNamespace(status="member")),
+                          ban_chat_member=AsyncMock(), delete_message=AsyncMock())
+    assert await sweep_unverified_members(bot) == 0
+    assert await get_restriction(GROUP.id, APPLICANT.id) is None
+    bot.ban_chat_member.assert_not_awaited()
+    bot.delete_message.assert_awaited_once_with(chat_id=GROUP.id, message_id=13, request_timeout=4)
+
+
+async def test_blacklist_is_checked_for_pending_request_and_direct_join(sessionmaker):
+    from bot.db.repo import ban_user
+
+    await _add_gate(sessionmaker)
+    async with sessionmaker.begin() as session:
+        await ban_user(session, APPLICANT.id)
+    async with Bot("777000:fake-token") as bot:
+        bot.session.make_request = calls = AsyncMock(return_value=True)
+        dispatcher = _dispatcher()
+        await dispatcher.feed_update(bot, _request_update())
+        calls.assert_not_awaited()
+        await dispatcher.feed_update(bot, _direct_join())
+        assert calls.await_count == 1
+        method = calls.await_args.args[1]
+        assert isinstance(method, BanChatMember) and method.user_id == APPLICANT.id
 
 
 def _dispatcher(**workflow_data):

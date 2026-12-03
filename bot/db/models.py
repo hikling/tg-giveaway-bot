@@ -300,7 +300,10 @@ class PointsWallet(Base):
 
 class PointsEntry(Base):
     __tablename__ = "points_entries"
-    __table_args__ = (Index("ix_points_entries_transfer_in", "user_id", "reason", "created_at"),)
+    __table_args__ = (
+        Index("ix_points_entries_transfer_in", "user_id", "reason", "created_at"),
+        Index("ix_points_entries_history", "user_id", "created_at"),
+    )
     key: Mapped[str] = mapped_column(String(100), primary_key=True)
     user_id: Mapped[int] = mapped_column(BigInteger, index=True)
     units: Mapped[int] = mapped_column(Integer)
@@ -390,6 +393,7 @@ class JoinGateRestriction(Base):
     user_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     until_timestamp: Mapped[int] = mapped_column(BigInteger)
     expires_at: Mapped[datetime | None] = mapped_column(UTCDateTime, index=True)
+    retry_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
     prompt_message_id: Mapped[int | None] = mapped_column(BigInteger)
     join_message_id: Mapped[int | None] = mapped_column(BigInteger)
 

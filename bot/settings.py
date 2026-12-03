@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import json
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import quote, urlsplit
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -63,18 +64,13 @@ class Settings(BaseSettings):
             return [int(x.strip()) for x in v.split(",") if x.strip()]
         return v
 
-    @field_validator("webhook_base_url")
+    @field_validator("webhook_base_url", "mini_app_base_url")
     @classmethod
-    def _strip_trailing_slash(cls, v: str) -> str:
-        return v.rstrip("/")
-
-    @field_validator("mini_app_base_url")
-    @classmethod
-    def _validate_mini_app_base_url(cls, value: str) -> str:
+    def _validate_base_url(cls, value: str, info: ValidationInfo) -> str:
         value = value.strip().rstrip("/")
         if not value:
             return ""
-        error = "MINI_APP_BASE_URL 必须是 HTTPS 站点地址，例如 https://giveaway.example.com"
+        error = f"{info.field_name.upper()} 必须是 HTTPS 站点地址，例如 https://giveaway.example.com"
         try:
             url = urlsplit(value)
             port = url.port
@@ -85,10 +81,10 @@ class Settings(BaseSettings):
             or not url.hostname
             or url.username is not None
             or port == 0
-            or url.path
+            or (url.path and info.field_name == "mini_app_base_url")
             or url.query
             or url.fragment
-            or any(char.isspace() for char in value)
+            or any(char.isspace() or not char.isprintable() for char in value)
             or "?" in value
             or "#" in value
             or "\\" in value
@@ -98,10 +94,9 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _webhook_requires_secret(self) -> Settings:
-        if self.webhook_base_url and len(self.webhook_secret) < 8:
+        if self.webhook_base_url and not re.fullmatch(r"[A-Za-z0-9_-]{8,256}", self.webhook_secret):
             raise ValueError(
-                "WEBHOOK_SECRET must be set to at least 8 characters when "
-                "WEBHOOK_BASE_URL is configured"
+                "WEBHOOK_SECRET 须为 8 至 256 位，仅可使用英文字母、数字、下划线和连字符"
             )
         return self
 

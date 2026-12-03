@@ -381,6 +381,22 @@ def test_settings_errors_and_repr_omit_credentials():
     assert token not in str(exc.value) and "input_value" not in str(exc.value)
 
 
+@pytest.mark.parametrize("url,secret", [
+    ("http://example.test", "valid-token"),
+    ("https://user:password@example.test", "valid-token"),
+    ("https://example.test?query", "valid-token"),
+    ("https://example.test", "invalid character"),
+    ("https://example.test", "x" * 257),
+])
+def test_webhook_rejects_unusable_or_sensitive_configuration(url, secret):
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, webhook_base_url=url, webhook_secret=secret)
+    assert Settings(_env_file=None, webhook_base_url="https://example.test/gateway/",
+                    webhook_secret="valid-Token_123").webhook_url == "https://example.test/gateway/tg/valid-Token_123"
+
+
 async def test_webhook_registration_logs_do_not_expose_secret(caplog):
     bot = SimpleNamespace(delete_webhook=AsyncMock(), set_webhook=AsyncMock())
     settings = Settings(

@@ -68,6 +68,7 @@ _LIGHTWEIGHT_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("points_groups", "enabled_at", "DATETIME"),
     ("points_accounts", "partner_id", "INTEGER REFERENCES points_accounts(id)"),
     ("join_gate_restrictions", "expires_at", "DATETIME"),
+    ("join_gate_restrictions", "retry_at", "DATETIME"),
     ("join_gate_restrictions", "prompt_message_id", "BIGINT"),
     ("join_gate_restrictions", "join_message_id", "BIGINT"),
 )
@@ -172,6 +173,9 @@ async def _apply_lightweight_migrations(conn) -> None:
     )
     await conn.exec_driver_sql(
         "CREATE INDEX IF NOT EXISTS ix_points_entries_transfer_in ON points_entries (user_id, reason, created_at)"
+    )
+    await conn.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_points_entries_history ON points_entries (user_id, created_at)"
     )
     await conn.exec_driver_sql(
         "CREATE INDEX IF NOT EXISTS ix_points_wallets_ranking ON points_wallets (units, user_id)"

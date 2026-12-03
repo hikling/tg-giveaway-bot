@@ -4,7 +4,7 @@
 
 .DESCRIPTION
     Does not touch your .env if it already exists. After it finishes, edit .env
-    (BOT_TOKEN, ADMIN_IDS, and the Turnstile keys if you want the captcha) and
+    (BOT_TOKEN and ADMIN_IDS) and
     start the bot with:  .venv\Scripts\python.exe -m bot
 
 .EXAMPLE
@@ -20,16 +20,20 @@ Set-Location $root
 $python = (Get-Command python -ErrorAction SilentlyContinue).Source
 if (-not $python) { throw "python not found in PATH (3.11+ required)" }
 $version = & $python -c "import sys; print('%d.%d' % sys.version_info[:2])"
+if ($LASTEXITCODE -ne 0) { throw "Could not determine the Python version" }
 if ([version]::Parse($version) -lt [version]'3.11') { throw "Python 3.11+ required, found $version" }
 
 if (-not (Test-Path '.venv')) {
     Write-Host "-> creating .venv"
     & $python -m venv .venv
+    if ($LASTEXITCODE -ne 0) { throw "Could not create .venv" }
 }
 $venvPy = Join-Path $root '.venv/Scripts/python.exe'
 Write-Host "-> installing dependencies"
-& $venvPy -m pip install --upgrade pip --quiet
+& $venvPy -m pip install --upgrade 'pip>=26.2,<27' --quiet
+if ($LASTEXITCODE -ne 0) { throw "Could not update pip in .venv" }
 & $venvPy -m pip install -r requirements.txt --quiet
+if ($LASTEXITCODE -ne 0) { throw "Could not install the project dependencies" }
 Write-Host "-> dependencies installed"
 
 if (-not (Test-Path '.env') -or $ForceEnv) {

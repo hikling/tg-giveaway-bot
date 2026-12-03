@@ -6,7 +6,6 @@ import asyncio
 import logging
 from contextlib import suppress
 from typing import Annotated, Literal
-from weakref import WeakValueDictionary
 
 from aiogram import Bot, Router
 from aiogram.enums import ChatType
@@ -27,13 +26,12 @@ from bot.services.channels import (
     requirement_buttons,
     unlinked_requirement_notice,
 )
-from bot.services.join_gate import gate_access, get_rule
+from bot.services.join_gate import gate_access, get_rule, member_is_blacklisted, member_lock
 from bot.utils.esc import esc
 from bot.utils.ids import MAX_DB_ID, DatabaseId
 
 log = logging.getLogger(__name__)
-_checks: WeakValueDictionary[tuple[int, int], asyncio.Lock] = WeakValueDictionary()
-_Verdict = Literal["disabled", "checking", "missing", "retry", "approved"]
+_Verdict = Literal["disabled", "blocked", "checking", "missing", "retry", "approved"]
 
 
 class JoinGateCb(CallbackData, prefix="join_gate"):
@@ -67,13 +65,15 @@ async def _send_request_notice(
 async def _verify(
     bot: Bot, group_id: int, uid: int, *, notify_chat_id: int | None = None,
 ) -> tuple[_Verdict, JoinGate | None]:
-    guard = _checks.setdefault((group_id, uid), asyncio.Lock())
+    guard = member_lock(group_id, uid)
     if guard.locked():
         return "checking", None
     async with guard:
         rule = await get_rule(group_id)
         if rule is None or not rule.channels:
             return "disabled", None
+        if await member_is_blacklisted(uid):
+            return "blocked", None
 
         try:
             async with asyncio.timeout(8):
@@ -87,6 +87,8 @@ async def _verify(
                 current = await get_rule(group_id)
                 if current is None or not current.channels:
                     return "disabled", None
+                if await member_is_blacklisted(uid):
+                    return "blocked", None
                 if (rule.channels, rule.invite_link) != (current.channels, current.invite_link):
                     return "retry", current
                 if missing:
@@ -173,6 +175,7 @@ def build_join_gate_router() -> Router:
 
         verdict, rule = await _verify(bot, callback_data.group_id, callback_data.applicant_id)
         reply = {
+            "blocked": "无法批准这次入群申请，请联系群管理员。",
             "disabled": "该群的入群验证已关闭，请联系群管理员。",
             "checking": "正在核对频道成员身份，请稍候。",
             "missing": "还未验证通过。请核对所有必加频道后重试。",

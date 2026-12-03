@@ -24,6 +24,7 @@ from bot.db.models import (
     PointsGroup,
 )
 from bot.db.repo import ban_user, delete_participations, unban_user
+from bot.services.join_gate import member_lock
 
 log = logging.getLogger(__name__)
 _NEG_ID_RE = re.compile(r"-[1-9][0-9]{0,18}")
@@ -113,7 +114,8 @@ async def _run_group_action(
     primary_failed = False
     for gid in group_ids:
         try:
-            ok = await call(gid)
+            async with member_lock(gid, user_id):
+                ok = await call(gid)
             if ok:
                 succeeded += 1
             elif gid == primary_chat_id:

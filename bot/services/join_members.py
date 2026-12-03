@@ -9,21 +9,20 @@ from collections import OrderedDict
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
-from weakref import WeakValueDictionary
 
 from aiogram import Bot
 from aiogram.exceptions import (
     TelegramAPIError,
     TelegramBadRequest,
-    TelegramForbiddenError,
     TelegramNetworkError,
+    TelegramRetryAfter,
 )
 from aiogram.types import ChatMember, ChatPermissions
-from sqlalchemy import or_, select, tuple_
+from sqlalchemy import or_, select, tuple_, update
 
 from bot.db.base import get_sessionmaker
 from bot.db.models import JoinGateRestriction
-from bot.services.join_gate import gate_access, get_rule
+from bot.services.join_gate import gate_access, get_rule, member_lock
 
 if TYPE_CHECKING:
     from bot.services.scheduler import GiveawayScheduler
@@ -35,12 +34,7 @@ VERIFY_WINDOW = timedelta(seconds=60)
 _MUTE_DURATION = timedelta(days=365)
 _MUTED = ChatPermissions(**dict.fromkeys(ChatPermissions.model_fields, False))
 _UNRESTRICTED = ChatPermissions(**dict.fromkeys(ChatPermissions.model_fields, True))
-_checks: WeakValueDictionary[tuple[int, int], asyncio.Lock] = WeakValueDictionary()
 _pending_join_messages: OrderedDict[tuple[int, int], tuple[float, int]] = OrderedDict()
-
-
-def member_lock(chat_id: int, user_id: int) -> asyncio.Lock:
-    return _checks.setdefault((chat_id, user_id), asyncio.Lock())
 
 
 def remember_join_message(chat_id: int, user_id: int, message_id: int) -> None:
@@ -101,6 +95,7 @@ async def restrict_joined_member(bot: Bot, chat_id: int, user_id: int) -> int | 
             row = await session.get(JoinGateRestriction, (chat_id, user_id))
             if row is not None:
                 row.expires_at = verify_deadline
+                row.retry_at = None
                 if join_message_id is not None:
                     row.join_message_id = join_message_id
         return record.until_timestamp
@@ -117,6 +112,7 @@ async def restrict_joined_member(bot: Bot, chat_id: int, user_id: int) -> int | 
                 user_id=user_id,
                 until_timestamp=expires_at,
                 expires_at=verify_deadline,
+                retry_at=None,
                 join_message_id=join_message_id,
             )
         )
@@ -180,23 +176,23 @@ async def clear_restriction(bot: Bot, record: JoinGateRestriction) -> bool | Non
 
 
 async def _kick_member(bot: Bot, chat_id: int, user_id: int) -> bool:
-    try:
-        kicked = await bot.ban_chat_member(
-            chat_id,
-            user_id,
-            until_date=datetime.now(UTC) + timedelta(seconds=35),
-            request_timeout=4,
-        )
-    except (TelegramBadRequest, TelegramForbiddenError) as exc:
-        reason = exc.message.lower()
-        if any(token in reason for token in ("user_not_participant", "not found")):
-            return True
-        log.warning("群组 %s 移出超时未验证成员 %s 失败：%s", chat_id, user_id, exc.message)
-        return False
+    kicked = await bot.ban_chat_member(
+        chat_id, user_id, until_date=datetime.now(UTC) + timedelta(seconds=35), request_timeout=4,
+    )
     if kicked:
         with suppress(TelegramAPIError, TimeoutError):
             await bot.unban_chat_member(chat_id, user_id, only_if_banned=True, request_timeout=4)
     return bool(kicked)
+
+
+async def _retry_cleanup(record: JoinGateRestriction, delay: int = 60) -> None:
+    async with get_sessionmaker().begin() as session:
+        await session.execute(update(JoinGateRestriction).where(
+            JoinGateRestriction.chat_id == record.chat_id,
+            JoinGateRestriction.user_id == record.user_id,
+            JoinGateRestriction.until_timestamp == record.until_timestamp,
+        ).values(retry_at=datetime.now(UTC) + timedelta(seconds=max(1, delay))))
+    log.warning("群组 %s 的入群验证清理将在 %s 秒后重试", record.chat_id, delay)
 
 
 async def expire_unverified_member(
@@ -204,7 +200,6 @@ async def expire_unverified_member(
     chat_id: int,
     user_id: int,
     *,
-    force: bool = False,
     scheduler: GiveawayScheduler | None = None,
 ) -> bool:
     """Cancel a stuck/expired verification restriction, kick the user, and delete messages."""
@@ -213,47 +208,39 @@ async def expire_unverified_member(
         if record is None:
             return False
         now = datetime.now(UTC)
-        if not force and record.expires_at is not None and record.expires_at > now:
+        if (record.expires_at and record.expires_at > now) or (record.retry_at and record.retry_at > now):
             return False
 
         rule = await get_rule(chat_id)
-        if rule is None:
-            with suppress(TelegramAPIError, TimeoutError):
-                await clear_restriction(bot, record)
-            await _delete_messages(bot, chat_id, record.prompt_message_id)
-            if scheduler is not None:
-                scheduler.cancel_join_verification(chat_id, user_id)
-            return False
-
-        try:
-            member = await bot.get_chat_member(chat_id, user_id, request_timeout=4)
-        except (TelegramBadRequest, TelegramForbiddenError) as exc:
-            reason = exc.message.lower()
-            if isinstance(exc, TelegramForbiddenError) or any(
-                token in reason for token in ("not found", "user_not_participant", "kicked")
-            ):
-                await _delete_row(chat_id, user_id, record.until_timestamp)
-                await _delete_messages(bot, chat_id, record.prompt_message_id, record.join_message_id)
-                if scheduler is not None:
-                    scheduler.cancel_join_verification(chat_id, user_id)
-                return False
-            raise
-
         kicked = False
-        if member.status in {"left", "kicked"}:
+        delete_join_message = False
+        try:
+            if rule is None:
+                if await clear_restriction(bot, record) is None:
+                    await _retry_cleanup(record)
+                    return False
+            else:
+                member = await bot.get_chat_member(chat_id, user_id, request_timeout=4)
+                delete_join_message = member.status in {"left", "kicked"}
+                if owns_restriction(member, record.until_timestamp):
+                    delete_join_message = True
+                    if member.is_member:
+                        kicked = await _kick_member(bot, chat_id, user_id)
+                        if not kicked:
+                            await _retry_cleanup(record)
+                            return False
+        except (TelegramAPIError, TimeoutError) as exc:
+            if isinstance(exc, TelegramBadRequest) and any(
+                token in exc.message.lower() for token in ("user not found", "member not found", "user_not_participant")
+            ):
+                delete_join_message = True
+            else:
+                await _retry_cleanup(record, exc.retry_after if isinstance(exc, TelegramRetryAfter) else 60)
+                return False
+
+        if rule is not None or delete_join_message:
             await _delete_row(chat_id, user_id, record.until_timestamp)
-            await _delete_messages(bot, chat_id, record.prompt_message_id, record.join_message_id)
-        elif member.status in {"administrator", "creator"} or (
-            member.status == "member" and record.expires_at is None
-        ) or (
-            member.status == "restricted" and not owns_restriction(member, record.until_timestamp)
-        ):
-            await _delete_row(chat_id, user_id, record.until_timestamp)
-            await _delete_messages(bot, chat_id, record.prompt_message_id)
-        else:
-            kicked = await _kick_member(bot, chat_id, user_id)
-            await _delete_row(chat_id, user_id, record.until_timestamp)
-            await _delete_messages(bot, chat_id, record.prompt_message_id, record.join_message_id)
+        await _delete_messages(bot, chat_id, record.prompt_message_id, record.join_message_id if delete_join_message else None)
         if scheduler is not None:
             scheduler.cancel_join_verification(chat_id, user_id)
         return kicked
@@ -264,7 +251,10 @@ async def _restriction_pages(size: int, *, chat_id: int | None = None, due_at: d
     if chat_id is not None:
         records = records.where(JoinGateRestriction.chat_id == chat_id)
     if due_at is not None:
-        due = records.where(or_(JoinGateRestriction.expires_at.is_(None), JoinGateRestriction.expires_at <= due_at))
+        due = records.where(
+            or_(JoinGateRestriction.expires_at.is_(None), JoinGateRestriction.expires_at <= due_at),
+            or_(JoinGateRestriction.retry_at.is_(None), JoinGateRestriction.retry_at <= due_at),
+        )
         async with get_sessionmaker()() as session:
             rows = (await session.scalars(due.order_by(JoinGateRestriction.expires_at).limit(size))).all()
         yield rows

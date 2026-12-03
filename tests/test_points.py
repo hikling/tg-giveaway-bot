@@ -217,7 +217,7 @@ async def test_timeout_and_recovery(sessionmaker, seats, restart):
         assert total == (398 if seats == 2 and not restart else 400)
 
 
-async def test_dispatch_points_command_and_admin_report(sessionmaker):
+async def test_dispatch_points_command_and_admin_report(sessionmaker, monkeypatch):
     from aiogram import Bot, Dispatcher
     from aiogram.types import Chat, Message, Update, User
 
@@ -226,6 +226,8 @@ async def test_dispatch_points_command_and_admin_report(sessionmaker):
     from bot.handlers import build_router
     from bot.services.scheduler import GiveawayScheduler
 
+    clock = 100.0
+    monkeypatch.setattr("bot.handlers.wallet_queries.monotonic", lambda: clock)
     user = User(id=41, is_bot=False, first_name="甲")
     member = User(id=42, is_bot=False, first_name="乙")
     pre_only = User(id=43, is_bot=False, first_name="丙")
@@ -262,7 +264,7 @@ async def test_dispatch_points_command_and_admin_report(sessionmaker):
         await feed(2, group, text="/points")
         assert "0 分" in bot.session.make_request.await_args.args[1].text
         await feed(201, group, actor=pre_only, text="积分")
-        assert bot.session.make_request.await_args.args[1].text == "💰 当前可用积分：0 分"
+        assert bot.session.make_request.await_args.args[1].text.splitlines()[0] == "💰 当前可用积分：0 分"
 
         await feed(3, group, actor=member, text="🌻")
         await feed(30, group, actor=member, text="1️⃣ 2⃣")
@@ -297,14 +299,14 @@ async def test_dispatch_points_command_and_admin_report(sessionmaker):
         assert any(job.kwargs["message_id"] == 62 for job in scheduler._scheduler.get_jobs())
         await feed(63, group, actor=member, text="签到")
         repeat_checkin = bot.session.make_request.await_args.args[1].text
-        assert "已经签到过了" in repeat_checkin and "0.5 分" in repeat_checkin
+        assert "已经签到过了" in repeat_checkin and "可用积分" not in repeat_checkin
 
         # 给 7 天内开启积分后发言的人加自定义积分（排除未开启前发言和黑名单）。
         await feed(64, group, text="/points7d 2.5")
         award_notice = bot.session.make_request.await_args.args[1].text
         assert "1 位成员" in award_notice and "2.5 分" in award_notice
         await feed(202, group, actor=member, text="积分")
-        assert bot.session.make_request.await_args.args[1].text == "💰 当前可用积分：3 分"
+        assert bot.session.make_request.await_args.args[1].text.splitlines()[0] == "💰 当前可用积分：3 分"
         async with sessionmaker() as s:
             assert await points.balance(s, member.id) == 30
             assert await points.balance(s, pre_only.id) == 0
@@ -319,8 +321,9 @@ async def test_dispatch_points_command_and_admin_report(sessionmaker):
         assert "暂无可加分的发言记录" in bot.session.make_request.await_args.args[1].text
 
         await feed(66, group, text="签到")
+        clock += 45
         await feed(7, group, text="/points")
-        assert "0.5 分" in bot.session.make_request.await_args.args[1].text
+        assert bot.session.make_request.await_args.args[1].text.splitlines()[0] == "💰 当前可用积分：0.5 分"
         async with points.write() as s:
             await fund(s, user.id, 590)
         await feed(8, private, text="/baodi")

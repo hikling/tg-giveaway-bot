@@ -9,11 +9,24 @@ from weakref import WeakValueDictionary
 
 from bot.db.base import get_sessionmaker
 from bot.db.models import JoinGate
+from bot.db.repo import is_blacklisted
 
 
 async def get_rule(group_id: int) -> JoinGate | None:
     async with get_sessionmaker()() as session:
         return await session.get(JoinGate, group_id)
+
+
+async def member_is_blacklisted(user_id: int) -> bool:
+    async with get_sessionmaker()() as session:
+        return await is_blacklisted(session, user_id)
+
+
+_member_locks: WeakValueDictionary[tuple[int, int], asyncio.Lock] = WeakValueDictionary()
+
+
+def member_lock(chat_id: int, user_id: int) -> asyncio.Lock:
+    return _member_locks.setdefault((chat_id, user_id), asyncio.Lock())
 
 
 class JoinGateAccess:

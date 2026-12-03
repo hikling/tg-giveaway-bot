@@ -5,6 +5,7 @@ import logging
 from datetime import UTC, datetime, timedelta
 
 from aiogram import Bot
+from aiogram.methods import SendMessage
 from aiogram.exceptions import (
     TelegramAPIError,
     TelegramBadRequest,
@@ -57,6 +58,7 @@ class GiveawayScheduler:
         self._recovery_task: asyncio.Task | None = None
         self._delete_after: datetime | None = None
         self._delete_generation = 0
+        self._due_deletions: dict[int, list[int]] = {}
 
     def start(self) -> None:
         from bot.services.poetry import expire_due_questions
@@ -113,7 +115,7 @@ class GiveawayScheduler:
                                 max_instances=1, coalesce=True, id="card-announcements")
         self._scheduler.add_job(expire_reservations, "interval", seconds=30,
                                 max_instances=1, coalesce=True, id="points-expiry")
-        self._scheduler.add_job(sweep, "interval", seconds=10, kwargs={"bot": self._bot},
+        self._scheduler.add_job(sweep, "interval", seconds=2, kwargs={"bot": self._bot},
                                 max_instances=1, coalesce=True, id="red-packet-expiry")
         self._scheduler.add_job(
             sweep_unverified_members,
@@ -253,6 +255,21 @@ class GiveawayScheduler:
         )
         log.info("scheduled %s at %s", job_id, run_at.isoformat())
 
+    async def send_balance_reply(self, message: SendMessage, *, retry: bool = True) -> None:
+        try:
+            sent = await self._bot(message, request_timeout=5)
+        except TelegramRetryAfter as exc:
+            if retry:
+                snapshot = message.model_copy(update={"text": message.text + "\n以上是查询当时的余额，消息延后送达。"})
+                self._scheduler.add_job(
+                    self.send_balance_reply, "date",
+                    run_date=datetime.now(UTC) + timedelta(seconds=max(1, exc.retry_after)),
+                    kwargs={"message": snapshot, "retry": False},
+                    misfire_grace_time=15,
+                )
+            return
+        self.schedule_group_message_deletion(sent.chat.id, sent.message_id)
+
     def schedule_group_message_deletion(
         self, chat_id: int, message_id: int, delay: timedelta | None = None
     ) -> None:
@@ -272,21 +289,43 @@ class GiveawayScheduler:
         return self._delete_after
 
     async def _delete_group_message(self, chat_id: int, message_id: int) -> None:
+        ids = self._due_deletions.get(chat_id)
+        if ids is not None and len(ids) < _DELETE_BATCH_SIZE:
+            ids.append(message_id)
+            return
+        ids = [message_id]
+        self._due_deletions[chat_id] = ids
+        try:
+            await asyncio.sleep(0.05)
+        finally:
+            if self._due_deletions.get(chat_id) is ids:
+                del self._due_deletions[chat_id]
         now = datetime.now(UTC)
         until = self._delete_after
         if until is None or until <= now:
             try:
-                await self._bot.delete_message(chat_id=chat_id, message_id=message_id)
+                async with asyncio.timeout(5):
+                    if len(ids) == 1:
+                        await self._bot.delete_message(chat_id=chat_id, message_id=message_id)
+                    else:
+                        await self._bot.delete_messages(chat_id=chat_id, message_ids=ids)
                 return
             except TelegramRetryAfter as exc:
                 until = self._defer_deletions(exc.retry_after)
-            except (TelegramAPIError, TimeoutError) as exc:
-                log.debug("群消息删除失败，聊天 %s，消息 %s（%s）", chat_id, message_id, type(exc).__name__)
+            except (TelegramBadRequest, TelegramNotFound):
+                if len(ids) == 1:
+                    return
+                # Let the existing retry worker isolate an undeletable message.
+                until = now
+            except TelegramForbiddenError:
                 return
+            except (TelegramAPIError, TimeoutError):
+                until = self._defer_deletions(30)
 
-        row = sqlite_insert(PendingGroupDeletion).values(
-            chat_id=chat_id, message_id=message_id, retry_at=until, expires_at=now + _DELETE_RETRY_WINDOW,
-        )
+        row = sqlite_insert(PendingGroupDeletion).values([
+            dict(chat_id=chat_id, message_id=mid, retry_at=until, expires_at=now + _DELETE_RETRY_WINDOW)
+            for mid in dict.fromkeys(ids)
+        ])
         async with get_sessionmaker().begin() as session:
             await session.execute(row.on_conflict_do_update(
                 index_elements=[PendingGroupDeletion.chat_id, PendingGroupDeletion.message_id],
@@ -326,7 +365,8 @@ class GiveawayScheduler:
         queue = PendingGroupDeletion
         batch = (queue.chat_id == chat_id) & queue.message_id.in_(ids)
         try:
-            await self._bot.delete_messages(chat_id=chat_id, message_ids=ids)
+            async with asyncio.timeout(5):
+                await self._bot.delete_messages(chat_id=chat_id, message_ids=ids)
         except (TelegramBadRequest, TelegramNotFound):
             if len(ids) > 1:
                 # One undeletable message must not discard its batchmates.
