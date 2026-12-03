@@ -126,6 +126,8 @@ async def test_transfer_rejects_amount_exceeding_balance_without_partial_posting
         assert await points.balance(session, _ADMIN.id) == 100
         assert await points.balance(session, _RECIPIENT.id) == 0
         assert len((await session.scalars(select(PointsEntry))).all()) == 1
+    valid = await transfer_bot(text="转账 5", message_id=10, update_id=2)
+    assert any(isinstance(call, SendMessage) and call.chat_id == _RECIPIENT.id for call in valid)
 
 
 async def test_transfer_still_posts_to_group_if_private_notice_is_blocked(sessionmaker, transfer_bot):
@@ -138,7 +140,41 @@ async def test_transfer_still_posts_to_group_if_private_notice_is_blocked(sessio
         assert await points.balance(session, _RECIPIENT.id) == 25
 
 
-async def test_daily_incoming_limit_spans_senders_and_groups_and_resets_at_midnight(sessionmaker, monkeypatch):
+async def test_three_admins_can_pay_the_same_user_once_each(sessionmaker):
+    admins = (11, 12, 13)
+    async with points.write() as session:
+        for uid in admins:
+            await points.change(session, uid, 50, f"opening:{uid}", "测试")
+    assert all(await asyncio.gather(*(points.transfer(-1, uid, uid, 25, 10) for uid in admins)))
+    with pytest.raises(points.RuleError, match="今天已经给这位用户转过账"):
+        await points.transfer(-1, 40, 11, 25, 5)
+    assert await points.transfer(-1, 11, 11, 25, 10) is False
+    assert await points.transfer(-1, 41, 11, 26, 10) is True
+    async with sessionmaker() as session:
+        assert [await points.balance(session, uid) for uid in (*admins, 25, 26)] == [30, 40, 40, 30, 10]
+
+
+async def test_simultaneous_commands_from_one_admin_only_debit_once(sessionmaker):
+    async with points.write() as session:
+        await points.change(session, 11, 50, "opening:11", "测试")
+    outcomes = await asyncio.gather(
+        points.transfer(-1, 1, 11, 25, 10), points.transfer(-1, 2, 11, 25, 10), return_exceptions=True,
+    )
+    assert outcomes.count(True) == 1 and sum(isinstance(r, points.RuleError) for r in outcomes) == 1
+    async with sessionmaker() as session:
+        assert [await points.balance(session, uid) for uid in (11, 25)] == [40, 10]
+
+
+async def test_replay_of_existing_incoming_receipt_cannot_debit_again(sessionmaker):
+    async with points.write() as session:
+        await points.change(session, 11, 50, "opening:11", "测试")
+        await points.change(session, 25, 10, "transfer:-1:7:in", "积分转入")
+    assert await points.transfer(-1, 7, 11, 25, 10) is False
+    async with sessionmaker() as session:
+        assert [await points.balance(session, uid) for uid in (11, 25)] == [50, 10]
+
+
+async def test_existing_receipts_count_for_the_original_admin_until_beijing_midnight(sessionmaker, monkeypatch):
     now = datetime(2026, 12, 2, 15, 59, tzinfo=UTC)
 
     class Clock(datetime):
@@ -150,23 +186,14 @@ async def test_daily_incoming_limit_spans_senders_and_groups_and_resets_at_midni
     async with points.write() as session:
         for sender in (11, 12):
             await points.change(session, sender, 50, f"opening:{sender}", "测试")
-        await points.change(session, 26, 10, "transfer:-2:333:in", "积分转入", created_at=now)
-    with pytest.raises(points.RuleError, match="已收过"):
-        await points.transfer(-1, 5, 11, 26, 10)
-
-    outcomes = await asyncio.gather(
-        points.transfer(-1, 6, 11, 25, 10), points.transfer(-2, 6, 12, 25, 10),
-        return_exceptions=True,
-    )
-    assert outcomes.count(True) == 1
-    assert sum(isinstance(result, points.RuleError) for result in outcomes) == 1
-    winner = outcomes.index(True)
-    assert await points.transfer(-1 - winner, 6, 11 + winner, 25, 10) is False
-    async with sessionmaker() as session:
-        assert await points.balance(session, 25) == 10
-        assert sum([await points.balance(session, sender) for sender in (11, 12)]) == 90
-
+        await points.change(session, 11, -10, "transfer:-1:333:out", "积分转出", created_at=now)
+        await points.change(session, 25, 10, "transfer:-1:333:in", "积分转入", created_at=now)
+    with pytest.raises(points.RuleError, match="今天已经给这位用户转过账"):
+        await points.transfer(-1, 334, 11, 25, 10)
+    assert await points.transfer(-1, 335, 12, 25, 10)
     now += timedelta(minutes=1)
-    assert await points.transfer(-3, 6, 12, 25, 10) is True
+    assert await points.transfer(-1, 333, 11, 25, 10) is False  # yesterday's command replayed
+    assert await points.transfer(-1, 336, 11, 25, 10)
+    assert await points.transfer(-1, 337, 12, 25, 10)
     async with sessionmaker() as session:
-        assert await points.balance(session, 25) == 20
+        assert [await points.balance(session, uid) for uid in (11, 12, 25)] == [30, 30, 40]

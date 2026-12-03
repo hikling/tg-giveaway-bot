@@ -112,20 +112,30 @@ async def transfer(chat_id: int, message_id: int, sender_id: int, recipient_id: 
         raise RuleError("请向其他用户转入正数积分。")
     key = f"transfer:{chat_id}:{message_id}"
     async with write() as s:
-        if await s.get(PointsEntry, f"{key}:out") is not None:
+        receipt = select(PointsEntry.key).where(PointsEntry.key.in_((f"{key}:out", f"{key}:in"))).limit(1)
+        if await s.scalar(receipt) is not None:
             return False
         if await blacklist_ids(s, (sender_id, recipient_id)):
             raise RuleError("转账双方均须符合积分系统的使用条件。")
         now = datetime.now(UTC)
         start = day_start(now)
+        # Each transfer has matching transfer:<chat>:<message>:in / :out receipts.
+        # Look up the sender on the debit so existing transfers count after an upgrade.
+        debit = aliased(PointsEntry)
+        from_sender = select(debit.key).where(
+            debit.key == func.replace(PointsEntry.key, ":in", ":out"),
+            debit.user_id == sender_id,
+            debit.reason == "积分转出",
+        ).exists()
         received_today = await s.scalar(select(PointsEntry.key).where(
             PointsEntry.user_id == recipient_id,
             PointsEntry.reason == "积分转入",
             PointsEntry.created_at >= start,
             PointsEntry.created_at < start + timedelta(days=1),
+            from_sender,
         ).limit(1))
         if received_today is not None:
-            raise RuleError("对方今天已收过一笔转账。每天最多收一次，北京时间零点刷新。")
+            raise RuleError("你今天已经给这位用户转过账了，北京时间明天零点后可以再转。")
         await change(s, sender_id, -units, f"{key}:out", "积分转出", created_at=now)
         await change(s, recipient_id, units, f"{key}:in", "积分转入", created_at=now)
     return True
