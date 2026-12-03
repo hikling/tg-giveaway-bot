@@ -316,6 +316,22 @@ class PointsAwardBatch(Base):
     message_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
 
 
+class PointsTransferRequest(Base):
+    """A repeat transfer awaiting the sender's decision on its original group prompt."""
+
+    __tablename__ = "points_transfer_requests"
+    chat_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    command_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    sender_id: Mapped[int] = mapped_column(BigInteger)
+    recipient_id: Mapped[int] = mapped_column(BigInteger)
+    recipient_name: Mapped[str] = mapped_column(String(160))
+    reply_to_message_id: Mapped[int | None] = mapped_column(BigInteger)
+    units: Mapped[int] = mapped_column(Integer)
+    completed_today: Mapped[int] = mapped_column(Integer)
+    prompt_message_id: Mapped[int | None] = mapped_column(BigInteger)
+    status: Mapped[str] = mapped_column(String(10), default="pending")
+
+
 class PointsRedPacket(Base):
     __tablename__ = "points_red_packets"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)

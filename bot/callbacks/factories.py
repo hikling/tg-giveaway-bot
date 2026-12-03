@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import Literal
+
 from aiogram.filters.callback_data import CallbackData
 
 from bot.utils.ids import DatabaseId
@@ -38,6 +40,12 @@ class DeliveryCb(CallbackData, prefix="terms"):
     owner: DatabaseId
     giveaway_id: DatabaseId | None = None  # None for a points redemption.
     tier_index: int | None = None
+
+
+class TransferCb(CallbackData, prefix="xfer"):
+    action: Literal["yes", "no"]
+    owner: DatabaseId
+    command_id: DatabaseId
 
 
 class PoetryCb(CallbackData, prefix="poem"):

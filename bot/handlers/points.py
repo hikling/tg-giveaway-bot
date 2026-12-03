@@ -8,9 +8,17 @@ from datetime import UTC, datetime
 from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandObject, StateFilter
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+    ReplyParameters,
+    User,
+)
 from sqlalchemy import delete, func, select
 
+from bot.callbacks.factories import TransferCb
 from bot.db.base import get_sessionmaker
 from bot.db.models import Giveaway, GiveawayStatus, GroupSpeech, PointsGroup, PointsStockRelease
 from bot.filters.admin import IsAdmin
@@ -58,6 +66,38 @@ def points_menu():
             [button("💰 我的积分", "pts:wallet"), button("🎁 兑换咕咕嘎嘎号 · 20积分", "pts:shop")],
         ]
     )
+
+
+async def _is_group_admin(message: Message, user_id: int) -> bool:
+    member = await message.bot.get_chat_member(message.chat.id, user_id, request_timeout=5)
+    return member.status in {"administrator", "creator"}
+
+
+async def _notify_transfer(
+    message: Message, sender: User, recipient_id: int, recipient_name: str, units: int,
+    reply_to_message_id: int, *, edit_prompt: bool = False,
+) -> None:
+    sender_tag = user_mention(sender.id, sender.full_name)
+    recipient_tag = user_mention(recipient_id, recipient_name)
+    amount = points.fmt(units)
+    hint = "可以私聊机器人输入 /redeem 获取谷歌账户。"
+    notice = f"💸 {sender_tag} 给 {recipient_tag} 转账 {amount} 积分。\n{hint}"
+    try:
+        await message.bot.send_message(
+            recipient_id, f"💸 {sender_tag} 给你转账 {amount} 积分。\n{hint}", request_timeout=5,
+        )
+    except (TelegramAPIError, TimeoutError) as exc:
+        log.info("积分转账私信未送达，群组 %s（%s）", message.chat.id, type(exc).__name__)
+        notice += "\n私聊通知暂未送达，可直接打开机器人私聊。"
+    if edit_prompt:
+        try:
+            await message.edit_text(notice)
+            return
+        except (TelegramAPIError, TimeoutError):
+            pass
+    await message.answer(notice, reply_parameters=ReplyParameters(
+        message_id=reply_to_message_id, allow_sending_without_reply=True,
+    ))
 
 
 async def shop(message, uid):
@@ -149,7 +189,7 @@ def build_points_router():
                 "本群批量加分：/points7d [分值]，默认每人 1 分\n"
                 "指定群加分：/points7d 5 -1003511277189\n"
                 "群内转账：群管理员回复群友的消息，发送「转账 5」，从自己的余额扣分。"
-                "每位管理员每天可给同一位群友转一笔。",
+                "当天给同一位群友的首笔直接到账，第二笔起每次由发起人确认。",
                 scheduler,
             )
             return
@@ -186,11 +226,11 @@ def build_points_router():
         if m.sender_chat or sender is None or sender.is_bot:
             return
         try:
-            member = await m.bot.get_chat_member(m.chat.id, sender.id, request_timeout=5)
+            is_admin = await _is_group_admin(m, sender.id)
         except (TelegramAPIError, TimeoutError):
             await m.reply("暂时无法核对群管理员身份，请稍后重试。")
             return
-        if member.status not in {"administrator", "creator"}:
+        if not is_admin:
             return
 
         parts = m.text.strip().split(maxsplit=1)
@@ -221,29 +261,82 @@ def build_points_router():
                 )
             return
         try:
-            transferred = await points.transfer(m.chat.id, m.message_id, sender.id, recipient.id, units)
+            transferred = await points.transfer(
+                m.chat.id, m.message_id, sender.id, recipient.id, units,
+                recipient_name=recipient.full_name, reply_to_message_id=original.message_id,
+            )
         except points.RuleError as exc:
             await m.reply(str(exc))
             return
         if not transferred:
             return
 
-        sender_name = user_mention(sender.id, sender.full_name)
-        recipient_name = user_mention(recipient.id, recipient.full_name)
-        amount = points.fmt(units)
-        redeem_hint = "可以私聊机器人输入 /redeem 获取谷歌账户。"
-        group_notice = f"💸 {sender_name} 给 {recipient_name} 转账 {amount} 积分。\n{redeem_hint}"
-        try:
-            await m.bot.send_message(
-                recipient.id, f"💸 {sender_name} 给你转账 {amount} 积分。\n{redeem_hint}",
-                request_timeout=5,
-            )
-        except (TelegramAPIError, TimeoutError) as exc:
-            log.info("积分转账私信未送达，群组 %s（%s）", m.chat.id, type(exc).__name__)
-            group_notice += "\n私聊通知暂未送达，可直接打开机器人私聊。"
-        await m.answer(group_notice, reply_parameters=original.as_reply_parameters(allow_sending_without_reply=True))
+        if isinstance(transferred, points.TransferPrompt):
+            keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+                button("确认", TransferCb(action="yes", owner=sender.id, command_id=m.message_id).pack()),
+                button("取消", TransferCb(action="no", owner=sender.id, command_id=m.message_id).pack()),
+            ]])
+            try:
+                prompt = await m.answer(
+                    f"💸 给 {user_mention(recipient.id, recipient.full_name)} 转账 <b>{points.fmt(units)} 积分</b>\n"
+                    f"今天已给该用户转账{transferred.completed_today}次，是否再次转账？",
+                    reply_markup=keyboard, reply_parameters=original.as_reply_parameters(allow_sending_without_reply=True),
+                )
+            except (TelegramAPIError, TimeoutError):
+                await m.reply("转账正在等待确认。如果没看到确认按钮，请重新发送转账指令。")
+                return
+            if not await points.bind_transfer_prompt(m.chat.id, m.message_id, prompt.message_id):
+                with suppress(TelegramAPIError, TimeoutError):
+                    await prompt.delete()
+        else:
+            await _notify_transfer(m, sender, recipient.id, recipient.full_name, units, original.message_id)
         with suppress(TelegramAPIError, TimeoutError):
             await m.delete()
+
+    @router.callback_query(TransferCb.filter())
+    async def decide_transfer(cq: CallbackQuery, callback_data: TransferCb) -> None:
+        message, actor = cq.message, cq.from_user
+        if not isinstance(message, Message) or message.chat.type not in {"group", "supergroup"} or (
+            message.from_user is None or message.from_user.id != cq.bot.id or message.forward_origin
+        ):
+            await cq.answer("请在群里的原转账提示上操作。", show_alert=True)
+            return
+        if actor.is_bot or actor.id != callback_data.owner:
+            await cq.answer("只有发起这笔转账的管理员可以操作。", show_alert=True)
+            return
+        confirmed = callback_data.action == "yes"
+        if confirmed:
+            try:
+                is_admin = await _is_group_admin(message, actor.id)
+            except (TelegramAPIError, TimeoutError):
+                await cq.answer("暂时无法核对群管理员身份，请稍后重试。", show_alert=True)
+                return
+            if not is_admin:
+                await cq.answer("你当前不是本群管理员，无法确认转账。", show_alert=True)
+                return
+        markup = message.reply_markup
+        matches_keyboard = markup is not None and any(
+            item.callback_data == cq.data for row in markup.inline_keyboard for item in row
+        )
+        try:
+            request = await points.decide_transfer(
+                message.chat.id, callback_data.command_id, actor.id, message.message_id,
+                confirmed=confirmed, matches_keyboard=matches_keyboard,
+            )
+        except points.RuleError as exc:
+            await cq.answer(str(exc), show_alert=True)
+            return
+        notice = "转账成功。" if confirmed else "已取消转账。"
+        with suppress(TelegramAPIError, TimeoutError):
+            await cq.answer(notice)
+        if confirmed:
+            await _notify_transfer(
+                message, actor, request.recipient_id, request.recipient_name, request.units,
+                request.reply_to_message_id or request.command_id, edit_prompt=True,
+            )
+        else:
+            with suppress(TelegramAPIError, TimeoutError):
+                await message.edit_text("已取消本次转账，未扣除积分。")
 
     @router.message(PRIVATE, Command("baodi"), IsAdmin())
     async def report(m: Message):

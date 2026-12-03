@@ -1,25 +1,35 @@
 import asyncio
 from datetime import UTC, datetime, timedelta
+from itertools import count
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
-from aiogram import Bot, Dispatcher
+from aiogram import Bot
 from aiogram.exceptions import TelegramForbiddenError
-from aiogram.methods import DeleteMessage, GetChatMember, SendMessage
-from aiogram.types import Chat, Message, Update, User
+from aiogram.methods import (
+    AnswerCallbackQuery,
+    DeleteMessage,
+    EditMessageText,
+    GetChatMember,
+    SendMessage,
+)
+from aiogram.types import CallbackQuery, Chat, Message, Update, User
 from sqlalchemy import select
 
+from bot.db.base import get_engine, get_sessionmaker, init_db
 from bot.db.models import PointsEntry
 from bot.db.repo import add_admin
-from bot.handlers import build_router
+from bot.main import build_dispatcher
+from bot.service_scope import GROUP_ID
 from bot.services import points
 from bot.services.scheduler import GiveawayScheduler
 
-_GROUP = Chat(id=-100284001, type="supergroup")
+_GROUP = Chat(id=GROUP_ID, type="supergroup")
 _ADMIN = User(id=72801, is_bot=False, first_name="值班管理员")
 _RECIPIENT = User(id=72802, is_bot=False, first_name="群友小河")
+_OTHER_ADMIN = User(id=72803, is_bot=False, first_name="另一位管理员")
 
 
 @pytest_asyncio.fixture
@@ -29,23 +39,19 @@ async def transfer_bot(sessionmaker):
 
     async with Bot("777000:fake-token") as bot:
         scheduler = GiveawayScheduler(bot)
-        dispatcher = Dispatcher(scheduler=scheduler)
-        dispatcher.include_router(build_router())
+        dispatcher = build_dispatcher(bot)
+        dispatcher["scheduler"] = scheduler
+        message_ids = count(100)
+        posts = {}
+        bot_user = User(id=bot.id, is_bot=True, first_name="测试机器人")
+        target = Message(message_id=7, date=datetime.now(UTC), chat=_GROUP, from_user=_RECIPIENT, text="消息")
 
-        async def send(*, role="administrator", text="转账 2.5", message_id=8, update_id=1, fail_dm=False):
-            now = datetime.now(UTC)
-            target = Message(message_id=7, date=now, chat=_GROUP, from_user=_RECIPIENT, text="消息")
-            message = Message(
-                message_id=message_id, date=now, chat=_GROUP, from_user=_ADMIN,
-                text=text, reply_to_message=target,
-            )
-
+        async def feed(update, actor, role, fail_dm):
             async def telegram(_bot, method, timeout=None):
                 if isinstance(method, GetChatMember):
                     assert method.chat_id == _GROUP.id
-                    return SimpleNamespace(status=role if method.user_id == _ADMIN.id else "member")
-                if isinstance(method, DeleteMessage):
-                    assert method.chat_id == _GROUP.id
+                    return SimpleNamespace(status=role if method.user_id == actor.id else "member")
+                if isinstance(method, (AnswerCallbackQuery, DeleteMessage, EditMessageText)):
                     return True
                 assert isinstance(method, SendMessage)
                 if method.chat_id == _RECIPIENT.id:
@@ -55,13 +61,30 @@ async def transfer_bot(sessionmaker):
                 else:
                     assert method.chat_id == _GROUP.id
                     chat = _GROUP
-                return Message(message_id=9, date=now, chat=chat)
+                post = Message(message_id=next(message_ids), date=datetime.now(UTC), chat=chat,
+                               from_user=bot_user, reply_markup=method.reply_markup, text=method.text)
+                if method.reply_markup is not None:
+                    posts[id(method)] = post
+                return post
 
             bot.session.make_request = requests = AsyncMock(side_effect=telegram)
-            await dispatcher.feed_update(bot, Update(update_id=update_id, message=message))
+            await dispatcher.feed_update(bot, update)
             assert scheduler._scheduler.get_jobs() == []
             return [call.args[1] for call in requests.await_args_list]
 
+        async def send(*, role="administrator", text="转账 2.5", message_id=8, update_id=1, fail_dm=False):
+            message = Message(message_id=message_id, date=datetime.now(UTC), chat=_GROUP, from_user=_ADMIN,
+                              text=text, reply_to_message=target)
+            return await feed(Update(update_id=update_id, message=message), _ADMIN, role, fail_dm)
+
+        async def press(prompt, label, *, actor=_ADMIN, role="administrator", fail_dm=False):
+            button = next(b for row in prompt.reply_markup.inline_keyboard for b in row if b.text == label)
+            query_id = next(message_ids)
+            callback = CallbackQuery(id=str(query_id), from_user=actor, chat_instance="test-group",
+                                     data=button.callback_data, message=posts[id(prompt)])
+            return await feed(Update(update_id=query_id, callback_query=callback), actor, role, fail_dm)
+
+        send.press = press
         yield send
 
 
@@ -140,29 +163,131 @@ async def test_transfer_still_posts_to_group_if_private_notice_is_blocked(sessio
         assert await points.balance(session, _RECIPIENT.id) == 25
 
 
-async def test_three_admins_can_pay_the_same_user_once_each(sessionmaker):
+def _prompt(calls, completed):
+    prompt, = [m for m in calls if isinstance(m, SendMessage) and m.reply_markup is not None]
+    assert prompt.chat_id == _GROUP.id
+    assert f"今天已给该用户转账{completed}次，是否再次转账" in prompt.text.replace(" ", "")
+    assert [b.text for row in prompt.reply_markup.inline_keyboard for b in row] == ["确认", "取消"]
+    return prompt
+
+
+async def test_repeat_transfer_requires_owner_and_counts_only_successful_payments(sessionmaker, transfer_bot):
+    direct = await transfer_bot()
+    assert not any(m.reply_markup for m in direct if isinstance(m, SendMessage))
+    pending = _prompt(await transfer_bot(message_id=9), 1)
+    async with sessionmaker() as session:
+        assert [await points.balance(session, uid) for uid in (_ADMIN.id, _RECIPIENT.id)] == [75, 25]
+    for actor, role in ((_RECIPIENT, "member"), (_OTHER_ADMIN, "administrator")):
+        for action in ("确认", "取消"):
+            calls = await transfer_bot.press(pending, action, actor=actor, role=role)
+            assert any(isinstance(call, AnswerCallbackQuery) for call in calls)
+            assert not any(isinstance(call, (EditMessageText, DeleteMessage, SendMessage)) for call in calls)
+    approved = await transfer_bot.press(pending, "确认", fail_dm=True)
+    assert any(isinstance(call, SendMessage) and call.chat_id == _RECIPIENT.id for call in approved)
+    assert any(isinstance(call, EditMessageText) and not call.reply_markup and "/redeem" in call.text
+               for call in approved)
+    duplicate = await transfer_bot.press(pending, "确认")
+    assert not any(isinstance(call, SendMessage) and call.chat_id == _RECIPIENT.id for call in duplicate)
+    third = _prompt(await transfer_bot(message_id=10), 2)
+    canceled = await transfer_bot.press(third, "取消")
+    assert any(isinstance(call, EditMessageText) and "取消" in call.text and not call.reply_markup for call in canceled)
+    await transfer_bot.press(third, "确认")
+    next_payment = _prompt(await transfer_bot(message_id=11), 2)
+    async with sessionmaker() as session:
+        assert [await points.balance(session, uid) for uid in (_ADMIN.id, _RECIPIENT.id)] == [50, 50]
+    await transfer_bot.press(next_payment, "确认")
+    fourth = _prompt(await transfer_bot(message_id=12), 3)
+    await transfer_bot.press(fourth, "确认")
+    async with sessionmaker() as session:
+        assert [await points.balance(session, uid) for uid in (_ADMIN.id, _RECIPIENT.id)] == [0, 100]
+
+
+async def test_confirm_rechecks_current_admin_role_and_balance(sessionmaker, transfer_bot):
+    await transfer_bot()
+    second = _prompt(await transfer_bot(message_id=9), 1)
+    await transfer_bot.press(second, "确认", role="member")
+    third = _prompt(await transfer_bot(message_id=10), 1)
+    async with points.write() as session:
+        assert await points.balance(session, _RECIPIENT.id) == 25
+        await points.change(session, _ADMIN.id, -75, "spent", "测试")
+    await transfer_bot.press(third, "确认")
+    async with sessionmaker() as session:
+        assert [await points.balance(session, uid) for uid in (_ADMIN.id, _RECIPIENT.id)] == [0, 25]
+
+
+async def test_delivered_button_can_recover_if_its_binding_was_interrupted(transfer_bot, sessionmaker, monkeypatch):
+    await transfer_bot()
+    with monkeypatch.context() as patch:
+        patch.setattr(points, "bind_transfer_prompt", AsyncMock(return_value=True))
+        prompt = _prompt(await transfer_bot(message_id=9), 1)
+    with pytest.raises(points.RuleError, match="原确认消息"):
+        await points.decide_transfer(GROUP_ID, 9, _ADMIN.id, 999, confirmed=True)
+    approved = await transfer_bot.press(prompt, "确认")
+    receipt, = [m for m in approved if isinstance(m, EditMessageText)]
+    assert await points.bind_transfer_prompt(GROUP_ID, 9, receipt.message_id)
+    assert not await points.bind_transfer_prompt(GROUP_ID, 9, 999)
+    async with sessionmaker() as session:
+        assert [await points.balance(session, uid) for uid in (_ADMIN.id, _RECIPIENT.id)] == [50, 50]
+
+
+async def test_concurrent_confirm_and_cancel_commit_only_one_decision(sessionmaker):
+    async with points.write() as session:
+        await points.change(session, 11, 50, "funds", "测试")
+    assert await points.transfer(-1, 1, 11, 25, 10) is True
+    await points.transfer(-1, 2, 11, 25, 10)
+    assert await points.bind_transfer_prompt(-1, 2, 100)
+    approved, canceled = await asyncio.gather(
+        points.decide_transfer(-1, 2, 11, 100, confirmed=True),
+        points.decide_transfer(-1, 2, 11, 100, confirmed=False),
+        return_exceptions=True,
+    )
+    assert sum(isinstance(outcome, points.RuleError) for outcome in (approved, canceled)) == 1
+    posted = isinstance(approved, points.TransferPrompt)
+    async with sessionmaker() as session:
+        assert [await points.balance(session, uid) for uid in (11, 25)] == ([30, 20] if posted else [40, 10])
+        for side in ("in", "out"):
+            entry = await session.get(PointsEntry, f"transfer:-1:2:{side}")
+            assert (entry is not None) == posted
+
+
+async def test_each_admin_and_recipient_has_a_separate_first_payment(sessionmaker):
     admins = (11, 12, 13)
     async with points.write() as session:
         for uid in admins:
             await points.change(session, uid, 50, f"opening:{uid}", "测试")
-    assert all(await asyncio.gather(*(points.transfer(-1, uid, uid, 25, 10) for uid in admins)))
-    with pytest.raises(points.RuleError, match="今天已经给这位用户转过账"):
-        await points.transfer(-1, 40, 11, 25, 5)
+    assert await asyncio.gather(*(points.transfer(-1, uid, uid, 25, 10) for uid in admins)) == [True] * 3
+    pending = await points.transfer(-1, 40, 11, 25, 5)
+    assert isinstance(pending, points.TransferPrompt) and pending.completed_today == 1
     assert await points.transfer(-1, 11, 11, 25, 10) is False
     assert await points.transfer(-1, 41, 11, 26, 10) is True
     async with sessionmaker() as session:
         assert [await points.balance(session, uid) for uid in (*admins, 25, 26)] == [30, 40, 40, 30, 10]
 
 
-async def test_simultaneous_commands_from_one_admin_only_debit_once(sessionmaker):
+async def test_simultaneous_first_commands_and_replayed_confirmation_after_restart(sessionmaker):
     async with points.write() as session:
         await points.change(session, 11, 50, "opening:11", "测试")
     outcomes = await asyncio.gather(
         points.transfer(-1, 1, 11, 25, 10), points.transfer(-1, 2, 11, 25, 10), return_exceptions=True,
     )
-    assert outcomes.count(True) == 1 and sum(isinstance(r, points.RuleError) for r in outcomes) == 1
+    assert outcomes.count(True) == 1
+    pending, = [r for r in outcomes if isinstance(r, points.TransferPrompt)]
+    assert pending.completed_today == 1
+    assert await points.bind_transfer_prompt(-1, pending.command_id, 100)
     async with sessionmaker() as session:
         assert [await points.balance(session, uid) for uid in (11, 25)] == [40, 10]
+    db_url = get_engine().url.render_as_string()
+    await get_engine().dispose()
+    await init_db(db_url)
+    for chat, actor, prompt_id in ((-2, 11, 100), (-1, 12, 100), (-1, 11, 101)):
+        with pytest.raises(points.RuleError):
+            await points.decide_transfer(chat, pending.command_id, actor, prompt_id, confirmed=True)
+    outcomes = await asyncio.gather(*(
+        points.decide_transfer(-1, pending.command_id, 11, 100, confirmed=True) for _ in range(4)
+    ), return_exceptions=True)
+    assert sum(isinstance(r, points.TransferPrompt) for r in outcomes) == 1
+    async with get_sessionmaker()() as session:
+        assert [await points.balance(session, uid) for uid in (11, 25)] == [30, 20]
 
 
 async def test_replay_of_existing_incoming_receipt_cannot_debit_again(sessionmaker):
@@ -188,12 +313,17 @@ async def test_existing_receipts_count_for_the_original_admin_until_beijing_midn
             await points.change(session, sender, 50, f"opening:{sender}", "测试")
         await points.change(session, 11, -10, "transfer:-1:333:out", "积分转出", created_at=now)
         await points.change(session, 25, 10, "transfer:-1:333:in", "积分转入", created_at=now)
-    with pytest.raises(points.RuleError, match="今天已经给这位用户转过账"):
-        await points.transfer(-1, 334, 11, 25, 10)
+    pending = await points.transfer(-1, 334, 11, 25, 10)
+    assert pending.completed_today == 1
+    assert await points.bind_transfer_prompt(-1, 334, 100)
     assert await points.transfer(-1, 335, 12, 25, 10)
     now += timedelta(minutes=1)
     assert await points.transfer(-1, 333, 11, 25, 10) is False  # yesterday's command replayed
-    assert await points.transfer(-1, 336, 11, 25, 10)
-    assert await points.transfer(-1, 337, 12, 25, 10)
+    assert await points.transfer(-1, 336, 11, 25, 10) is True
+    assert await points.transfer(-1, 337, 12, 25, 10) is True
+    await points.decide_transfer(-1, 334, 11, 100, confirmed=True)
+    with pytest.raises(points.RuleError):
+        await points.decide_transfer(-1, 334, 11, 100, confirmed=True)
+    assert (await points.transfer(-1, 338, 11, 25, 10)).completed_today == 2
     async with sessionmaker() as session:
-        assert [await points.balance(session, uid) for uid in (11, 12, 25)] == [30, 30, 40]
+        assert [await points.balance(session, uid) for uid in (11, 12, 25)] == [20, 30, 50]

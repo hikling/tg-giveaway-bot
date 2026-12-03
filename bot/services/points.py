@@ -25,6 +25,7 @@ from bot.db.models import (
     PointsAwardBatch,
     PointsEntry,
     PointsGroup,
+    PointsTransferRequest,
     PointsWallet,
     ShopAccount,
 )
@@ -107,18 +108,57 @@ async def deduct(chat_id: int, message_id: int, admin_id: int, user_id: int, uni
         return await balance(session, user_id) if applied else None
 
 
-async def transfer(chat_id: int, message_id: int, sender_id: int, recipient_id: int, units: int) -> bool:
+@dataclass(frozen=True, slots=True)
+class TransferPrompt:
+    command_id: int
+    sender_id: int
+    recipient_id: int
+    recipient_name: str
+    reply_to_message_id: int | None
+    units: int
+    completed_today: int
+
+    @classmethod
+    def from_request(cls, row: PointsTransferRequest) -> TransferPrompt:
+        return cls(row.command_id, row.sender_id, row.recipient_id, row.recipient_name,
+                   row.reply_to_message_id, row.units, row.completed_today)
+
+
+async def _validate_transfer(s, sender_id: int, recipient_id: int, units: int) -> None:
+    if await blacklist_ids(s, (sender_id, recipient_id)):
+        raise RuleError("转账双方均须符合积分系统的使用条件。")
+    if await balance(s, sender_id) < units:
+        raise RuleError("可用积分不足。")
+
+
+async def _post_transfer(s, key: str, sender_id: int, recipient_id: int, units: int, now: datetime) -> None:
+    if not await change(s, sender_id, -units, f"{key}:out", "积分转出", created_at=now):
+        raise RuleError("这笔转账已处理。")
+    if not await change(s, recipient_id, units, f"{key}:in", "积分转入", created_at=now):
+        raise RuleError("这笔转账已处理。")
+
+
+async def transfer(
+    chat_id: int, message_id: int, sender_id: int, recipient_id: int, units: int,
+    *, recipient_name: str = "", reply_to_message_id: int | None = None,
+) -> bool | TransferPrompt:
     if units <= 0 or sender_id == recipient_id:
         raise RuleError("请向其他用户转入正数积分。")
     key = f"transfer:{chat_id}:{message_id}"
     async with write() as s:
+        now = datetime.now(UTC)
+        request = await s.get(PointsTransferRequest, (chat_id, message_id))
+        if request is not None and (
+            request.status != "pending" or request.prompt_message_id is not None
+            or (request.sender_id, request.recipient_id, request.units) != (sender_id, recipient_id, units)
+        ):
+            return False
         receipt = select(PointsEntry.key).where(PointsEntry.key.in_((f"{key}:out", f"{key}:in"))).limit(1)
         if await s.scalar(receipt) is not None:
             return False
-        if await blacklist_ids(s, (sender_id, recipient_id)):
-            raise RuleError("转账双方均须符合积分系统的使用条件。")
-        now = datetime.now(UTC)
+        await _validate_transfer(s, sender_id, recipient_id, units)
         start = day_start(now)
+        end = start + timedelta(days=1)
         # Each transfer has matching transfer:<chat>:<message>:in / :out receipts.
         # Look up the sender on the debit so existing transfers count after an upgrade.
         debit = aliased(PointsEntry)
@@ -127,18 +167,65 @@ async def transfer(chat_id: int, message_id: int, sender_id: int, recipient_id: 
             debit.user_id == sender_id,
             debit.reason == "积分转出",
         ).exists()
-        received_today = await s.scalar(select(PointsEntry.key).where(
+        completed_today = await s.scalar(select(func.count()).select_from(PointsEntry).where(
             PointsEntry.user_id == recipient_id,
             PointsEntry.reason == "积分转入",
             PointsEntry.created_at >= start,
-            PointsEntry.created_at < start + timedelta(days=1),
+            PointsEntry.created_at < end,
             from_sender,
-        ).limit(1))
-        if received_today is not None:
-            raise RuleError("你今天已经给这位用户转过账了，北京时间明天零点后可以再转。")
-        await change(s, sender_id, -units, f"{key}:out", "积分转出", created_at=now)
-        await change(s, recipient_id, units, f"{key}:in", "积分转入", created_at=now)
-    return True
+        ))
+        if request is not None:
+            # Retry an undelivered prompt with today's actual count, even across midnight.
+            request.completed_today = completed_today
+            return TransferPrompt.from_request(request)
+        if completed_today:
+            request = PointsTransferRequest(
+                chat_id=chat_id, command_id=message_id, sender_id=sender_id, recipient_id=recipient_id,
+                recipient_name=recipient_name[:160], reply_to_message_id=reply_to_message_id,
+                units=units, completed_today=completed_today,
+            )
+            s.add(request)
+            return TransferPrompt.from_request(request)
+        await _post_transfer(s, key, sender_id, recipient_id, units, now)
+        return True
+
+
+async def bind_transfer_prompt(chat_id: int, command_id: int, prompt_message_id: int) -> bool:
+    """Only the first delivered prompt can authorize this persisted command."""
+    async with write() as s:
+        row = await s.get(PointsTransferRequest, (chat_id, command_id))
+        if row is None or prompt_message_id <= 0:
+            return False
+        if row.status == "pending" and row.prompt_message_id is None:
+            row.prompt_message_id = prompt_message_id
+        return row.prompt_message_id == prompt_message_id
+
+
+async def decide_transfer(
+    chat_id: int, command_id: int, actor_id: int, prompt_message_id: int, *,
+    confirmed: bool, matches_keyboard: bool = False,
+) -> TransferPrompt:
+    async with write() as s:
+        row = await s.get(PointsTransferRequest, (chat_id, command_id))
+        if row is None:
+            raise RuleError("找不到这笔转账，请在原群操作。")
+        if row.sender_id != actor_id:
+            raise RuleError("只有发起转账的管理员可以操作。")
+        # A callback can arrive before sendMessage returns, or after a restart
+        # between delivery and binding. Only a button on the bot's own prompt
+        # may supply the missing message ID. Once bound, it cannot be replaced.
+        if row.prompt_message_id is None and matches_keyboard and prompt_message_id > 0:
+            row.prompt_message_id = prompt_message_id
+        if row.prompt_message_id is None or row.prompt_message_id != prompt_message_id:
+            raise RuleError("请在这笔转账的原确认消息上操作。")
+        if row.status != "pending":
+            raise RuleError("这笔转账已完成。" if row.status == "paid" else "这笔转账已取消。")
+        now = datetime.now(UTC)
+        if confirmed:
+            await _validate_transfer(s, row.sender_id, row.recipient_id, row.units)
+            await _post_transfer(s, f"transfer:{chat_id}:{command_id}", row.sender_id, row.recipient_id, row.units, now)
+        row.status = "paid" if confirmed else "canceled"
+        return TransferPrompt.from_request(row)
 
 
 def speech_key(uid, when):
