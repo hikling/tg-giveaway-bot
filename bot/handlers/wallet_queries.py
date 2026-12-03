@@ -2,6 +2,7 @@
 
 import asyncio
 from collections import OrderedDict
+from collections.abc import Awaitable, Callable
 from math import ceil
 from time import monotonic
 
@@ -22,6 +23,7 @@ class WalletQueries:
         self._expires: OrderedDict[int, float] = OrderedDict()
         self._reminded: set[int] = set()
         self._checkout_offered: set[int] = set()
+        self._checking_members: set[int] = set()
         self._groups: dict[tuple[int, int | None], list[Message]] = {}
 
     def admit(self, user_id: int, *, private_message: bool = False) -> tuple[int, bool]:
@@ -39,6 +41,19 @@ class WalletQueries:
         # No await between checking and recording admission on the dispatch loop.
         self._expires[user_id] = now + COOLDOWN_SECONDS
         return 0, False
+
+    async def admit_in_group(self, user_id: int, check_member: Callable[[], Awaitable[bool]] | None) -> bool:
+        if user_id in self._checking_members or self._expires.get(user_id, 0) > monotonic():
+            return False
+        if check_member is not None:
+            self._checking_members.add(user_id)
+            try:
+                if not await check_member():
+                    return False
+            finally:
+                self._checking_members.discard(user_id)
+        # A private query may have been admitted while Telegram checked membership.
+        return self.admit(user_id)[0] == 0
 
     def offer_checkout(self, user_id: int) -> bool:
         if user_id in self._checkout_offered:

@@ -31,6 +31,7 @@ from bot.prize_policy import CLAIM_WINDOW
 from bot.services import points
 from bot.services import prize as prize_service
 from bot.settings import Settings
+from bot.service_scope import GROUP_ID
 from bot.web.routes import register_web_routes
 from tests.conftest import ADMIN_ID, BOT_ID
 from tests.test_named_multi_publish import PostingBot
@@ -59,6 +60,8 @@ def admin_headers(
 @pytest_asyncio.fixture
 async def mini_app(sessionmaker):
     bot = PostingBot()
+    for uid in (ADMIN_ID, DB_ADMIN_ID):
+        bot.set_member(str(GROUP_ID), uid, "member")
     bot.set_member("@news", BOT_ID, "administrator")
     bot.set_member("-100222", BOT_ID, "administrator")
     bot.set_chat_menu_button = AsyncMock()
@@ -96,6 +99,43 @@ async def test_enabled_mini_app_serves_page_and_assets(mini_app):
         assert response.status == 200 and response.content_type in content_types
         content = await response.read()
         assert sha256(content).hexdigest()[:16] == version[1]
+
+
+async def test_keyword_rules_apply_immediately_and_require_current_membership(mini_app):
+    from bot.services.keyword_replies import match_reply
+
+    client, bot, _ = mini_app
+    url = "/admin/api/keywords"
+    headers = admin_headers()
+
+    async def save(keyword, reply, **fields):
+        return await client.post(url, headers=headers, json={
+            "action": "save", "keyword": keyword, "reply": reply, **fields,
+        })
+
+    assert await match_reply("VIP 兑换") is None
+    assert (await save("VIP", "普通")).status == 200
+    assert (await save("VIP 兑换", "<b>详情</b>")).status == 200
+    assert (await save("vIp", "重复")).status == 409
+    assert await match_reply("怎么进行 vIp 兑换？") == "<b>详情</b>"
+    rows = (await (await client.get(url, headers=headers)).json())["items"]
+    assert [row["keyword"] for row in rows] == ["VIP", "VIP 兑换"]
+    short_id, long_id = [r["id"] for r in rows]
+    assert (await save("VIP 兑换", "新内容", id=long_id, enabled=False)).status == 200
+    assert await match_reply("VIP 兑换") == "普通"
+    assert (await save("VIP 兑换", "新内容", id=long_id)).status == 200
+    assert await match_reply("VIP 兑换") == "新内容"
+    bot.set_member(str(GROUP_ID), ADMIN_ID, "left")
+    assert (await client.get(url, headers=headers)).status == 403
+    assert (await save("VIP", "越权更新", id=short_id)).status == 403
+    assert (await client.post(url, headers=headers, json={"action": "remove", "id": long_id})).status == 403
+    assert await match_reply("VIP 兑换") == "新内容"
+    bot.set_member(str(GROUP_ID), ADMIN_ID, "member")
+    assert (await client.post(url, headers=headers, json={"action": "remove", "id": long_id})).status == 200
+    assert await match_reply("VIP 兑换") == "普通"
+    assert (await save("到账", "新规则")).status == 200
+    assert (await save("VIP 兑换", "过期编辑", id=long_id)).status == 404
+    assert await match_reply("到账") == "新规则"
 
 
 async def test_gate_distribution_counts_only_verified_and_uses_upper_middle(sessionmaker, new_giveaway):

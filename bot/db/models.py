@@ -343,6 +343,7 @@ class PointsRedPacket(Base):
     message_id: Mapped[int | None] = mapped_column(BigInteger)
     sender_id: Mapped[int] = mapped_column(BigInteger)
     sender_name: Mapped[str] = mapped_column(String(64))
+    blessing: Mapped[str | None] = mapped_column(String(160))
     amounts: Mapped[list[int]] = mapped_column(JSON)
     claims: Mapped[list[dict]] = mapped_column(JSON, default=list)
     expires_at: Mapped[datetime] = mapped_column(UTCDateTime)
@@ -354,6 +355,15 @@ class PointsRedPacket(Base):
         Index("ix_points_red_packets_expiry", "closed", "expires_at"),
         Index("ix_points_red_packets_open_chat", "chat_id", sqlite_where=closed.is_(None)),
     )
+
+
+class KeywordReply(Base):
+    __tablename__ = "keyword_replies"
+    __table_args__ = {"sqlite_autoincrement": True}
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    keyword: Mapped[str] = mapped_column(String(80, collation="NOCASE"), unique=True)
+    reply: Mapped[str] = mapped_column(Text)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
 
 
 class JoinGate(Base):

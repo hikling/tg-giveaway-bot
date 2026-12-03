@@ -46,11 +46,11 @@ async def transfer_bot(sessionmaker):
         bot_user = User(id=bot.id, is_bot=True, first_name="测试机器人")
         target = Message(message_id=7, date=datetime.now(UTC), chat=_GROUP, from_user=_RECIPIENT, text="消息")
 
-        async def feed(update, actor, role, fail_dm):
+        async def feed(update, actor, role, fail_dm, recipient_role="member"):
             async def telegram(_bot, method, timeout=None):
                 if isinstance(method, GetChatMember):
                     assert method.chat_id == _GROUP.id
-                    return SimpleNamespace(status=role if method.user_id == actor.id else "member")
+                    return SimpleNamespace(status=role if method.user_id == actor.id else recipient_role)
                 if isinstance(method, (AnswerCallbackQuery, DeleteMessage, EditMessageText)):
                     return True
                 assert isinstance(method, SendMessage)
@@ -72,10 +72,11 @@ async def transfer_bot(sessionmaker):
             assert scheduler._scheduler.get_jobs() == []
             return [call.args[1] for call in requests.await_args_list]
 
-        async def send(*, role="administrator", text="转账 2.5", message_id=8, update_id=1, fail_dm=False):
+        async def send(*, role="administrator", text="转账 2.5", message_id=8, update_id=1,
+                       fail_dm=False, recipient_role="member"):
             message = Message(message_id=message_id, date=datetime.now(UTC), chat=_GROUP, from_user=_ADMIN,
                               text=text, reply_to_message=target)
-            return await feed(Update(update_id=update_id, message=message), _ADMIN, role, fail_dm)
+            return await feed(Update(update_id=update_id, message=message), _ADMIN, role, fail_dm, recipient_role)
 
         async def press(prompt, label, *, actor=_ADMIN, role="administrator", fail_dm=False):
             button = next(b for row in prompt.reply_markup.inline_keyboard for b in row if b.text == label)
@@ -228,6 +229,66 @@ async def test_delivered_button_can_recover_if_its_binding_was_interrupted(trans
     assert not await points.bind_transfer_prompt(GROUP_ID, 9, 999)
     async with sessionmaker() as session:
         assert [await points.balance(session, uid) for uid in (_ADMIN.id, _RECIPIENT.id)] == [50, 50]
+
+
+async def test_ordinary_member_can_tip_only_within_current_balance(transfer_bot, sessionmaker):
+    calls = await transfer_bot(text="打赏 2", role="member")
+    assert any(isinstance(m, SendMessage) and "2 积分，已到账" in m.text for m in calls)
+    replay = await transfer_bot(text="打赏 2", role="member", update_id=2)
+    assert not any(isinstance(m, SendMessage) for m in replay)
+    refused = await transfer_bot(text="打赏 2", role="member", message_id=9)
+    assert any(isinstance(m, SendMessage) and "1.6 分" in m.text for m in refused)
+    absent = await transfer_bot(text="打赏 0.5", role="left", message_id=10)
+    assert not any(isinstance(m, SendMessage) for m in absent)
+    departed = await transfer_bot(text="打赏 0.5", role="member", recipient_role="left", message_id=11)
+    assert any(isinstance(m, SendMessage) and "仍在群里" in m.text for m in departed)
+    async with sessionmaker() as s:
+        assert [await points.balance(s, uid) for uid in (_ADMIN.id, _RECIPIENT.id)] == [80, 20]
+
+
+async def test_concurrent_tips_count_receipts_across_senders_and_reset_at_beijing_midnight(sessionmaker, monkeypatch):
+    before = datetime(2026, 12, 3, 15, 59, tzinfo=UTC)
+    clock = before
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock.astimezone(tz)
+
+    monkeypatch.setattr(points, "datetime", Clock)
+    async with points.write() as s:
+        for uid in range(20, 40):
+            await points.change(s, uid, 53, f"seed:{uid}", "初始积分")
+    with pytest.raises(points.RuleError, match="20%"):
+        await points.tip(GROUP_ID, 1, 20, 99, 11)
+    with pytest.raises(points.RuleError, match="其他"):
+        await points.tip(GROUP_ID, 1, 20, 20, 10)
+    results = await asyncio.gather(*(points.tip(GROUP_ID, uid, uid, 99, 10) for uid in range(20, 40)),
+                                   return_exceptions=True)
+    assert results.count(True) == 10
+    assert sum(isinstance(r, points.RuleError) and "10 次" in str(r) for r in results) == 10
+    first = 20 + results.index(True)
+    assert await points.tip(GROUP_ID, first, first, 99, 10) is False
+    async with sessionmaker() as s:
+        assert await points.balance(s, 99) == 100
+        assert sum([await points.balance(s, uid) for uid in range(20, 40)]) == 960
+    clock = before + timedelta(minutes=1)
+    assert await points.tip(GROUP_ID, 100, first, 99, 8)
+    assert await points.tip(GROUP_ID, first, first, 99, 10) is False
+
+
+async def test_same_sender_concurrent_tips_recheck_balance_and_large_tips(sessionmaker):
+    units = points.parse_units("20000", for_tip=True)
+    assert units == 200000
+    async with points.write() as s:
+        await points.change(s, 11, 5 * units, "seed", "初始积分")
+    results = await asyncio.gather(points.tip(GROUP_ID, 1, 11, 21, units),
+                                   points.tip(GROUP_ID, 2, 11, 22, units), return_exceptions=True)
+    assert results.count(True) == 1
+    assert sum(isinstance(r, points.RuleError) for r in results) == 1
+    async with sessionmaker() as s:
+        assert await points.balance(s, 11) == 4 * units
+        assert await points.balance(s, 21) + await points.balance(s, 22) == units
 
 
 async def test_concurrent_confirm_and_cancel_commit_only_one_decision(sessionmaker):

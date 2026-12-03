@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import re
 from contextlib import suppress
 from math import ceil
@@ -10,6 +11,7 @@ from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 from aiogram.types import CallbackQuery, Message
 
 from bot.handlers.common import answer_notice
+from bot.service_scope import member_access
 from bot.services import points, red_packets
 from bot.services.red_packets import RedPacketButton
 from bot.services.scheduler import GiveawayScheduler
@@ -22,6 +24,7 @@ def build_red_packet_router() -> Router:
     # Only membership checks in progress hold these keys. No ledger or Telegram
     # state is cached; a failed check immediately releases the user and slot.
     pending: set[tuple[int, int, int, str, int]] = set()
+    feedback_check = asyncio.Lock()
     membership_retry_at = 0.0
 
     @router.message(F.chat.type.in_(_GROUPS), F.text.strip().regexp(r"^红包(?:\s|$)"), ~F.forward_origin, ~F.via_bot)
@@ -29,14 +32,15 @@ def build_red_packet_router() -> Router:
         sender = message.from_user
         if sender is None or sender.is_bot or message.sender_chat:
             return
-        args = message.text.strip().split(maxsplit=1)
-        value = re.sub(r"\s*(?:积分|分)$", "", args[1]) if len(args) == 2 else ""
-        units = points.parse_units(value)
+        match = re.fullmatch(r"红包\s+([0-9]+(?:\.[0-9]+)?)(?:\s*(?:积分|分)(?=\s|$))?(?:\s+(.+))?",
+                             message.text.strip(), flags=re.DOTALL)
+        units = points.parse_units(match[1]) if match else None
         if units is None:
-            await answer_notice(message, "发送「红包 50」即可从自己的余额发出 50 积分红包。", scheduler)
+            await answer_notice(message, "发送「红包 50」或「红包 50 祝大家好运」即可发出积分红包。", scheduler)
             return
         try:
-            packet = await red_packets.open_packet(message.chat.id, message.message_id, sender.id, sender.full_name, units)
+            packet = await red_packets.open_packet(message.chat.id, message.message_id, sender.id,
+                                                   sender.full_name, units, match[2])
         except points.RuleError as exc:
             await answer_notice(message, str(exc), scheduler)
             return
@@ -58,8 +62,8 @@ def build_red_packet_router() -> Router:
         if scheduler is not None:
             scheduler.schedule_group_message_deletion(message.chat.id, message.message_id)
 
-    @router.callback_query(RedPacketButton.filter())
-    async def on_click(query: CallbackQuery, callback_data: RedPacketButton) -> None:
+    @router.callback_query(RedPacketButton.filter(), flags={"checks_group_member": True})
+    async def on_click(query: CallbackQuery, callback_data: RedPacketButton, require_group_member: bool = False) -> None:
         nonlocal membership_retry_at
         message = query.message
         if (
@@ -67,7 +71,10 @@ def build_red_packet_router() -> Router:
             or message.from_user is None or message.from_user.id != query.bot.id
             or message.forward_origin or query.from_user.is_bot
         ):
-            await query.answer("请在群内原红包消息上操作。", show_alert=True)
+            if require_group_member:
+                await query.answer()
+            else:
+                await query.answer("请在群内原红包消息上操作。", show_alert=True)
             return
 
         chat_id, message_id, packet_id = message.chat.id, message.message_id, callback_data.packet_id
@@ -77,15 +84,22 @@ def build_red_packet_router() -> Router:
             keys.add((chat_id, message_id, packet_id, "slot", callback_data.slot))
         if pending.intersection(keys):
             with suppress(TelegramAPIError, TimeoutError):
-                await query.bot.answer_callback_query(query.id, text="正在处理领取请求，请稍后再试。", request_timeout=4)
+                notice = None if require_group_member else "正在处理领取请求，请稍后再试。"
+                await query.bot.answer_callback_query(query.id, text=notice, request_timeout=4)
             return
 
         pending.update(keys)
+        verified = False
+        precheck_failed = False
         try:
             wait = ceil(membership_retry_at - monotonic())
             if wait > 0:
                 raise points.RuleError(f"群成员查询暂时限流，请在 {wait} 秒后重试。")
-            await red_packets.check_click(packet_id, chat_id, message_id, callback_data.slot, user.id)
+            try:
+                await red_packets.check_click(packet_id, chat_id, message_id, callback_data.slot, user.id)
+            except points.RuleError:
+                precheck_failed = True
+                raise
             try:
                 member = await query.bot.get_chat_member(chat_id, user.id, request_timeout=4)
             except TelegramRetryAfter as exc:
@@ -95,13 +109,14 @@ def build_red_packet_router() -> Router:
             except (TelegramAPIError, TimeoutError) as exc:
                 raise points.RuleError("暂时无法核对群成员身份，请重试。") from exc
             admin = member.status in {"administrator", "creator"}
+            verified = admin or member.status == "member" or (member.status == "restricted" and member.is_member)
             if callback_data.slot == red_packets.STOP:
                 if not admin:
                     raise points.RuleError("只有本群管理员可以终止红包。")
                 await red_packets.stop_packet(packet_id, chat_id, message_id)
                 notice = "红包已终止，剩余积分已退回。"
             else:
-                if not (admin or member.status == "member" or (member.status == "restricted" and member.is_member)):
+                if not verified:
                     raise points.RuleError("只有本群成员可以抢红包。")
                 amount = await red_packets.grab(packet_id, chat_id, message_id, callback_data.slot, user.id, user.full_name)
                 if amount < 0:
@@ -112,7 +127,14 @@ def build_red_packet_router() -> Router:
             notice = str(exc)
         finally:
             pending.difference_update(keys)
+        if require_group_member and not verified:
+            # Give a member their rejection reason without queuing a lookup for every stale click.
+            if precheck_failed and not feedback_check.locked():
+                async with feedback_check:
+                    verified = await member_access(query.bot, user.id)
+            if not verified:
+                notice = None
         with suppress(TelegramAPIError, TimeoutError):
-            await query.bot.answer_callback_query(query.id, text=notice, show_alert=True, request_timeout=4)
+            await query.bot.answer_callback_query(query.id, text=notice, show_alert=bool(notice), request_timeout=4)
 
     return router

@@ -11,6 +11,7 @@ from aiohttp import web
 from pydantic import BaseModel, ValidationError
 
 from bot.filters.admin import is_admin
+from bot.service_scope import is_service_member
 
 Payload = TypeVar("Payload", bound=BaseModel)
 SESSION_LIFETIME = timedelta(hours=8)
@@ -41,6 +42,8 @@ _FIELD_LABELS = {
     "group": "群组",
     "kind": "地点类型",
     "reference": "地点引用",
+    "keyword": "关键词",
+    "reply": "回复内容",
 }
 
 _TIER_SUBFIELD_LABELS = {
@@ -124,6 +127,12 @@ async def _admin_id(request: web.Request) -> int:
         raise AdminError("登录已失效，请关闭后重新打开小程序。", 401)
     if not await is_admin(data.user.id, settings.admin_ids):
         raise AdminError("此页面仅供抽奖管理员使用。", 403)
+    try:
+        member = await is_service_member(request.app["bot"], data.user.id)
+    except (TelegramAPIError, TimeoutError) as exc:
+        raise AdminError("暂时无法核对服务群成员身份，请稍后重试。", 503) from exc
+    if not member:
+        raise AdminError("此页面仅供服务群内的管理员使用。", 403)
     return data.user.id
 
 

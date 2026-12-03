@@ -68,6 +68,7 @@ async def test_mini_app_validation_reports_exact_field_without_leaking_codes(ses
         mini_app_base_url="https://mini.example.com",
     )
     app["bot"] = AsyncMock()
+    app["bot"].get_chat_member.return_value = SimpleNamespace(status="member")
     app["scheduler"] = SimpleNamespace(schedule=lambda *a, **kw: None, cancel=lambda *a, **kw: None)
     register_web_routes(app)
 

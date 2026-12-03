@@ -6,6 +6,7 @@ import asyncio
 import re
 import secrets
 from collections import OrderedDict
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
@@ -47,18 +48,22 @@ SPEECH_RECORD_COOLDOWN = timedelta(minutes=30)
 ACTIVE_SPEECH_WINDOW = timedelta(days=7)
 EXPIRY_BATCH_SIZE = 64
 _AMOUNT_RE = re.compile(r"[0-9]{1,5}(?:\.[0-9])?")
+_TIP_AMOUNT_RE = re.compile(r"[0-9]{1,18}(?:\.[0-9])?")
+_MAX_WALLET_UNITS = 2**63 - 1
 
 
 class RuleError(ValueError):
     pass
 
 
-def parse_units(value: str) -> int | None:
-    if not _AMOUNT_RE.fullmatch(value):
+def parse_units(value: str, *, for_tip: bool = False) -> int | None:
+    pattern = _TIP_AMOUNT_RE if for_tip else _AMOUNT_RE
+    if not pattern.fullmatch(value):
         return None
     whole, _, fraction = value.partition(".")
     units = int(whole) * 10 + int(fraction or "0")
-    return units if 1 <= units <= 100_000 else None
+    maximum = _MAX_WALLET_UNITS if for_tip else 100_000
+    return units if 1 <= units <= maximum else None
 
 
 def fmt(units: int) -> str:
@@ -100,6 +105,8 @@ async def change(s, uid, units, key, reason, *, created_at=None):
     total = (wallet.units if wallet else 0) + units
     if total < 0:
         raise RuleError("可用积分不足。")
+    if total > _MAX_WALLET_UNITS:
+        raise RuleError("钱包余额已达存储上限。")
     if wallet is None:
         s.add(PointsWallet(user_id=uid, units=total))
     else:
@@ -145,6 +152,32 @@ async def _post_transfer(s, key: str, sender_id: int, recipient_id: int, units: 
         raise RuleError("这笔转账已处理。")
     if not await change(s, recipient_id, units, f"{key}:in", "积分转入", created_at=now):
         raise RuleError("这笔转账已处理。")
+
+
+async def tip(chat_id: int, message_id: int, sender_id: int, recipient_id: int, units: int) -> bool:
+    if units <= 0 or sender_id == recipient_id:
+        raise RuleError("请向其他群友打赏正数积分。")
+    key = f"tip:{chat_id}:{message_id}"
+    async with write() as session:
+        if await session.get(PointsEntry, key + ":out") is not None:
+            return False
+        if await blacklist_ids(session, (sender_id, recipient_id)):
+            raise RuleError("打赏双方均须符合积分系统的使用条件。")
+        maximum = (await balance(session, sender_id)) // 5
+        if units > maximum:
+            raise RuleError(f"每次打赏最多为当前可用积分的 20%，你本次最多可打赏 {fmt(maximum)} 分。")
+        now = datetime.now(UTC)
+        start = day_start(now)
+        received = await session.scalar(select(func.count()).select_from(PointsEntry).where(
+            PointsEntry.user_id == recipient_id, PointsEntry.reason == "收到打赏",
+            PointsEntry.created_at >= start, PointsEntry.created_at < start + timedelta(days=1),
+        ))
+        if received >= 10:
+            raise RuleError("对方今天已收到 10 次打赏，请北京时间零点后再试。")
+        await change(session, sender_id, -units, key + ":out", "打赏群友", created_at=now)
+        if not await change(session, recipient_id, units, key + ":in", "收到打赏", created_at=now):
+            raise RuleError("这笔打赏已处理。")
+        return True
 
 
 async def transfer(
@@ -275,7 +308,8 @@ def _remember_speech(cache: OrderedDict[tuple[int, int], datetime], key: tuple[i
         cache.popitem(last=False)
 
 
-async def record_speech(chat: int, uid: int, when: datetime) -> None:
+async def record_speech(chat: int, uid: int, when: datetime, *,
+                        check_member: Callable[[], Awaitable[bool]] | None = None) -> None:
     """记录已开启积分群的成员发言时间，供 7 天活跃奖励统计，不直接加分。"""
     when = _as_utc(when)
     sm = get_sessionmaker()
@@ -295,6 +329,10 @@ async def record_speech(chat: int, uid: int, when: datetime) -> None:
         if row is not None and row.last_spoke_at > when - SPEECH_RECORD_COOLDOWN:
             _remember_speech(cache, key, row.last_spoke_at)
             return
+    # Ordinary chatter needs no Telegram lookup when there is nothing to record.
+    # Release the read connection before checking permission to write.
+    if check_member is not None and not await check_member():
+        return
     async with write() as s:
         group = await s.get(PointsGroup, chat)
         if not group or await is_blacklisted(s, uid):

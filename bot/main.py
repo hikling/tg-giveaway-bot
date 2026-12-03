@@ -12,7 +12,7 @@ from aiohttp import web
 
 from bot.draft_storage import DraftStorage
 from bot.i18n import load_locales
-from bot.service_scope import service_request, service_update
+from bot.service_scope import group_access, service_request, service_update
 from bot.settings import get_settings
 
 log = logging.getLogger("bot")
@@ -79,6 +79,8 @@ def build_dispatcher(bot: Bot) -> Dispatcher:
     bot.session.middleware(service_request)
     dp = Dispatcher(storage=DraftStorage(), disable_fsm=True)
     dp.update.outer_middleware(service_update)
+    dp.message.middleware(group_access)
+    dp.callback_query.middleware(group_access)
     # Persist a draft only after the originating chat has passed the location check.
     dp.update.outer_middleware(dp.fsm)
     dp.include_router(build_router())

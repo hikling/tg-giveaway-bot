@@ -9,7 +9,7 @@ from typing import Annotated, Literal
 
 from aiogram import Bot, Router
 from aiogram.enums import ChatType
-from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters.callback_data import CallbackData
 from aiogram.types import (
     CallbackQuery,
@@ -39,32 +39,7 @@ class JoinGateCb(CallbackData, prefix="join_gate"):
     applicant_id: DatabaseId
 
 
-async def _send_request_notice(
-    bot: Bot, group_id: int, user_chat_id: int, uid: int, text: str,
-    *, markup: InlineKeyboardMarkup | None = None,
-) -> None:
-    try:
-        try:
-            await bot.send_message(
-                user_chat_id, text, reply_markup=markup, link_preview_options={"is_disabled": True},
-                request_timeout=2,
-            )
-        except (TelegramBadRequest, TelegramForbiddenError):
-            if user_chat_id == uid:
-                raise
-            # The request's temporary chat may have expired. A user who has
-            # previously started the bot may still be reachable in their inbox.
-            await bot.send_message(
-                uid, text, reply_markup=markup, link_preview_options={"is_disabled": True},
-                request_timeout=2,
-            )
-    except (TelegramAPIError, TimeoutError) as exc:
-        log.info("入群验证私信未送达，群组 %s，%s", group_id, type(exc).__name__)
-
-
-async def _verify(
-    bot: Bot, group_id: int, uid: int, *, notify_chat_id: int | None = None,
-) -> tuple[_Verdict, JoinGate | None]:
+async def _verify(bot: Bot, group_id: int, uid: int) -> tuple[_Verdict, JoinGate | None]:
     guard = member_lock(group_id, uid)
     if guard.locked():
         return "checking", None
@@ -83,7 +58,7 @@ async def _verify(
 
         current = rule
         try:
-            async with asyncio.timeout(11 if notify_chat_id is not None else 6), gate_access(group_id).approval():
+            async with asyncio.timeout(6), gate_access(group_id).approval():
                 current = await get_rule(group_id)
                 if current is None or not current.channels:
                     return "disabled", None
@@ -93,14 +68,6 @@ async def _verify(
                     return "retry", current
                 if missing:
                     return "missing", current
-                if notify_chat_id is not None:
-                    # Telegram may withdraw the temporary chat as soon as the
-                    # request is approved, so notify after checking and before approval.
-                    await _send_request_notice(
-                        bot, group_id, notify_chat_id, uid,
-                        f"✅ <b>{esc(current.title)}</b> 频道验证通过\n\n"
-                        "已核对全部必加频道，正在批准你的入群申请。请返回群组查看。",
-                    )
                 if await bot.approve_chat_join_request(group_id, uid, request_timeout=5):
                     return "approved", current
         except TelegramBadRequest as exc:
@@ -148,12 +115,8 @@ def build_join_gate_router() -> Router:
                 log.info("入群审核请求暂无法排队，群组 %s，%s", request.chat.id, type(exc).__name__)
                 return
 
-        verdict, rule = await _verify(bot, request.chat.id, uid, notify_chat_id=request.user_chat_id)
-        if verdict not in {"missing", "retry"} or rule is None:
-            return
-
-        text, markup = _prompt(rule, JoinGateCb(group_id=request.chat.id, applicant_id=uid))
-        await _send_request_notice(bot, request.chat.id, request.user_chat_id, uid, text, markup=markup)
+        # Pending applicants may be approved, but cannot use the bot's private inbox.
+        await _verify(bot, request.chat.id, uid)
 
     @router.callback_query(JoinGateCb.filter())
     async def on_recheck(query: CallbackQuery, callback_data: JoinGateCb, bot: Bot) -> None:

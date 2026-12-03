@@ -66,6 +66,7 @@ _LIGHTWEIGHT_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("giveaway_posts", "pin_pending", "BOOLEAN NOT NULL DEFAULT 0"),
     ("giveaway_channel_posts", "unpin_pending", "BOOLEAN NOT NULL DEFAULT 0"),
     ("points_groups", "enabled_at", "DATETIME"),
+    ("points_red_packets", "blessing", "VARCHAR(160)"),
     ("points_accounts", "partner_id", "INTEGER REFERENCES points_accounts(id)"),
     ("join_gate_restrictions", "expires_at", "DATETIME"),
     ("join_gate_restrictions", "retry_at", "DATETIME"),

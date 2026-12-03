@@ -1,6 +1,7 @@
 import asyncio
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
+from types import SimpleNamespace
 
 import pytest
 from aiogram import Bot
@@ -46,6 +47,7 @@ async def test_command_posts_its_own_photo_then_confirms_color_privately(session
     post = Message(chat=group, message_id=100, date=now)
     async with Bot("7823123:fake-token") as bot:
         bot.session.make_request = sender = AsyncMock(return_value=post)
+        bot.get_chat_member = AsyncMock(return_value=SimpleNamespace(status="member"))
         dp = build_dispatcher(bot)
         dp["scheduler"] = GiveawayScheduler(bot)
         command = Message(chat=group, from_user=people[0], date=now, message_id=7, text="黑白 2")

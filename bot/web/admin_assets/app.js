@@ -421,7 +421,7 @@ async function openPage(page, id) {
     for (const tab of navigation.querySelectorAll("button")) {
         tab.setAttribute("aria-pressed", String(tab.dataset.page === page));
     }
-    setBack(topLevel ? null : () => openPage(page === "join-gates" ? "access" : "list"));
+    setBack(topLevel ? null : () => openPage(["join-gates", "keywords"].includes(page) ? "access" : "list"));
     content.setAttribute("aria-busy", "true");
     content.replaceChildren(skeletonCards(page === "list" ? 3 : 2));
     window.scrollTo(0, 0);
@@ -436,6 +436,9 @@ async function openPage(page, id) {
         } else if (page === "redemptions") {
             const log = await api("/redemptions?page=" + (id || 1));
             if (version === navigationVersion) renderRedemptions(log);
+        } else if (page === "keywords") {
+            const data = await api("/keywords");
+            if (version === navigationVersion) renderKeywords(data.items);
         } else if (page === "access") {
             const data = await api("/access");
             if (version === navigationVersion) renderAccess(data);
@@ -2102,11 +2105,80 @@ function renderJoinGates(initialRules) {
         panel("进群后验证",
             element("p", "超级群可继续使用原群链接。从公开入口或普通邀请链接加入后，若有必加频道尚未加入，机器人会暂时限制该成员发言，并在群里发验证按钮。加入频道后点按钮即可解除限制。"),
             element("p", "机器人需在群组和必加频道担任管理员。超级群进行进群后验证需授予「封禁用户」权限。", "hint"),
-            element("p", "生成审批链接需授予「邀请用户」权限。Telegram 基础群请使用审批链接，让申请者先在私聊验证再进群。", "hint"),
+            element("p", "审批链接需要「邀请用户」权限。请让申请者先加入必加频道，再提交入群申请。机器人仅向已入群成员提供私聊功能。", "hint"),
         ),
         formPanel,
         panel("已启用的群组", list),
     );
+}
+
+function renderKeywords(items) {
+    const version = navigationVersion;
+    let editing = null;
+    const form = element("form", undefined, "stack");
+    const keywordLabel = textField("关键词", {name: "keyword", required: true, maxLength: 80});
+    const keyword = keywordLabel.querySelector("input");
+    const replyLabel = element("label", "回复内容");
+    const reply = element("textarea");
+    Object.assign(reply, {name: "reply", required: true, maxLength: 2000, rows: 3});
+    replyLabel.append(reply);
+    const enabledLabel = element("label", undefined, "choice-card");
+    const enabled = element("input");
+    Object.assign(enabled, {type: "checkbox", checked: true});
+    enabledLabel.append(enabled, " 启用规则");
+    const errors = element("p", "", "form-error");
+    errors.setAttribute("role", "alert");
+    errors.tabIndex = -1;
+    errors.hidden = true;
+    const save = button("新增规则", "primary");
+    save.type = "submit";
+    const cancel = button("取消编辑", "secondary", () => edit(null));
+    cancel.hidden = true;
+    const actions = element("div", undefined, "button-row");
+    actions.append(save, cancel);
+    form.append(keywordLabel, replyLabel, enabledLabel, errors, actions);
+    function edit(rule) {
+        editing = rule;
+        keyword.value = rule?.keyword || "";
+        reply.value = rule?.reply || "";
+        enabled.checked = rule?.enabled ?? true;
+        save.querySelector("span").textContent = rule ? "保存修改" : "新增规则";
+        cancel.hidden = !rule;
+        formError(errors);
+        keyword.focus();
+    }
+    async function persist(control, payload) {
+        await withButton(control, "处理中…", async () => {
+            const result = await api("/keywords", payload);
+            if (version === navigationVersion) {
+                await openPage("keywords");
+                announce(result.message);
+            }
+        }, errors);
+    }
+    form.addEventListener("submit", event => {
+        event.preventDefault();
+        persist(save, {action: "save", id: editing?.id ?? null, keyword: keyword.value.trim(),
+                       reply: reply.value.trim(), enabled: enabled.checked});
+    });
+    const list = panel("已配置的规则");
+    if (!items.length) list.append(element("p", "暂无关键词规则。", "hint"));
+    for (const rule of items) {
+        const row = element("article", undefined, "panel stack");
+        const buttons = element("div", undefined, "button-row");
+        const remove = button("删除", "quiet danger-text", async () => {
+            if (await confirmAction("删除关键词规则？", rule.keyword, "删除", true)) {
+                await persist(remove, {action: "remove", id: rule.id});
+            }
+        });
+        buttons.append(button("编辑", "secondary", () => edit(rule)), remove);
+        row.append(element("strong", rule.keyword), element("span", rule.enabled ? "已启用" : "已停用", "hint"),
+                   element("p", rule.reply, "prewrap"), buttons);
+        list.append(row);
+    }
+    content.replaceChildren(sectionHeading("关键词回复", "权限与风控"),
+        panel("群消息匹配规则", element("p", "消息包含关键词时自动回复，英文忽略大小写。多条命中时选最长关键词，同长度选最早创建的规则。", "hint"), form),
+        list);
 }
 
 function renderAccess(data) {
@@ -2212,6 +2284,7 @@ function renderAccess(data) {
 
     content.replaceChildren(
         sectionHeading("权限与风控"),
+        panel("群消息", button("关键词回复", "secondary", () => openPage("keywords"))),
         panel("入群验证", button("设置入群验证", "secondary", () => openPage("join-gates"))),
         administrators,
         add,

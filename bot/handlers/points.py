@@ -5,9 +5,11 @@ import logging
 import re
 from contextlib import suppress
 from datetime import UTC, datetime
+from functools import partial
+from time import monotonic
 
 from aiogram import F, Router
-from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject, StateFilter
 from aiogram.types import (
     CallbackQuery,
@@ -27,8 +29,9 @@ from bot.handlers.common import answer_notice, is_group_command
 from bot.handlers.wallet_queries import WalletQueries
 from bot.i18n import t
 from bot.keyboards.delivery import delivery_keyboard
-from bot.service_scope import GROUP_ID, SCOPE_NOTICE
+from bot.service_scope import GROUP_ID, SCOPE_NOTICE, is_service_member, member_access
 from bot.services import blackwhite, cards, points, points_ranking
+from bot.services.keyword_replies import match_reply
 from bot.services.scheduler import GiveawayScheduler
 from bot.utils.esc import user_mention
 from bot.utils.ids import parse_id
@@ -231,22 +234,21 @@ def build_points_router():
         await answer_notice(m, response, scheduler)
 
     @router.message(
-        GROUP, F.text.strip().regexp(r"^(?:转账|扣除)(?:\s|$)"), ~F.forward_origin, ~F.via_bot,
+        GROUP, F.text.strip().regexp(r"^(?:转账|扣除|打赏)(?:\s|$)"), ~F.forward_origin, ~F.via_bot,
     )
     async def transfer_points(m: Message) -> None:
         sender = m.from_user
         if m.sender_chat or sender is None or sender.is_bot:
             return
-        try:
-            is_admin = await _is_group_admin(m, sender.id)
-        except (TelegramAPIError, TimeoutError):
-            await m.reply("暂时无法核对群管理员身份，请稍后重试。")
-            return
-        if not is_admin:
-            return
-
         parts = m.text.strip().split(maxsplit=1)
         action = parts[0]
+        if action != "打赏":
+            try:
+                if not await _is_group_admin(m, sender.id):
+                    return
+            except (TelegramAPIError, TimeoutError):
+                await m.reply("暂时无法核对群管理员身份，请稍后重试。")
+                return
         original = m.reply_to_message
         recipient = original.from_user if original is not None else None
         if (
@@ -256,9 +258,25 @@ def build_points_router():
             await m.reply(f"请回复本群一位用户的消息，发送「{action} 20」。")
             return
         amount = re.sub(r"\s*(?:积分|分)$", "", parts[1]) if len(parts) == 2 else ""
-        units = points.parse_units(amount)
+        units = points.parse_units(amount, for_tip=action == "打赏")
         if units is None:
-            await m.reply(f"请输入 0.1 至 10000 的分值，最多一位小数。例如「{action} 2.5」。")
+            limit = "至少 0.1" if action == "打赏" else "0.1 至 10000"
+            await m.reply(f"请输入{limit}的分值，最多一位小数。例如「{action} 2.5」。")
+            return
+        if action == "打赏":
+            try:
+                if not await is_service_member(m.bot, recipient.id):
+                    raise points.RuleError("只能打赏当前仍在群里的群友。")
+                applied = await points.tip(m.chat.id, m.message_id, sender.id, recipient.id, units)
+            except (TelegramAPIError, TimeoutError):
+                await m.reply("暂时无法核对收款人的群成员身份，请稍后重试。")
+                return
+            except points.RuleError as exc:
+                await m.reply(str(exc))
+                return
+            if applied:
+                await m.reply(f"🎁 {user_mention(sender.id, sender.full_name)} 打赏给 "
+                              f"{user_mention(recipient.id, recipient.full_name)} {points.fmt(units)} 积分，已到账。")
             return
         if action == "扣除":
             try:
@@ -407,21 +425,25 @@ def build_points_router():
     async def redeem_menu(m: Message):
         await shop(m, m.from_user.id, queries)
 
-    @router.message(Command("points"))
-    @router.message(GROUP | PRIVATE, StateFilter(None), F.text.strip() == "积分", ~F.forward_origin, ~F.via_bot)
-    async def wallet(m: Message, scheduler: GiveawayScheduler, command: CommandObject | None = None):
+    @router.message(Command("points"), flags={"checks_group_member": True})
+    @router.message(GROUP | PRIVATE, StateFilter(None), F.text.strip() == "积分", ~F.forward_origin, ~F.via_bot,
+                    flags={"checks_group_member": True})
+    async def wallet(m: Message, scheduler: GiveawayScheduler, command: CommandObject | None = None,
+                     require_group_member: bool = False):
         if not m.from_user or m.from_user.is_bot or m.sender_chat:
             return
         private = m.chat.type == "private"
-        if not private and command is None:
-            scheduler.schedule_group_message_deletion(m.chat.id, m.message_id)
-        wait, remind = queries.admit(m.from_user.id, private_message=private)
+        if not private:
+            if command is None:
+                scheduler.schedule_group_message_deletion(m.chat.id, m.message_id)
+            check = partial(member_access, m.bot, m.from_user.id) if require_group_member else None
+            if await queries.admit_in_group(m.from_user.id, check):
+                await queries.reply_in_group(m, scheduler)
+            return
+        wait, remind = queries.admit(m.from_user.id, private_message=True)
         if wait:
             if remind:
                 await m.bot(m.reply(f"请在 {wait} 秒后再查询积分。"), request_timeout=5)
-            return
-        if not private:
-            await queries.reply_in_group(m, scheduler)
             return
         async with get_sessionmaker()() as s:
             response = await points.wallet_text(s, m.from_user.id, True)
@@ -520,8 +542,9 @@ def build_points_router():
             return
         await cq.answer(notice, show_alert=True)
 
-    @router.message(GROUP, StateFilter(None), F.text, ~F.func(is_group_command))
-    async def speech(m: Message, scheduler: GiveawayScheduler):
+    @router.message(GROUP, StateFilter(None), F.text.strip().regexp(GAME_PREFIX), ~F.func(is_group_command))
+    @router.message(GROUP, StateFilter(None), F.text.strip() == "签到", ~F.func(is_group_command))
+    async def group_points_command(m: Message, scheduler: GiveawayScheduler):
         if not m.from_user or m.from_user.is_bot or m.sender_chat or m.forward_origin or m.via_bot:
             return
         body = m.text.strip()
@@ -549,7 +572,7 @@ def build_points_router():
                 await answer_notice(m, str(e), scheduler, reply=True)
                 return
             await cards.publish(m.bot, tid, scheduler=scheduler)
-        elif body == "签到":
+        else:
             outcome = await points.check_in(m.chat.id, m.from_user.id, m.date, include_repeat_balance=False)
             if outcome is None:
                 return
@@ -564,7 +587,30 @@ def build_points_router():
             else:
                 notice = "今天已经签到过了，今日积分已领取。"
             await answer_notice(m, notice, scheduler, reply=True)
-        elif any(c.isalnum() for c in KEYCAP_EMOJI.sub("", body)):
-            await points.record_speech(m.chat.id, m.from_user.id, m.date)
+    keyword_retry_at = 0.0
+
+    @router.message(GROUP, StateFilter(None), F.text | F.caption, ~F.func(is_group_command),
+                    ~F.forward_origin, ~F.via_bot, flags={"checks_group_member": True})
+    async def speech(m: Message, require_group_member: bool = False):
+        nonlocal keyword_retry_at
+        if not m.from_user or m.from_user.is_bot or m.sender_chat:
+            return
+        reply = None
+        if m.chat.id == GROUP_ID and monotonic() >= keyword_retry_at:
+            reply = await match_reply(m.text or m.caption)
+        check = partial(member_access, m.bot, m.from_user.id) if require_group_member else None
+        if reply is not None and check is not None:
+            if not await check():
+                return
+            check = None  # The same update may also record activity.
+        if m.text and any(c.isalnum() for c in KEYCAP_EMOJI.sub("", m.text)):
+            await points.record_speech(m.chat.id, m.from_user.id, m.date, check_member=check)
+        if reply is not None and monotonic() >= keyword_retry_at:
+            try:
+                await m.bot(m.reply(reply, parse_mode=None), request_timeout=5)
+            except TelegramRetryAfter as exc:
+                keyword_retry_at = max(keyword_retry_at, monotonic() + max(1, exc.retry_after))
+            except (TelegramAPIError, TimeoutError) as exc:
+                log.info("关键词回复未送达，群组 %s（%s）", m.chat.id, type(exc).__name__)
 
     return router

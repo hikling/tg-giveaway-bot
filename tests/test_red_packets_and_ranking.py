@@ -237,7 +237,8 @@ async def test_group_text_posts_nine_buttons_and_admin_stop_returns_remaining(se
 
         bot.session.make_request = calls = AsyncMock(side_effect=telegram)
         await dispatcher.feed_update(bot, Update(update_id=1, message=Message(
-            message_id=1, chat=GROUP, from_user=HOST, date=now, text="红包 20",
+            message_id=1, chat=GROUP, from_user=HOST, date=now,
+            text="红包 20" if send_fails else "红包 20积分 春日 <平安> & 好运🌸",
         )))
         opened = calls.await_args_list[0].args[1]
         assert isinstance(opened, SendMessage)
@@ -248,6 +249,7 @@ async def test_group_text_posts_nine_buttons_and_admin_stop_returns_remaining(se
         if send_fails:
             assert "积分已退回" in calls.await_args.args[1].text
         else:
+            assert "送来祝福红包" in opened.text and "春日 &lt;平安&gt; &amp; 好运🌸" in opened.text
             posted = posted.model_copy(update={"reply_markup": opened.reply_markup})
 
             async def click(button, update_id, actor=GUEST):
@@ -264,6 +266,7 @@ async def test_group_text_posts_nine_buttons_and_admin_stop_returns_remaining(se
             await red_packets.sweep(bot)
             edited = calls.await_args.args[1]
             assert isinstance(edited, EditMessageText) and "余位：8/9" in edited.text
+            assert "春日 &lt;平安&gt; &amp; 好运🌸" in edited.text
             assert edited.reply_markup.inline_keyboard[0][0].text.startswith("✅")
             await click(keyboard[2][2], 4, mine_player)
             mine_alert = calls.await_args.args[1]
@@ -278,6 +281,7 @@ async def test_group_text_posts_nine_buttons_and_admin_stop_returns_remaining(se
             closed = calls.await_args.args[1]
             assert isinstance(closed, EditMessageText) and closed.reply_markup is None
             assert "已终止" in closed.text
+            assert "春日 &lt;平安&gt; &amp; 好运🌸" in closed.text
     async with sessionmaker() as session:
         balance = await points.balance(session, GUEST.id)
         assert (balance == 6) == send_fails
@@ -289,6 +293,10 @@ async def test_group_text_posts_nine_buttons_and_admin_stop_returns_remaining(se
 
 async def test_concurrent_senders_can_open_only_one_packet_per_group(sessionmaker):
     await fund_players([HOST.id, GUEST.id], 200)
+    with pytest.raises(points.RuleError, match="160"):
+        await red_packets.open_packet(GROUP.id, 7, HOST.id, HOST.full_name, 90, "祝" * 161)
+    async with sessionmaker() as s:
+        assert await points.balance(s, HOST.id) == 200
     with pytest.raises(points.RuleError, match="积分不足"):
         await red_packets.open_packet(GROUP.id, 8, 99, "未扣款", 90)
     results = await asyncio.gather(

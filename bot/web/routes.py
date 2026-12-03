@@ -53,7 +53,7 @@ def register_web_routes(app: web.Application) -> None:
     app.router.add_get("/healthz", healthz)
     settings = app.get("settings")
     if settings is not None and settings.mini_app_base_url:
-        from bot.web import admin_create, admin_join_gate, admin_manage, admin_points, admin_shop
+        from bot.web import admin_create, admin_join_gate, admin_keywords, admin_manage, admin_points, admin_shop
         from bot.web.admin_common import admin_endpoint
 
         app["admin_create_lock"] = asyncio.Lock()
@@ -82,5 +82,7 @@ def register_web_routes(app: web.Application) -> None:
         app.router.add_get("/admin/api/points-ranking", admin_endpoint(admin_points.ranking))
         app.router.add_get("/admin/api/redemptions", admin_endpoint(admin_shop.redemptions))
         app.router.add_get("/admin/api/join-gates", admin_endpoint(admin_join_gate.list_rules))
+        app.router.add_get("/admin/api/keywords", admin_endpoint(admin_keywords.rules))
+        app.router.add_post("/admin/api/keywords", admin_endpoint(admin_keywords.save))
         app.router.add_post("/admin/api/join-gates", admin_endpoint(admin_join_gate.update_rules))
     log.info("web routes registered: /healthz")

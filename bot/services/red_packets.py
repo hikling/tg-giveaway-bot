@@ -44,7 +44,11 @@ def _mine_limit(total_units: int) -> int:
     return total_units * 3 // 10
 
 
-async def open_packet(chat_id: int, command_id: int, sender_id: int, sender_name: str, units: int):
+async def open_packet(chat_id: int, command_id: int, sender_id: int, sender_name: str, units: int,
+                      blessing: str | None = None):
+    blessing = " ".join((blessing or "").split()) or None
+    if blessing and len(blessing) > 160:
+        raise points.RuleError("红包祝福语最多 160 个字。")
     if not SLOTS <= units <= 100_000:
         raise points.RuleError("红包总额须为 0.9 至 10000 积分。")
     async with points.write() as session:
@@ -69,7 +73,7 @@ async def open_packet(chat_id: int, command_id: int, sender_id: int, sender_name
         amounts.insert(secrets.randbelow(SLOTS), 0)
         packet = PointsRedPacket(
             chat_id=chat_id, command_id=command_id, sender_id=sender_id, sender_name=sender_name[:64],
-            amounts=amounts, expires_at=now + LIFETIME,
+            amounts=amounts, expires_at=now + LIFETIME, blessing=blessing,
         )
         session.add(packet)
         await session.flush()
@@ -189,6 +193,9 @@ def render(packet: PointsRedPacket) -> tuple[str, InlineKeyboardMarkup | None]:
         f"🧧 {user_mention(packet.sender_id, sender_name)} 发了红包",
         f"分值：{points.fmt(total)} 积分 · 格数：{SLOTS}",
     ]
+    if packet.blessing:
+        lines[0] = f"🧧 {user_mention(packet.sender_id, sender_name)} 送来祝福红包"
+        lines.insert(1, f"💌 <b>{esc(packet.blessing)}</b>")
     if has_mine:
         lines.append(f"💣 8 个奖励格 · 1 个雷包（最高扣 {points.fmt(_mine_limit(total))} 分）")
         if packet.closed is None:

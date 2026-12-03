@@ -244,7 +244,8 @@ async def test_direct_join_passes_members_already_in_channels_and_skips_bot_appr
         await dispatcher.feed_update(bot, _direct_join())
         actions = [call.args[1] for call in calls.await_args_list]
         assert [type(action) for action in actions] == [GetChatMember, GetChatMember, SendMessage]
-        assert "频道验证通过" in actions[2].text and actions[2].reply_markup is None
+        assert actions[2].chat_id == GROUP.id and "频道验证通过" in actions[2].text
+        assert actions[2].reply_markup is None
 
 
 async def test_direct_join_clears_its_mute_if_group_prompt_cannot_be_sent(sessionmaker):
@@ -342,50 +343,37 @@ async def test_join_request_requires_config_and_approves_members_of_all_channels
 
         await _add_gate(sessionmaker)
         await dispatcher.feed_update(bot, _request_update())
-        check_first, check_second, notice, approval = [call.args[1] for call in calls.await_args_list]
+        check_first, check_second, approval = [call.args[1] for call in calls.await_args_list]
         assert isinstance(check_first, GetChatMember) and check_first.chat_id == -1006011
         assert isinstance(check_second, GetChatMember) and check_second.chat_id == -1006012
-        assert isinstance(notice, SendMessage) and notice.chat_id == INBOX.id
-        assert "频道验证通过" in notice.text and notice.reply_markup is None
         assert isinstance(approval, ApproveChatJoinRequest)
         assert (approval.chat_id, approval.user_id) == (GROUP.id, APPLICANT.id)
 
 
 @pytest.mark.parametrize("already_in_channels", [False, True])
-async def test_join_notice_falls_back_to_applicant_inbox(sessionmaker, already_in_channels):
+async def test_applicants_receive_no_private_message(sessionmaker, already_in_channels):
     await _add_gate(sessionmaker)
     async with Bot("777000:fake-token") as bot:
-        unreachable = TelegramForbiddenError(SendMessage(chat_id=INBOX.id, text="通知"), "Forbidden")
         status = "member" if already_in_channels else "left"
-        calls = AsyncMock(side_effect=[
-            SimpleNamespace(status="member"), SimpleNamespace(status=status), unreachable,
-            # Even if the user cannot receive any DM, approve a verified applicant.
-            unreachable if already_in_channels else True, True,
+        bot.session.make_request = calls = AsyncMock(side_effect=[
+            SimpleNamespace(status="member"), SimpleNamespace(status=status), True,
         ])
-        bot.session.make_request = calls
         await _dispatcher().feed_update(bot, _request_update())
-        actions = [call.args[1] for call in calls.await_args_list]
-        assert [action.chat_id for action in actions[2:4]] == [INBOX.id, APPLICANT.id]
-        assert all(isinstance(action, SendMessage) for action in actions[2:4])
-        if already_in_channels:
-            assert isinstance(actions[4], ApproveChatJoinRequest)
-        else:
-            assert len(actions) == 4 and actions[3].reply_markup is not None
+        actions = [type(call.args[1]) for call in calls.await_args_list]
+        assert actions == [GetChatMember, GetChatMember] + ([ApproveChatJoinRequest] if already_in_channels else [])
 
 
-async def test_pending_request_sends_channel_links_and_only_applicant_can_recheck(sessionmaker):
+async def test_legacy_prompt_buttons_still_validate_the_applicant(sessionmaker):
+    from bot.handlers.join_gate import JoinGateCb, _prompt
+
     await _add_gate(sessionmaker)
     async with Bot("777000:fake-token") as bot:
-        calls = AsyncMock(side_effect=[SimpleNamespace(status="member"), SimpleNamespace(status="left"), True])
-        bot.session.make_request = calls
+        bot.session.make_request = calls = AsyncMock()
         dispatcher = _dispatcher()
-        await dispatcher.feed_update(bot, _request_update())
-        prompt = calls.await_args.args[1]
-        assert isinstance(prompt, SendMessage) and prompt.chat_id == INBOX.id
-        assert "&amp;&lt;交流群&gt;" in prompt.text
-        assert "https://t.me/+join_secret" not in prompt.text
-        assert "https://t.me/news_for_join" not in prompt.text
-        assert "活动频道" not in prompt.text and "公告频道" not in prompt.text
+        async with sessionmaker() as session:
+            rule = await session.get(JoinGate, GROUP.id)
+        text, markup = _prompt(rule, JoinGateCb(group_id=GROUP.id, applicant_id=APPLICANT.id))
+        prompt = SendMessage(chat_id=INBOX.id, text=text, reply_markup=markup)
         buttons = [btn for row in prompt.reply_markup.inline_keyboard for btn in row]
         assert [btn.url for btn in buttons if btn.url] == [
             "https://t.me/news_for_join",
@@ -418,7 +406,7 @@ async def test_channel_lookup_failure_leaves_request_pending(sessionmaker):
         calls = AsyncMock(side_effect=[SimpleNamespace(status="member"), missing_permission, True])
         bot.session.make_request = calls
         await _dispatcher().feed_update(bot, _request_update())
-        assert [type(call.args[1]) for call in calls.await_args_list] == [GetChatMember, GetChatMember, SendMessage]
+        assert [type(call.args[1]) for call in calls.await_args_list] == [GetChatMember, GetChatMember]
 
 
 @pytest.mark.skipif(not hasattr(Bot, "answer_chat_join_request_query"), reason="Requires Bot API 10.5 client")
@@ -429,10 +417,9 @@ async def test_assigned_bot_query_queues_before_standard_channel_verification(se
         calls = AsyncMock(side_effect=[True, SimpleNamespace(status="member"), SimpleNamespace(status="left"), True])
         bot.session.make_request = calls
         await _dispatcher().feed_update(bot, update)
-        queue, first, second, prompt = [call.args[1] for call in calls.await_args_list]
+        queue, first, second = [call.args[1] for call in calls.await_args_list]
         assert queue.__api_method__ == "answerChatJoinRequestQuery" and queue.result == "queue"
         assert isinstance(first, GetChatMember) and isinstance(second, GetChatMember)
-        assert isinstance(prompt, SendMessage) and prompt.chat_id == INBOX.id
 
 
 async def test_rule_updated_during_lookup_is_not_approved_using_old_channels(sessionmaker):
@@ -452,10 +439,7 @@ async def test_rule_updated_during_lookup_is_not_approved_using_old_channels(ses
         bot.session.make_request = calls
         await _dispatcher().feed_update(bot, _request_update())
         actions = [call.args[1] for call in calls.await_args_list]
-        assert [type(action) for action in actions] == [GetChatMember, GetChatMember, SendMessage]
-        buttons = [btn for row in actions[-1].reply_markup.inline_keyboard for btn in row]
-        assert [btn.url for btn in buttons if btn.url] == ["https://t.me/new_rules"]
-        assert "https://t.me/new_rules" not in actions[-1].text and "新要求" not in actions[-1].text
+        assert [type(action) for action in actions] == [GetChatMember, GetChatMember]
 
 
 async def test_unverified_member_kicked_after_60s_and_join_message_deleted(sessionmaker):
@@ -693,7 +677,7 @@ async def test_join_message_arriving_after_chat_member_and_late_click_still_kick
         assert await session.get(JoinGateRestriction, (GROUP.id, APPLICANT.id)) is None
 
 
-async def test_unlinked_channel_still_appears_in_prompt_body_without_buttons(sessionmaker):
+async def test_unlinked_channel_request_remains_pending_without_private_prompts(sessionmaker):
     async with sessionmaker.begin() as session:
         session.add(
             JoinGate(
@@ -707,8 +691,5 @@ async def test_unlinked_channel_still_appears_in_prompt_body_without_buttons(ses
         calls = AsyncMock(side_effect=[SimpleNamespace(status="left"), True])
         bot.session.make_request = calls
         await _dispatcher().feed_update(bot, _request_update())
-        prompt = calls.await_args_list[-1].args[1]
-        assert isinstance(prompt, SendMessage)
-        assert "请加入频道：-1006019" in prompt.text
-        buttons = [btn for row in prompt.reply_markup.inline_keyboard for btn in row]
-        assert [btn.url for btn in buttons if btn.url] == []
+        calls.assert_awaited_once()
+        assert isinstance(calls.await_args.args[1], GetChatMember)
