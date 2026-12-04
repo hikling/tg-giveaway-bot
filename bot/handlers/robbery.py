@@ -1,0 +1,61 @@
+from aiogram import F, Router
+from aiogram.exceptions import TelegramAPIError
+from aiogram.filters import StateFilter
+from aiogram.types import Message
+
+from bot.service_scope import GROUP_ID, is_service_member
+from bot.services import points, robbery
+from bot.services.scheduler import GiveawayScheduler
+
+
+def build_robbery_router() -> Router:
+    router = Router(name="robbery")
+    processing: set[int] = set()
+
+    @router.message(F.chat.id == GROUP_ID, F.text.strip() == "抢劫", StateFilter(None),
+                    ~F.sender_chat, ~F.forward_origin, ~F.via_bot)
+    async def play(message: Message, scheduler: GiveawayScheduler) -> None:
+        actor = message.from_user
+        if actor is None or actor.is_bot or message.message_id in processing:
+            return
+        chat_id, command_id = message.chat.id, message.message_id
+        processing.add(command_id)
+        try:
+            if await robbery.settled(chat_id, command_id) is not None:
+                await scheduler.delete_group_message(chat_id, command_id)
+                return
+            original = message.reply_to_message
+            target = original.from_user if original else None
+            if not original or original.chat.id != chat_id or original.sender_chat or not target or target.is_bot:
+                raise points.RuleError("请回复本群另一位群友的消息，发送「抢劫」。")
+            if actor.id == target.id:
+                raise points.RuleError("不能抢劫自己，请回复另一位群友。")
+            try:
+                member = await is_service_member(message.bot, target.id)
+            except (TelegramAPIError, TimeoutError) as exc:
+                raise points.RuleError("暂时无法核对对方的群成员身份，请稍后重试。") from exc
+            if not member:
+                raise points.RuleError("对方已不在服务群内，无法抢劫。")
+            # Obtain a Telegram message we can edit and retry before moving any points.
+            receipt = await message.bot(message.answer(
+                "🎲 正在结算这次抢劫……", reply_parameters=original.as_reply_parameters(allow_sending_without_reply=True),
+            ), request_timeout=5)
+            try:
+                result = await robbery.play(chat_id, command_id, actor.id, target.id, receipt_id=receipt.message_id,
+                                            actor_name=actor.full_name, target_name=target.full_name)
+            except points.RuleError as exc:
+                await message.bot(receipt.edit_text(str(exc)), request_timeout=5)
+            else:
+                if result is None:  # Another worker already owns the receipt for this command.
+                    await scheduler.delete_group_message(chat_id, receipt.message_id)
+                else:
+                    await scheduler.delete_group_message(chat_id, command_id)
+                    await robbery.publish_receipt(message.bot, result)
+                    return
+        except points.RuleError as exc:
+            await message.answer(str(exc))
+        finally:
+            processing.discard(command_id)
+        await scheduler.delete_group_message(chat_id, command_id)
+
+    return router

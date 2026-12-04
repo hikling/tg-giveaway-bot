@@ -97,12 +97,12 @@ class GiveawayScheduler:
             coalesce=True,
             max_instances=1,
         )
-        from bot.services.begging import retry_receipts
         from bot.services.cards import announce_pending, settle_due
         from bot.services.join_members import sweep_unverified_members
         from bot.services.notifier import notify_guarantees, retry_announcements
         from bot.services.points import expire_reservations
         from bot.services.red_packets import sweep
+        from bot.services.robbery import retry_receipts as retry_robbery_receipts
         self._scheduler.add_job(
             retry_announcements, "interval", seconds=15, kwargs={"bot": self._bot},
             max_instances=1, coalesce=True, id="giveaway-announcements",
@@ -116,10 +116,10 @@ class GiveawayScheduler:
                                 max_instances=1, coalesce=True, id="card-announcements")
         self._scheduler.add_job(expire_reservations, "interval", seconds=30,
                                 max_instances=1, coalesce=True, id="points-expiry")
-        self._scheduler.add_job(retry_receipts, "interval", seconds=30, kwargs={"bot": self._bot},
-                                max_instances=1, coalesce=True, id="begging-receipts")
         self._scheduler.add_job(sweep, "interval", seconds=2, kwargs={"bot": self._bot},
                                 max_instances=1, coalesce=True, id="red-packet-expiry")
+        self._scheduler.add_job(retry_robbery_receipts, "interval", seconds=15, kwargs={"bot": self._bot, "scheduler": self},
+                                max_instances=1, coalesce=True, id="robbery-receipts")
         self._scheduler.add_job(
             sweep_unverified_members,
             "interval",

@@ -311,6 +311,22 @@ class PointsEntry(Base):
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utcnow)
 
 
+class RobberyResult(Base):
+    __tablename__ = "points_robberies"
+    __table_args__ = (Index("ix_robbery_actor_day", "actor_id", "settled_at"),)
+    chat_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    command_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    actor_id: Mapped[int] = mapped_column(BigInteger)
+    target_id: Mapped[int] = mapped_column(BigInteger)
+    settled_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    success: Mapped[bool] = mapped_column(Boolean)
+    doubled: Mapped[bool] = mapped_column(Boolean)
+    units: Mapped[int] = mapped_column(Integer)
+    receipt_id: Mapped[int | None] = mapped_column(BigInteger)
+    receipt_text: Mapped[str | None] = mapped_column(Text)
+    receipt_due: Mapped[datetime | None] = mapped_column(UTCDateTime, index=True)
+
+
 class PointsAwardBatch(Base):
     """One processed admin award command, even when no users qualified."""
 
@@ -333,40 +349,6 @@ class PointsTransferRequest(Base):
     completed_today: Mapped[int] = mapped_column(Integer)
     prompt_message_id: Mapped[int | None] = mapped_column(BigInteger)
     status: Mapped[str] = mapped_column(String(10), default="pending")
-
-
-class BeggingRequest(Base):
-    __tablename__ = "begging_requests"
-    __table_args__ = (
-        UniqueConstraint("chat_id", "command_id"),
-        Index("ix_begging_requester_opened", "requester_id", "opened_at"),
-        Index("ix_begging_requester_rejected", "requester_id", "rejected_at"),
-    )
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    chat_id: Mapped[int] = mapped_column(BigInteger)
-    command_id: Mapped[int] = mapped_column(BigInteger)
-    requester_id: Mapped[int] = mapped_column(BigInteger)
-    requester_name: Mapped[str] = mapped_column(String(160))
-    panel_id: Mapped[int | None] = mapped_column(BigInteger)
-    donor_id: Mapped[int | None] = mapped_column(BigInteger)
-    donor_name: Mapped[str | None] = mapped_column(String(160))
-    units: Mapped[int | None] = mapped_column(Integer)
-    opened_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
-    rejected_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
-    decline_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
-    decline_history: Mapped[str | None] = mapped_column(Text)
-    receipt_text: Mapped[str | None] = mapped_column(Text)
-    receipt_due: Mapped[datetime | None] = mapped_column(UTCDateTime, index=True)
-
-
-class BeggingDecline(Base):
-    __tablename__ = "begging_declines"
-    __table_args__ = (Index("ix_begging_decline_voter", "request_id", "actor_id", unique=True),)
-    request_id: Mapped[int] = mapped_column(ForeignKey("begging_requests.id"), primary_key=True)
-    callback_id: Mapped[str] = mapped_column(String(128), primary_key=True)
-    # Refusals recorded before distinct-voter counting have no recoverable actor ID.
-    actor_id: Mapped[int | None] = mapped_column(BigInteger)
-    retry_notice: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
 
 
 class PointsRedPacket(Base):

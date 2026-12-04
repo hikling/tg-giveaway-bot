@@ -4,7 +4,6 @@ from aiogram import Bot, Router
 
 from bot.handlers.admin_create import build_admin_create_router
 from bot.handlers.admin_manage import build_admin_manage_router
-from bot.handlers.begging import build_begging_router
 from bot.handlers.common import build_group_command_cleanup_router, schedule_command_deletion
 from bot.handlers.errors import build_errors_router
 from bot.handlers.giveaway_pins import build_giveaway_pin_router
@@ -14,6 +13,7 @@ from bot.handlers.participate import build_participate_router
 from bot.handlers.points import build_points_router
 from bot.handlers.prize import build_prize_admin_router, build_prize_router
 from bot.handlers.red_packets import build_red_packet_router
+from bot.handlers.robbery import build_robbery_router
 from bot.handlers.start import build_start_router
 
 
@@ -40,7 +40,7 @@ def build_router() -> Router:
     root.include_router(build_start_router())
     root.include_router(build_participate_router())
     root.include_router(build_red_packet_router())
-    root.include_router(build_begging_router())
+    root.include_router(build_robbery_router())
     root.include_router(build_points_router())
     root.include_router(build_admin_create_router())
     root.include_router(build_prize_router())

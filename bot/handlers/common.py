@@ -8,9 +8,11 @@ from aiogram import F, Router
 from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import CommandObject
-from aiogram.types import ChatMemberUpdated, Message, TelegramObject
+from aiogram.types import CallbackQuery, ChatMemberUpdated, Message, TelegramObject
 
 from bot.db.base import get_sessionmaker
+from bot.db.models import PointsEntry
+from bot.service_scope import GROUP_ID
 from bot.services.groups import record_bot_group, remove_bot_group
 from bot.services.scheduler import GiveawayScheduler
 
@@ -32,6 +34,26 @@ def is_group_command(message: Message) -> bool:
 
 def build_group_command_cleanup_router() -> Router:
     router = Router(name="group_command_cleanup")
+
+    @router.callback_query(F.data.regexp(r"^beg2?:[0-9]+:[0-9]+:(?:give|pass)(?::[0-9]+)?$"))
+    async def retire_old_panel(query: CallbackQuery) -> None:
+        notice = "乞讨功能已下线。"
+        with suppress(TelegramAPIError, TimeoutError):
+            await query.answer(notice)
+        message = query.message
+        if (not isinstance(message, Message) or message.chat.id != GROUP_ID
+                or not message.from_user or message.from_user.id != query.bot.id
+                or message.forward_origin or message.via_bot or not message.reply_markup
+                or not any(b.callback_data == query.data for line in message.reply_markup.inline_keyboard for b in line)):
+            return
+        # A gift may have settled just before the upgrade while its panel edit was pending.
+        request_id, requester_id = query.data.split(":")[1:3]
+        async with get_sessionmaker()() as session:
+            credit = await session.get(PointsEntry, f"beg:{request_id}:in")
+        if credit and str(credit.user_id) == requester_id:
+            notice += f" 本次施舍的 {credit.units // 10} 积分已到账。"
+        with suppress(TelegramAPIError, TimeoutError):
+            await message.edit_text(notice)
 
     @router.message(F.chat.type.in_(_GROUP_CHAT_TYPES), F.func(is_group_command))
     async def delete_unmatched_group_command(message: Message) -> None:
