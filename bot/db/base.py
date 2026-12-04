@@ -179,6 +179,9 @@ async def _apply_lightweight_migrations(conn) -> None:
         "CREATE INDEX IF NOT EXISTS ix_points_entries_history ON points_entries (user_id, created_at)"
     )
     await conn.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_robbery_target_time ON points_robberies (target_id, settled_at)"
+    )
+    await conn.exec_driver_sql(
         "CREATE INDEX IF NOT EXISTS ix_points_wallets_ranking ON points_wallets (units, user_id)"
     )
     await conn.exec_driver_sql(

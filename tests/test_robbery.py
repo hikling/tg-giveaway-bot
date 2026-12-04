@@ -6,12 +6,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 from aiogram import Bot
-from aiogram.exceptions import TelegramRetryAfter
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.methods import DeleteMessage, EditMessageText, GetChatMember, SendMessage
 from aiogram.types import Chat, Message, Update, User
 from sqlalchemy import func, select
 
-from bot.db.models import PointsEntry, RobberyResult
+from bot.db.models import PointsEntry, RobberyResult, ScheduledGroupDeletion
 from bot.db.repo import ban_user
 from bot.i18n import t
 from bot.main import build_dispatcher
@@ -122,14 +122,54 @@ async def test_ten_completed_attempts_per_actor_and_beijing_midnight(sessionmake
     rolls(monkeypatch, outcome, 0, 99)
     before = datetime(2026, 12, 4, 15, 59, 59, 999999, tzinfo=UTC)
     after = before + timedelta(microseconds=1)
-    results = await asyncio.gather(*(play(i, now=before) for i in range(1, 22)), return_exceptions=True)
-    assert sum(isinstance(r, RobberyResult) for r in results) == 10
-    assert sum(isinstance(r, points.RuleError) and "10 次" in str(r) for r in results) == 11
+    for i in range(1, 11):
+        assert await play(i, now=before - timedelta(seconds=45 * (11 - i)))
+    with pytest.raises(points.RuleError, match="10 次"):
+        await play(11, now=before)
     assert await robbery.play(GROUP_ID, 22, TARGET.id, ACTOR.id, now=before)
     assert await play(23, now=after)
     async with sessionmaker() as s:
         assert await s.scalar(select(func.count()).select_from(RobberyResult)) == 12
         assert await points.balance(s, ACTOR.id) + await points.balance(s, TARGET.id) == 2000
+
+
+@pytest.mark.parametrize("outcome", [64, 65])
+async def test_cooldowns_are_independent_and_survive_midnight(sessionmaker, monkeypatch, outcome):
+    await fund()
+    async with points.write() as s:
+        await points.change(s, 33, 200, "seed-33", "测试")
+    rolls(monkeypatch, outcome, 0, 99)
+    start = datetime(2026, 12, 4, 15, 59, 58, tzinfo=UTC)
+    assert await play(1, now=start)
+    # The target can still start a game, and its former attacker can still be targeted.
+    assert await robbery.play(GROUP_ID, 2, TARGET.id, ACTOR.id, now=start)
+    before_expiry = start + timedelta(seconds=45, microseconds=-1)
+    for actor_id, target_id in ((ACTOR.id, 33), (33, TARGET.id)):
+        with pytest.raises(points.RuleError, match="1 秒"):
+            await robbery.play(GROUP_ID, 3, actor_id, target_id, now=before_expiry)
+    assert await play(4, now=start + timedelta(seconds=45))
+    async with sessionmaker() as s:
+        assert await s.scalar(select(func.count()).select_from(RobberyResult)) == 3
+        assert await points.balance(s, 33) == 200
+
+
+@pytest.mark.parametrize("shared_role", ["actor", "target"])
+async def test_concurrent_distinct_commands_cannot_bypass_either_cooldown(sessionmaker, monkeypatch, shared_role):
+    await fund()
+    others = range(100, 112)
+    async with points.write() as s:
+        for uid in others:
+            await points.change(s, uid, 100, f"seed-{uid}", "测试")
+    rolls(monkeypatch, 65, 0, 99)
+    now = datetime.now(UTC)
+    pairs = [(ACTOR.id, uid) if shared_role == "actor" else (uid, TARGET.id) for uid in others]
+    attempts = await asyncio.gather(*(robbery.play(GROUP_ID, 50 + i, a, b, now=now)
+                                      for i, (a, b) in enumerate(pairs)), return_exceptions=True)
+    assert sum(isinstance(r, RobberyResult) for r in attempts) == 1
+    assert sum(isinstance(r, points.RuleError) and "45 秒" in str(r) for r in attempts) == 11
+    async with sessionmaker() as s:
+        assert await s.scalar(select(func.count()).select_from(RobberyResult)) == 1
+        assert await s.scalar(select(func.count()).select_from(PointsEntry).where(PointsEntry.key.like("rob:%"))) == 2
 
 
 async def test_failed_credit_rolls_back_debit_and_attempt(sessionmaker, monkeypatch):
@@ -158,8 +198,8 @@ async def test_edit_retry_reuses_the_receipt_without_rerolling(sessionmaker, mon
     row = await play(7, receipt_id=70, actor_name="甲", target_name="乙")
     limited = TelegramRetryAfter(EditMessageText(chat_id=GROUP_ID, message_id=70, text="结果"), "busy", 60)
     bot = SimpleNamespace(edit_message_text=AsyncMock(side_effect=[limited, True]))
-    scheduler = SimpleNamespace(delete_group_message=AsyncMock())
-    await robbery.publish_receipt(bot, row)
+    scheduler = SimpleNamespace(delete_group_message=AsyncMock(), expire_group_message=AsyncMock())
+    await robbery.publish_receipt(bot, row, scheduler)
     await robbery.retry_receipts(bot, scheduler)
     assert bot.edit_message_text.await_count == 1
     async with points.write() as s:
@@ -172,31 +212,70 @@ async def test_edit_retry_reuses_the_receipt_without_rerolling(sessionmaker, mon
     assert first.kwargs == second.kwargs and second.kwargs["message_id"] == 70
     assert "8 积分" in second.kwargs["text"]
     scheduler.delete_group_message.assert_awaited_once_with(GROUP_ID, 7)
+    scheduler.expire_group_message.assert_awaited_once_with(GROUP_ID, 70, delay=timedelta(seconds=30))
     assert await play(7) is None
     async with sessionmaker() as s:
         assert await points.balance(s, ACTOR.id) == 120
         assert await points.balance(s, TARGET.id) == 280
 
 
-@pytest.mark.parametrize("case", ["valid", "target-left", "actor-left", "bot-target", "no-reply", "private"])
-async def test_dispatcher_settles_only_a_valid_group_reply_and_cleans_command(sessionmaker, monkeypatch, case):
+async def test_retry_after_progress_notice_was_deleted_expires_replacement(sessionmaker, monkeypatch):
     await fund()
-    rolls(monkeypatch, 64, 1, 4)
+    rolls(monkeypatch, 64, 2, 99)
+    row = await play(7, receipt_id=70)
+    missing = TelegramBadRequest(EditMessageText(chat_id=GROUP_ID, message_id=70, text="结果"), "message to edit not found")
+    bot = SimpleNamespace(edit_message_text=AsyncMock(side_effect=missing),
+                          send_message=AsyncMock(return_value=SimpleNamespace(message_id=71)))
+    scheduler = SimpleNamespace(delete_group_message=AsyncMock(), expire_group_message=AsyncMock())
+    await robbery.retry_receipts(bot, scheduler)
+    await robbery.retry_receipts(bot, scheduler)
+    bot.send_message.assert_awaited_once()
+    scheduler.expire_group_message.assert_awaited_once_with(GROUP_ID, 71, delay=timedelta(seconds=30))
+    async with sessionmaker() as s:
+        replacement = await s.get(RobberyResult, (GROUP_ID, 7))
+        assert replacement.receipt_due is None and replacement.receipt_id == 71
+        assert replacement.receipt_text == row.receipt_text
+        assert await points.balance(s, ACTOR.id) == 230 and await points.balance(s, TARGET.id) == 170
+
+
+@pytest.mark.parametrize("case", [
+    "valid", "failed", "funds", "target-funds", "day-limit", "actor-cooldown", "target-cooldown",
+    "blacklisted", "self", "target-left", "lookup-error", "bot-target", "no-reply", "actor-left", "private",
+])
+async def test_dispatcher_settles_only_a_valid_group_reply_and_cleans_command(sessionmaker, monkeypatch, case):
+    await fund(9 if case == "funds" else 200, 9 if case == "target-funds" else 200)
+    rolls(monkeypatch, 65 if case == "failed" else 64, 1, 4)
     now = datetime.now(UTC)
+    if case in {"day-limit", "actor-cooldown", "target-cooldown"}:
+        async with points.write() as s:
+            for i in range(10 if case == "day-limit" else 1):
+                s.add(RobberyResult(chat_id=GROUP_ID, command_id=200 + i,
+                                    actor_id=33 if case == "target-cooldown" else ACTOR.id,
+                                    target_id=TARGET.id if case == "target-cooldown" else 33,
+                                    settled_at=now, success=True, doubled=False, units=10))
+    if case == "blacklisted":
+        async with points.write() as s:
+            await ban_user(s, TARGET.id)
     chat = Chat(id=ACTOR.id, type="private") if case == "private" else GROUP
     target = TARGET.model_copy(update={"is_bot": True}) if case == "bot-target" else TARGET
+    if case == "self":
+        target = ACTOR
     original = Message(message_id=12, date=now, chat=chat, from_user=target, text="群聊内容")
     request = Message(message_id=13, date=now, chat=chat, from_user=ACTOR, text="抢劫",
                       reply_to_message=None if case == "no-reply" else original)
     left = {"actor-left": ACTOR.id, "target-left": TARGET.id}.get(case)
+    settled = case in {"valid", "failed"}
+    silent = case in {"actor-left", "private"}
     sent, edited, deleted = [], [], []
     async with Bot("777000:fake-token") as bot:
         dp = build_dispatcher(bot)
-        dp["scheduler"] = GiveawayScheduler(bot)
+        dp["scheduler"] = scheduler = GiveawayScheduler(bot)
         bot_user = User(id=bot.id, is_bot=True, first_name="群机器人")
 
         async def transport(_bot, method, timeout=None):
             if isinstance(method, GetChatMember):
+                if case == "lookup-error" and method.user_id == TARGET.id:
+                    raise TimeoutError
                 return SimpleNamespace(status="left" if method.user_id == left else "member")
             if isinstance(method, SendMessage):
                 sent.append(method)
@@ -209,18 +288,46 @@ async def test_dispatcher_settles_only_a_valid_group_reply_and_cleans_command(se
             return True
 
         bot.session.make_request = AsyncMock(side_effect=transport)
+        started = datetime.now(UTC)
         await dp.feed_update(bot, Update(update_id=10, message=request))
-        if case == "valid":
+        finished = datetime.now(UTC)
+        if settled:
             assert len(sent) == len(edited) == 1
             assert edited[0].message_id == 101 and "4 积分" in edited[0].text
             assert deleted == [request.message_id]
             await dp.feed_update(bot, Update(update_id=11, message=request))
             assert len(sent) == len(edited) == 1 and set(deleted) == {request.message_id}
-        assert original.message_id not in deleted
+        if silent:
+            assert not sent and not edited and not deleted
+        else:
+            assert len(sent) == 1 and set(deleted) == {request.message_id}
+            text = (edited or sent)[-1].text
+            if case == "day-limit":
+                assert "10 次" in text
+            if case in {"funds", "target-funds"}:
+                assert "1 积分" in text
+            if case in {"actor-cooldown", "target-cooldown"}:
+                assert "秒" in text
+            async with sessionmaker() as s:
+                expiry, = (await s.scalars(select(ScheduledGroupDeletion))).all()
+                assert expiry.chat_id == GROUP_ID and expiry.message_id == 101
+                assert started + timedelta(seconds=30) <= expiry.delete_at <= finished + timedelta(seconds=30)
+            await scheduler._expire_group_message(GROUP_ID, 101)  # An early wakeup should leave the result visible.
+            assert 101 not in deleted
+            async with sessionmaker.begin() as s:
+                expiry = await s.get(ScheduledGroupDeletion, (GROUP_ID, 101))
+                expiry.delete_at = started
+            await scheduler._expire_group_message(GROUP_ID, 101)
+            assert deleted[-1] == 101
+            assert original.message_id not in deleted
     async with sessionmaker() as s:
-        assert await s.scalar(select(func.count()).select_from(RobberyResult)) == (1 if case == "valid" else 0)
-        assert await points.balance(s, ACTOR.id) == (240 if case == "valid" else 200)
-        assert await points.balance(s, TARGET.id) == (160 if case == "valid" else 200)
+        assert await s.scalar(select(ScheduledGroupDeletion.message_id)) is None
+        result = await s.get(RobberyResult, (GROUP_ID, request.message_id))
+        assert (result is not None) == settled
+        if settled:
+            assert result.success == (case == "valid")
+            assert await points.balance(s, ACTOR.id) == (240 if result.success else 160)
+            assert await points.balance(s, TARGET.id) == (160 if result.success else 240)
 
 
 @pytest.mark.parametrize("kind", ["success", "failure", "lucky", "unlucky"])

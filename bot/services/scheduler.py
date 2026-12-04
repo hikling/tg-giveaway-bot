@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
+from weakref import WeakValueDictionary
 
 from aiogram import Bot
 from aiogram.methods import SendMessage
@@ -19,7 +21,7 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from bot.db.base import get_sessionmaker
-from bot.db.models import Giveaway, GiveawayStatus, PendingGroupDeletion
+from bot.db.models import Giveaway, GiveawayStatus, PendingGroupDeletion, ScheduledGroupDeletion
 from bot.db.repo import list_running_giveaways, unattempted_notification_giveaways
 
 log = logging.getLogger("bot.services.scheduler")
@@ -27,6 +29,12 @@ _GROUP_MESSAGE_LIFETIME = timedelta(seconds=15)
 _DELETE_BATCH_SIZE = 100  # Telegram deleteMessages limit
 _DELETE_RETRY_WINDOW = timedelta(hours=48) - _GROUP_MESSAGE_LIFETIME
 _RESTORE_RETRY_SECONDS = 30
+_message_locks: WeakValueDictionary[tuple[int, int], asyncio.Lock] = WeakValueDictionary()
+
+
+def group_message_lock(chat_id: int, message_id: int) -> asyncio.Lock:
+    """Serialize editing a temporary message with its deadline expiring."""
+    return _message_locks.setdefault((chat_id, message_id), asyncio.Lock())
 
 
 def _as_utc(value: datetime, giveaway_id: int) -> datetime:
@@ -58,7 +66,7 @@ class GiveawayScheduler:
         self._recovery_task: asyncio.Task | None = None
         self._delete_after: datetime | None = None
         self._delete_generation = 0
-        self._due_deletions: dict[int, list[int]] = {}
+        self._due_deletions: dict[int, tuple[list[int], asyncio.Task]] = {}
 
     def start(self) -> None:
         from bot.services.poetry import expire_due_questions
@@ -150,8 +158,11 @@ class GiveawayScheduler:
         await settle_due(restart=True)
         async with get_sessionmaker()() as session:
             self._delete_after = await session.scalar(select(func.max(PendingGroupDeletion.retry_at)))
+            expiries = list(await session.scalars(select(ScheduledGroupDeletion)))
             running = await list_running_giveaways(session)
             unfinished_notices = set(await unattempted_notification_giveaways(session))
+        for item in expiries:
+            self._schedule_expiry(item.chat_id, item.message_id, item.delete_at)
         log.info("restoring %d running giveaway(s)", len(running))
         for gw in running:
             self.schedule(gw.id, gw.end_at, gw.draw_mode)
@@ -286,22 +297,61 @@ class GiveawayScheduler:
             kwargs={"chat_id": chat_id, "message_id": message_id},
         )
 
+    async def expire_group_message(self, chat_id: int, message_id: int, *, delay: timedelta) -> None:
+        delete_at = datetime.now(UTC) + delay
+        table = ScheduledGroupDeletion
+        entry = sqlite_insert(table).values(chat_id=chat_id, message_id=message_id, delete_at=delete_at)
+        async with get_sessionmaker().begin() as session:
+            await session.execute(delete(PendingGroupDeletion).where(
+                PendingGroupDeletion.chat_id == chat_id, PendingGroupDeletion.message_id == message_id,
+            ))
+            await session.execute(entry.on_conflict_do_update(
+                index_elements=[table.chat_id, table.message_id], set_={"delete_at": entry.excluded.delete_at},
+            ))
+        self._schedule_expiry(chat_id, message_id, delete_at)
+
+    def _schedule_expiry(self, chat_id: int, message_id: int, delete_at: datetime) -> None:
+        self._scheduler.add_job(
+            self._expire_group_message, "date", run_date=delete_at, id=f"expiry:{chat_id}:{message_id}",
+            replace_existing=True, misfire_grace_time=None, kwargs={"chat_id": chat_id, "message_id": message_id},
+        )
+
+    async def _expire_group_message(self, chat_id: int, message_id: int) -> None:
+        table = ScheduledGroupDeletion
+        async with group_message_lock(chat_id, message_id):
+            async with get_sessionmaker()() as session:
+                item = await session.get(table, (chat_id, message_id))
+            if item is None or item.delete_at > datetime.now(UTC):
+                return
+            await self.delete_group_message(chat_id, message_id)
+            async with get_sessionmaker().begin() as session:
+                await session.execute(delete(table).where(
+                    table.chat_id == chat_id, table.message_id == message_id, table.delete_at == item.delete_at,
+                ))
+
     def _defer_deletions(self, retry_after: int) -> datetime:
         until = datetime.now(UTC) + timedelta(seconds=retry_after)
         self._delete_after = max(self._delete_after or until, until)
         return self._delete_after
 
     async def delete_group_message(self, chat_id: int, message_id: int) -> None:
-        ids = self._due_deletions.get(chat_id)
-        if ids is not None and len(ids) < _DELETE_BATCH_SIZE:
+        batch = self._due_deletions.get(chat_id)
+        if batch is not None and len(batch[0]) < _DELETE_BATCH_SIZE:
+            ids, task = batch
             ids.append(message_id)
-            return
-        ids = [message_id]
-        self._due_deletions[chat_id] = ids
+        else:
+            ids = [message_id]
+            task = asyncio.create_task(self._flush_deletions(chat_id, ids))
+            self._due_deletions[chat_id] = (ids, task)
+        # Each durable expiry must survive until its batch was deleted or queued for retry.
+        await asyncio.shield(task)
+
+    async def _flush_deletions(self, chat_id: int, ids: list[int]) -> None:
         try:
             await asyncio.sleep(0.05)
         finally:
-            if self._due_deletions.get(chat_id) is ids:
+            batch = self._due_deletions.get(chat_id)
+            if batch is not None and batch[0] is ids:
                 del self._due_deletions[chat_id]
         now = datetime.now(UTC)
         until = self._delete_after
@@ -309,7 +359,7 @@ class GiveawayScheduler:
             try:
                 async with asyncio.timeout(5):
                     if len(ids) == 1:
-                        await self._bot.delete_message(chat_id=chat_id, message_id=message_id)
+                        await self._bot.delete_message(chat_id=chat_id, message_id=ids[0])
                     else:
                         await self._bot.delete_messages(chat_id=chat_id, message_ids=ids)
                 return
@@ -362,7 +412,17 @@ class GiveawayScheduler:
                 return
         chat_id = due[0].chat_id
         ids = [row.message_id for row in due if row.chat_id == chat_id]
-        await self._retry_delete_batch(chat_id, ids)
+        async with AsyncExitStack() as locks:
+            for mid in sorted(ids):
+                await locks.enter_async_context(group_message_lock(chat_id, mid))
+            # An edit can renew the 30-second lifetime after we selected a pending deletion.
+            async with get_sessionmaker()() as session:
+                still_due = set(await session.scalars(select(queue.message_id).where(
+                    queue.chat_id == chat_id, queue.message_id.in_(ids), queue.retry_at <= now,
+                )))
+            ids = [mid for mid in ids if mid in still_due]
+            if ids:
+                await self._retry_delete_batch(chat_id, ids)
 
     async def _retry_delete_batch(self, chat_id: int, ids: list[int]) -> None:
         queue = PendingGroupDeletion

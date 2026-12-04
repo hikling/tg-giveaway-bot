@@ -13,7 +13,13 @@ from aiogram.methods import DeleteMessage, PinChatMessage, SendMessage
 from aiogram.types import Chat, Message, Update, User
 from sqlalchemy import select
 
-from bot.db.models import Giveaway, GiveawayPost, GiveawayStatus, PendingGroupDeletion
+from bot.db.models import (
+    Giveaway,
+    GiveawayPost,
+    GiveawayStatus,
+    PendingGroupDeletion,
+    ScheduledGroupDeletion,
+)
 from bot.db.repo import add_admin, log_winners
 from bot.filters import admin as admin_filter
 from bot.handlers import build_router
@@ -403,3 +409,59 @@ async def test_new_retry_wakes_worker_as_empty_scan_finishes(sessionmaker, bot, 
     bot.delete_messages = AsyncMock(return_value=True)
     await scheduler.retry_group_deletions()
     bot.delete_messages.assert_awaited_once_with(chat_id=_GROUP.id, message_ids=[7])
+
+
+async def test_edited_notice_expires_30_seconds_after_display_even_after_restart(sessionmaker, bot, monkeypatch):
+    now = datetime.now(UTC)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr(scheduler_module, "datetime", Clock)
+    scheduler = GiveawayScheduler(bot)
+    bot.delete_message = AsyncMock()
+    chat_id, message_id = _GROUP.id, 27
+    await scheduler.expire_group_message(chat_id, message_id, delay=timedelta(seconds=30))
+    now += timedelta(seconds=12)
+    await scheduler.expire_group_message(chat_id, message_id, delay=timedelta(seconds=30))
+    restarted = GiveawayScheduler(bot)
+    await restarted.restore_from_db()
+    job, = restarted._scheduler.get_jobs()
+    assert job.trigger.run_date == now + timedelta(seconds=30)
+    now += timedelta(seconds=29, milliseconds=999)
+    await job.func(**job.kwargs)
+    bot.delete_message.assert_not_awaited()
+    now += timedelta(milliseconds=1)
+    await job.func(**job.kwargs)
+    bot.delete_message.assert_awaited_once_with(chat_id=chat_id, message_id=message_id)
+    async with sessionmaker() as s:
+        assert await s.get(ScheduledGroupDeletion, (chat_id, message_id)) is None
+
+
+async def test_delete_retry_selected_before_result_edit_honors_new_expiry(sessionmaker, bot, monkeypatch):
+    now = datetime.now(UTC)
+    chat_id, mid = _GROUP.id, 31
+    scheduler = GiveawayScheduler(bot)
+    scheduler._delete_after = now
+    bot.delete_messages = AsyncMock()
+    async with sessionmaker.begin() as s:
+        s.add(PendingGroupDeletion(chat_id=chat_id, message_id=mid, retry_at=now, expires_at=now + timedelta(hours=1)))
+    lock = scheduler_module.group_message_lock(chat_id, mid)
+    selected = asyncio.Event()
+
+    def lock_for_retry(*_):
+        selected.set()
+        return lock
+
+    monkeypatch.setattr(scheduler_module, "group_message_lock", lock_for_retry)
+    async with lock:  # Final receipt is being edited while its old placeholder is queued for deletion.
+        worker = asyncio.create_task(scheduler.retry_group_deletions())
+        await asyncio.wait_for(selected.wait(), timeout=3)
+        await scheduler.expire_group_message(chat_id, mid, delay=timedelta(seconds=30))
+    await worker
+    bot.delete_messages.assert_not_awaited()
+    async with sessionmaker() as s:
+        assert await s.get(PendingGroupDeletion, (chat_id, mid)) is None
+        assert await s.get(ScheduledGroupDeletion, (chat_id, mid)) is not None

@@ -313,7 +313,10 @@ class PointsEntry(Base):
 
 class RobberyResult(Base):
     __tablename__ = "points_robberies"
-    __table_args__ = (Index("ix_robbery_actor_day", "actor_id", "settled_at"),)
+    __table_args__ = (
+        Index("ix_robbery_actor_day", "actor_id", "settled_at"),
+        Index("ix_robbery_target_time", "target_id", "settled_at"),
+    )
     chat_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     command_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     actor_id: Mapped[int] = mapped_column(BigInteger)
@@ -390,6 +393,15 @@ class JoinGate(Base):
     title: Mapped[str] = mapped_column(String(255))
     channels: Mapped[list[str]] = mapped_column(JSON)
     invite_link: Mapped[str] = mapped_column(Text)
+
+
+class ScheduledGroupDeletion(Base):
+    """A sent message with an expiry that must survive a bot restart."""
+
+    __tablename__ = "scheduled_group_deletions"
+    chat_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    message_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    delete_at: Mapped[datetime] = mapped_column(UTCDateTime)
 
 
 class PendingGroupDeletion(Base):

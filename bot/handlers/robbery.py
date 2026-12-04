@@ -1,11 +1,11 @@
 from aiogram import F, Router
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import StateFilter
 from aiogram.types import Message
 
 from bot.service_scope import GROUP_ID, is_service_member
 from bot.services import points, robbery
-from bot.services.scheduler import GiveawayScheduler
+from bot.services.scheduler import GiveawayScheduler, group_message_lock
 
 
 def build_robbery_router() -> Router:
@@ -40,20 +40,29 @@ def build_robbery_router() -> Router:
             receipt = await message.bot(message.answer(
                 "🎲 正在结算这次抢劫……", reply_parameters=original.as_reply_parameters(allow_sending_without_reply=True),
             ), request_timeout=5)
+            await scheduler.expire_group_message(chat_id, receipt.message_id, delay=robbery.NOTICE_LIFETIME)
             try:
                 result = await robbery.play(chat_id, command_id, actor.id, target.id, receipt_id=receipt.message_id,
                                             actor_name=actor.full_name, target_name=target.full_name)
             except points.RuleError as exc:
-                await message.bot(receipt.edit_text(str(exc)), request_timeout=5)
+                async with group_message_lock(chat_id, receipt.message_id):
+                    try:
+                        await message.bot(receipt.edit_text(str(exc)), request_timeout=5)
+                    except TelegramBadRequest as edit_error:
+                        if "message to edit not found" not in str(edit_error).lower():
+                            raise
+                        receipt = await message.answer(str(exc))
+                    await scheduler.expire_group_message(chat_id, receipt.message_id, delay=robbery.NOTICE_LIFETIME)
             else:
                 if result is None:  # Another worker already owns the receipt for this command.
                     await scheduler.delete_group_message(chat_id, receipt.message_id)
                 else:
                     await scheduler.delete_group_message(chat_id, command_id)
-                    await robbery.publish_receipt(message.bot, result)
+                    await robbery.publish_receipt(message.bot, result, scheduler)
                     return
         except points.RuleError as exc:
-            await message.answer(str(exc))
+            notice = await message.answer(str(exc))
+            await scheduler.expire_group_message(chat_id, notice.message_id, delay=robbery.NOTICE_LIFETIME)
         finally:
             processing.discard(command_id)
         await scheduler.delete_group_message(chat_id, command_id)
