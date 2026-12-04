@@ -2177,7 +2177,7 @@ function renderKeywords(items) {
         list.append(row);
     }
     content.replaceChildren(sectionHeading("关键词回复", "权限与风控"),
-        panel("群消息匹配规则", element("p", "消息包含关键词时自动回复，英文忽略大小写。多条命中时选最长关键词，同长度选最早创建的规则。", "hint"), form),
+        panel("群消息匹配规则", element("p", "消息包含关键词时自动回复，英文忽略大小写。多条命中时选最长关键词，同长度选最早创建的规则。回复发出 15 秒后，触发消息和机器人回复会一起删除。", "hint"), form),
         list);
 }
 

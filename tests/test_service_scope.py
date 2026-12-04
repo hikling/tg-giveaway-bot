@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 import pytest
 from aiogram import Bot
 from aiogram.exceptions import TelegramRetryAfter
-from aiogram.methods import GetChat, GetChatMember, SendMessage
+from aiogram.methods import DeleteMessages, GetChat, GetChatMember, SendMessage
 from aiogram.types import CallbackQuery, Chat, Message, Update, User
 
 from bot.db.models import GroupSpeech, KeywordReply, PointsGroup
@@ -108,7 +108,8 @@ async def test_group_keywords_reply_once_as_plain_text_and_skip_ineligible_messa
     group = Chat(id=GROUP_ID, type="supergroup")
     async with Bot("777000:fake-token") as bot:
         dp = build_dispatcher(bot)
-        dp["scheduler"] = GiveawayScheduler(bot)
+        scheduler = GiveawayScheduler(bot)
+        dp["scheduler"] = scheduler
         role = SimpleNamespace(status="member")
         bot.get_chat_member = AsyncMock(return_value=role)
         transport = bot.session.make_request = AsyncMock()
@@ -116,14 +117,26 @@ async def test_group_keywords_reply_once_as_plain_text_and_skip_ineligible_messa
         async def send(i, **fields):
             transport.reset_mock()
             msg = Message(chat=group, date=now, message_id=i, from_user=actor, **fields)
-            transport.return_value = msg
+            transport.return_value = msg.model_copy(update={"message_id": i + 100})
             await dp.feed_update(bot, Update(update_id=i, message=msg))
             return [c.args[1] for c in transport.await_args_list if isinstance(c.args[1], SendMessage)]
 
         for i, fields in enumerate(({"text": "想看VIP攻略"}, {"caption": "图上是vIp攻略"}), 1):
+            before = datetime.now(UTC) + timedelta(seconds=15)
             reply, = await send(i, **fields)
+            after = datetime.now(UTC) + timedelta(seconds=15)
             assert reply.text == "<b>长 & 内容</b>" and reply.parse_mode is None
             assert reply.reply_parameters.message_id == i
+            jobs = scheduler._scheduler.get_jobs()
+            assert {job.kwargs["message_id"] for job in jobs} == {i, i + 100}
+            assert all(before <= job.trigger.run_date <= after for job in jobs)
+            transport.reset_mock()
+            await asyncio.gather(*(job.func(**job.kwargs) for job in jobs))
+            transport.assert_awaited_once()
+            deletion = transport.await_args.args[1]
+            assert isinstance(deletion, DeleteMessages) and deletion.chat_id == GROUP_ID
+            assert set(deletion.message_ids) == {i, i + 100}
+            scheduler._scheduler.remove_all_jobs()
         bot.get_chat_member.reset_mock()
         assert await send(3, text="普通群消息") == []
         bot.get_chat_member.assert_not_awaited()
@@ -140,6 +153,9 @@ async def test_group_keywords_reply_once_as_plain_text_and_skip_ineligible_messa
         bot.get_chat_member.reset_mock()
         assert await send(8, text="连续发言") == []
         bot.get_chat_member.assert_not_awaited()
+        transport.side_effect = TimeoutError
+        await send(9, text="VIP攻略")
+        assert scheduler._scheduler.get_jobs() == []
         async with sessionmaker() as s:
             assert await s.get(GroupSpeech, (GROUP_ID, actor.id)) is not None
 

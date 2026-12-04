@@ -236,7 +236,7 @@ def build_points_router():
     @router.message(
         GROUP, F.text.strip().regexp(r"^(?:转账|扣除|打赏)(?:\s|$)"), ~F.forward_origin, ~F.via_bot,
     )
-    async def transfer_points(m: Message) -> None:
+    async def transfer_points(m: Message, scheduler: GiveawayScheduler) -> None:
         sender = m.from_user
         if m.sender_chat or sender is None or sender.is_bot:
             return
@@ -275,8 +275,12 @@ def build_points_router():
                 await m.reply(str(exc))
                 return
             if applied:
-                await m.reply(f"🎁 {user_mention(sender.id, sender.full_name)} 打赏给 "
-                              f"{user_mention(recipient.id, recipient.full_name)} {points.fmt(units)} 积分，已到账。")
+                await m.answer(
+                    f"🎁 {user_mention(sender.id, sender.full_name)} 打赏给 "
+                    f"{user_mention(recipient.id, recipient.full_name)} {points.fmt(units)} 积分，已到账。",
+                    reply_parameters=original.as_reply_parameters(allow_sending_without_reply=True),
+                )
+                await scheduler.delete_group_message(m.chat.id, m.message_id)
             return
         if action == "扣除":
             try:
@@ -320,8 +324,7 @@ def build_points_router():
                     await prompt.delete()
         else:
             await _notify_transfer(m, sender, recipient.id, recipient.full_name, units, original.message_id)
-        with suppress(TelegramAPIError, TimeoutError):
-            await m.delete()
+        await scheduler.delete_group_message(m.chat.id, m.message_id)
 
     @router.callback_query(TransferCb.filter())
     async def decide_transfer(cq: CallbackQuery, callback_data: TransferCb) -> None:
@@ -591,7 +594,7 @@ def build_points_router():
 
     @router.message(GROUP, StateFilter(None), F.text | F.caption, ~F.func(is_group_command),
                     ~F.forward_origin, ~F.via_bot, flags={"checks_group_member": True})
-    async def speech(m: Message, require_group_member: bool = False):
+    async def speech(m: Message, scheduler: GiveawayScheduler, require_group_member: bool = False):
         nonlocal keyword_retry_at
         if not m.from_user or m.from_user.is_bot or m.sender_chat:
             return
@@ -607,10 +610,13 @@ def build_points_router():
             await points.record_speech(m.chat.id, m.from_user.id, m.date, check_member=check)
         if reply is not None and monotonic() >= keyword_retry_at:
             try:
-                await m.bot(m.reply(reply, parse_mode=None), request_timeout=5)
+                sent = await m.bot(m.reply(reply, parse_mode=None), request_timeout=5)
             except TelegramRetryAfter as exc:
                 keyword_retry_at = max(keyword_retry_at, monotonic() + max(1, exc.retry_after))
             except (TelegramAPIError, TimeoutError) as exc:
                 log.info("关键词回复未送达，群组 %s（%s）", m.chat.id, type(exc).__name__)
+            else:
+                scheduler.schedule_group_message_deletion(m.chat.id, m.message_id)
+                scheduler.schedule_group_message_deletion(sent.chat.id, sent.message_id)
 
     return router

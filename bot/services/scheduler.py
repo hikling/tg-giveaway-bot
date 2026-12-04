@@ -274,7 +274,7 @@ class GiveawayScheduler:
         self, chat_id: int, message_id: int, delay: timedelta | None = None
     ) -> None:
         self._scheduler.add_job(
-            self._delete_group_message,
+            self.delete_group_message,
             "date",
             run_date=datetime.now(UTC) + (_GROUP_MESSAGE_LIFETIME if delay is None else delay),
             id=f"group-message:{chat_id}:{message_id}",
@@ -288,7 +288,7 @@ class GiveawayScheduler:
         self._delete_after = max(self._delete_after or until, until)
         return self._delete_after
 
-    async def _delete_group_message(self, chat_id: int, message_id: int) -> None:
+    async def delete_group_message(self, chat_id: int, message_id: int) -> None:
         ids = self._due_deletions.get(chat_id)
         if ids is not None and len(ids) < _DELETE_BATCH_SIZE:
             ids.append(message_id)

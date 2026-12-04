@@ -31,7 +31,7 @@ async def test_concurrent_cleanup_batches_messages_and_persists_failed_batch(ses
     bot = SimpleNamespace(delete_message=AsyncMock(), delete_messages=AsyncMock(
         side_effect=TelegramRetryAfter(method, "Busy", retry_after=45)))
     scheduler = GiveawayScheduler(bot)
-    await asyncio.gather(*(scheduler._delete_group_message(_GROUP.id, mid) for mid in range(1, 41)))
+    await asyncio.gather(*(scheduler.delete_group_message(_GROUP.id, mid) for mid in range(1, 41)))
     bot.delete_message.assert_not_called()
     bot.delete_messages.assert_awaited_once_with(chat_id=_GROUP.id, message_ids=list(range(1, 41)))
     async with sessionmaker() as session:
@@ -287,7 +287,7 @@ async def test_scheduled_notice_delete_handles_throttling_and_already_deleted_me
     )
     scheduler = GiveawayScheduler(bot)
     await asyncio.wait_for(
-        scheduler._delete_group_message(method.chat_id, method.message_id), timeout=1
+        scheduler.delete_group_message(method.chat_id, method.message_id), timeout=1
     )
     await scheduler.retry_group_deletions()
     await scheduler.retry_group_deletions()
@@ -312,7 +312,7 @@ async def test_delete_backlog_survives_restart_and_obeys_new_flood_wait(sessionm
     bot.delete_messages = AsyncMock(side_effect=[TelegramRetryAfter(method, "Busy", retry_after=30), True, True])
     scheduler = GiveawayScheduler(bot)
     for mid in (1, 2, 2, 3):
-        await asyncio.wait_for(scheduler._delete_group_message(_GROUP.id, mid), timeout=2)
+        await asyncio.wait_for(scheduler.delete_group_message(_GROUP.id, mid), timeout=2)
     bot.delete_message.assert_awaited_once()
     assert scheduler._scheduler.get_jobs() == []
 
@@ -396,7 +396,7 @@ async def test_new_retry_wakes_worker_as_empty_scan_finishes(sessionmaker, bot, 
         await asyncio.wait_for(queried.wait(), timeout=2)
         method = DeleteMessage(chat_id=_GROUP.id, message_id=7)
         bot.delete_message = AsyncMock(side_effect=TelegramRetryAfter(method, "Busy", retry_after=0))
-        await scheduler._delete_group_message(_GROUP.id, 7)
+        await scheduler.delete_group_message(_GROUP.id, 7)
     finally:
         resume.set()
         await worker

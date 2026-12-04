@@ -233,7 +233,11 @@ async def test_delivered_button_can_recover_if_its_binding_was_interrupted(trans
 
 async def test_ordinary_member_can_tip_only_within_current_balance(transfer_bot, sessionmaker):
     calls = await transfer_bot(text="打赏 2", role="member")
-    assert any(isinstance(m, SendMessage) and "2 积分，已到账" in m.text for m in calls)
+    receipt, = [m for m in calls if isinstance(m, SendMessage)]
+    assert receipt.chat_id == GROUP_ID and "2 积分，已到账" in receipt.text
+    assert receipt.reply_parameters.message_id == 7 and receipt.reply_parameters.allow_sending_without_reply
+    assert [(m.chat_id, m.message_id) for m in calls if isinstance(m, DeleteMessage)] == [(GROUP_ID, 8)]
+    assert calls.index(receipt) < next(i for i, call in enumerate(calls) if isinstance(call, DeleteMessage))
     replay = await transfer_bot(text="打赏 2", role="member", update_id=2)
     assert not any(isinstance(m, SendMessage) for m in replay)
     refused = await transfer_bot(text="打赏 2", role="member", message_id=9)
