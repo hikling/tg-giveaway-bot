@@ -312,12 +312,12 @@ async def test_dispatcher_settles_only_a_valid_group_reply_and_cleans_command(se
                 expiry, = (await s.scalars(select(ScheduledGroupDeletion))).all()
                 assert expiry.chat_id == GROUP_ID and expiry.message_id == 101
                 assert started + timedelta(seconds=30) <= expiry.delete_at <= finished + timedelta(seconds=30)
-            await scheduler._expire_group_message(GROUP_ID, 101)  # An early wakeup should leave the result visible.
+            await scheduler.delete_due_group_message(GROUP_ID, 101)  # An early wakeup should leave the result visible.
             assert 101 not in deleted
             async with sessionmaker.begin() as s:
                 expiry = await s.get(ScheduledGroupDeletion, (GROUP_ID, 101))
                 expiry.delete_at = started
-            await scheduler._expire_group_message(GROUP_ID, 101)
+            await scheduler.delete_due_group_message(GROUP_ID, 101)
             assert deleted[-1] == 101
             assert original.message_id not in deleted
     async with sessionmaker() as s:

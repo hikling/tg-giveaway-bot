@@ -96,11 +96,13 @@ async def main() -> None:
 
     from bot.db.base import init_db
     from bot.services.admin_menu import configure_admin_menus
+    from bot.services.red_packets import restore_passphrases
     from bot.services.scheduler import GiveawayScheduler
     from bot.web.routes import register_web_routes
     from bot.web.webhook import register_webhook
 
     await init_db(settings.database_url)
+    await restore_passphrases()
 
     bot = Bot(
         token=settings.bot_token,

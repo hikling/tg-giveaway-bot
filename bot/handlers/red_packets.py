@@ -7,6 +7,7 @@ from math import ceil
 from time import monotonic
 
 from aiogram import F, Router
+from aiogram.dispatcher.event.bases import SkipHandler
 from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 from aiogram.types import CallbackQuery, Message
 
@@ -26,27 +27,44 @@ def build_red_packet_router() -> Router:
     pending: set[tuple[int, int, int, str, int]] = set()
     feedback_check = asyncio.Lock()
     membership_retry_at = 0.0
+    # A player can see the panel before Telegram returns its message ID to the sender.
+    publishing: dict[tuple[int, str], asyncio.Event] = {}
 
-    @router.message(F.chat.type.in_(_GROUPS), F.text.strip().regexp(r"^红包(?:\s|$)"), ~F.forward_origin, ~F.via_bot)
+    @router.message(F.chat.type.in_(_GROUPS), F.text.strip().regexp(r"^(?:红包|口令)(?:\s|$)"), ~F.forward_origin, ~F.via_bot)
     async def on_open(message: Message, scheduler: GiveawayScheduler | None = None) -> None:
         sender = message.from_user
         if sender is None or sender.is_bot or message.sender_chat:
             return
-        match = re.fullmatch(r"红包\s+([0-9]+(?:\.[0-9]+)?)(?:\s*(?:积分|分)(?=\s|$))?(?:\s+(.+))?",
-                             message.text.strip(), flags=re.DOTALL)
-        units = points.parse_units(match[1]) if match else None
-        if units is None:
-            await answer_notice(message, "发送「红包 50」或「红包 50 祝大家好运」即可发出积分红包。", scheduler)
-            return
+        body = message.text.strip()
+        phrase = blessing = None
+        shares = red_packets.SLOTS
+        if body.startswith("口令"):
+            fields = body.split(maxsplit=3)
+            units = points.parse_units(fields[1]) if len(fields) == 4 else None
+            if units is None or not re.fullmatch(r"[0-9]{1,2}", fields[2]):
+                await answer_notice(message, "格式：口令 总积分 份数 口令内容。例如「口令 20 5 今晚吃火锅」。", scheduler)
+                return
+            shares, phrase = int(fields[2]), fields[3]
+        else:
+            match = re.fullmatch(r"红包\s+([0-9]+(?:\.[0-9]+)?)(?:\s*(?:积分|分)(?=\s|$))?(?:\s+(.+))?",
+                                 body, flags=re.DOTALL)
+            units = points.parse_units(match[1]) if match else None
+            if units is None:
+                await answer_notice(message, "发送「红包 50」或「红包 50 祝大家好运」即可发出积分红包。", scheduler)
+                return
+            blessing = match[2]
         try:
             packet = await red_packets.open_packet(message.chat.id, message.message_id, sender.id,
-                                                   sender.full_name, units, match[2])
+                                                   sender.full_name, units, blessing, passphrase=phrase, shares=shares)
         except points.RuleError as exc:
             await answer_notice(message, str(exc), scheduler)
             return
         if packet is None:
             return
         text, markup = red_packets.render(packet)
+        publication = None
+        if phrase is not None:
+            publication = publishing[message.chat.id, phrase] = asyncio.Event()
         try:
             sent = await message.bot.send_message(
                 chat_id=message.chat.id, text=text, reply_markup=markup,
@@ -58,9 +76,42 @@ def build_red_packet_router() -> Router:
             with suppress(TelegramAPIError, TimeoutError):
                 await answer_notice(message, "红包发送失败，积分已退回。", scheduler)
             return
-        await red_packets.bind_message(packet.id, sent.message_id)
+        else:
+            await red_packets.bind_message(packet.id, sent.message_id)
+        finally:
+            if publication is not None:
+                publication.set()
+                if publishing.get((message.chat.id, phrase)) is publication:
+                    del publishing[message.chat.id, phrase]
         if scheduler is not None:
-            scheduler.schedule_group_message_deletion(message.chat.id, message.message_id)
+            if phrase is not None:
+                await scheduler.delete_due_group_message(message.chat.id, message.message_id)
+            else:
+                scheduler.schedule_group_message_deletion(message.chat.id, message.message_id)
+
+    async def matching_phrase(message: Message):
+        phrase = message.text.strip()
+        ready = publishing.get((message.chat.id, phrase))
+        if ready is not None:
+            await ready.wait()
+        packet_id = red_packets.match_passphrase(message.chat.id, message.message_id, phrase)
+        return {"packet_id": packet_id, "phrase": phrase} if packet_id is not None else False
+
+    @router.message(F.chat.type.in_(_GROUPS), F.text, ~F.forward_origin, ~F.via_bot,
+                    ~F.sender_chat, ~F.from_user.is_bot, matching_phrase)
+    async def on_phrase(message: Message, packet_id: int, phrase: str, scheduler: GiveawayScheduler) -> None:
+        sender = message.from_user
+        try:
+            handled = await red_packets.claim_by_phrase(packet_id, message.chat.id, message.message_id,
+                                                       phrase, sender.id, sender.full_name)
+        except points.RuleError:
+            # A full wallet cannot accept this share. Leave it for the next player.
+            await scheduler.delete_group_message(message.chat.id, message.message_id)
+            return
+        if not handled:
+            # Another claim may have finished this packet during the membership check.
+            raise SkipHandler()
+        await scheduler.delete_due_group_message(message.chat.id, message.message_id)
 
     @router.callback_query(RedPacketButton.filter(), flags={"checks_group_member": True})
     async def on_click(query: CallbackQuery, callback_data: RedPacketButton, require_group_member: bool = False) -> None:

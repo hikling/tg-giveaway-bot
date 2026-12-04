@@ -312,11 +312,11 @@ class GiveawayScheduler:
 
     def _schedule_expiry(self, chat_id: int, message_id: int, delete_at: datetime) -> None:
         self._scheduler.add_job(
-            self._expire_group_message, "date", run_date=delete_at, id=f"expiry:{chat_id}:{message_id}",
+            self.delete_due_group_message, "date", run_date=delete_at, id=f"expiry:{chat_id}:{message_id}",
             replace_existing=True, misfire_grace_time=None, kwargs={"chat_id": chat_id, "message_id": message_id},
         )
 
-    async def _expire_group_message(self, chat_id: int, message_id: int) -> None:
+    async def delete_due_group_message(self, chat_id: int, message_id: int) -> None:
         table = ScheduledGroupDeletion
         async with group_message_lock(chat_id, message_id):
             async with get_sessionmaker()() as session:

@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import secrets
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 from itertools import pairwise
+from typing import NamedTuple
 from weakref import WeakValueDictionary
 
 from aiogram import Bot
@@ -20,9 +23,10 @@ from aiogram.filters.callback_data import CallbackData
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from pydantic import Field
 from sqlalchemy import select, update
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from bot.db.base import get_sessionmaker
-from bot.db.models import Blacklist, PointsRedPacket, PointsWallet
+from bot.db.models import Blacklist, PointsRedPacket, PointsWallet, ScheduledGroupDeletion
 from bot.db.repo import is_blacklisted
 from bot.services import points
 from bot.utils.esc import esc, user_mention
@@ -30,6 +34,7 @@ from bot.utils.ids import DatabaseId
 
 SLOTS = 9
 STOP = SLOTS
+MAX_PASSPHRASE_SHARES = 30
 LIFETIME = timedelta(minutes=10)
 _refresh_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
 log = logging.getLogger(__name__)
@@ -44,12 +49,67 @@ def _mine_limit(total_units: int) -> int:
     return total_units * 3 // 10
 
 
+class ActivePassphrase(NamedTuple):
+    packet_id: int
+    phrase: str
+    panel_id: int
+    expires_at: datetime
+
+
+@lru_cache(maxsize=1)
+def _active_phrases(sessionmaker) -> dict[int, ActivePassphrase]:
+    return {}
+
+
+async def restore_passphrases() -> None:
+    """Load published packets once, before accepting polling or webhook updates."""
+    sm = get_sessionmaker()
+    async with sm() as session:
+        rows = await session.execute(select(
+            PointsRedPacket.chat_id, PointsRedPacket.id, PointsRedPacket.passphrase,
+            PointsRedPacket.message_id, PointsRedPacket.expires_at,
+        ).where(PointsRedPacket.closed.is_(None), PointsRedPacket.passphrase.is_not(None),
+                PointsRedPacket.message_id.is_not(None), PointsRedPacket.expires_at > datetime.now(UTC)))
+        active = _active_phrases(sm)
+        active.clear()
+        active.update((chat_id, ActivePassphrase(*fields)) for chat_id, *fields in rows)
+
+
+def match_passphrase(chat_id: int, message_id: int, text: str) -> int | None:
+    active = _active_phrases(get_sessionmaker()).get(chat_id)
+    if active and active.panel_id < message_id and active.phrase == text and active.expires_at > datetime.now(UTC):
+        return active.packet_id
+    return None
+
+
+def _forget_passphrase(chat_id: int, packet_id: int) -> None:
+    active = _active_phrases(get_sessionmaker())
+    if chat_id in active and active[chat_id].packet_id == packet_id:
+        del active[chat_id]
+
+
+def _validate_passphrase(phrase: str, shares: int, units: int) -> None:
+    if not phrase or len(phrase) > 64 or any(c.isspace() and c != " " for c in phrase):
+        raise points.RuleError("口令须为一行 1～64 个字，中间可以有空格。")
+    if (phrase in {"积分", "积分排行榜", "签到", "抢劫"} or phrase.startswith("/")
+            or re.match(r"^@[A-Za-z0-9_]+\s+/", phrase)
+            or re.match(r"^(?:红包|口令|转账|扣除|打赏)(?:\s|$)|^(?:斗牛|黑白)(?=\s|[0-9]|$)", phrase)):
+        raise points.RuleError("这条口令是机器人的群指令，请换一句。")
+    if not 1 <= shares <= MAX_PASSPHRASE_SHARES:
+        raise points.RuleError(f"口令红包的份数须为 1～{MAX_PASSPHRASE_SHARES}。")
+    if not shares <= units <= 100_000:
+        raise points.RuleError("每份至少需要 0.1 积分，红包总额最多 10000 积分。")
+
+
 async def open_packet(chat_id: int, command_id: int, sender_id: int, sender_name: str, units: int,
-                      blessing: str | None = None):
+                      blessing: str | None = None, *, passphrase: str | None = None, shares: int = SLOTS):
     blessing = " ".join((blessing or "").split()) or None
     if blessing and len(blessing) > 160:
         raise points.RuleError("红包祝福语最多 160 个字。")
-    if not SLOTS <= units <= 100_000:
+    if passphrase is not None:
+        passphrase = passphrase.strip()
+        _validate_passphrase(passphrase, shares, units)
+    elif not SLOTS <= units <= 100_000:
         raise points.RuleError("红包总额须为 0.9 至 10000 积分。")
     async with points.write() as session:
         if await session.scalar(select(PointsRedPacket.id).where(
@@ -62,18 +122,23 @@ async def open_packet(chat_id: int, command_id: int, sender_id: int, sender_name
         pending = (await session.scalars(select(PointsRedPacket).where(
             PointsRedPacket.chat_id == chat_id, PointsRedPacket.closed.is_(None),
         ))).all()
-        if any(packet.expires_at > now for packet in pending):
-            raise points.RuleError("本群已有红包，抢完、到期或由管理员终止后才能再发。")
+        for other in pending:
+            if other.expires_at > now:
+                if other.passphrase is not None:
+                    raise points.RuleError("本群已有口令红包，领完或到期后才能再发。")
+                raise points.RuleError("本群已有红包，抢完、到期或由管理员终止后才能再发。")
         for previous in pending:
             await _close(session, previous, "expired")
 
-        cuts = (0, *sorted(secrets.SystemRandom().sample(range(1, units), SLOTS - 2)), units)
+        rewards = shares if passphrase is not None else SLOTS - 1
+        cuts = (0, *sorted(secrets.SystemRandom().sample(range(1, units), rewards - 1)), units)
         amounts = [right - left for left, right in pairwise(cuts)]
         # Zero identifies the mine. Older packets contain only positive shares.
-        amounts.insert(secrets.randbelow(SLOTS), 0)
+        if passphrase is None:
+            amounts.insert(secrets.randbelow(SLOTS), 0)
         packet = PointsRedPacket(
             chat_id=chat_id, command_id=command_id, sender_id=sender_id, sender_name=sender_name[:64],
-            amounts=amounts, expires_at=now + LIFETIME, blessing=blessing,
+            amounts=amounts, expires_at=now + LIFETIME, blessing=blessing, passphrase=passphrase,
         )
         session.add(packet)
         await session.flush()
@@ -87,6 +152,8 @@ async def bind_message(packet_id: int, message_id: int) -> None:
         if packet.message_id is not None:
             return
         packet.message_id = message_id
+        if packet.passphrase is not None:
+            await _queue_input_deletion(session, packet.chat_id, packet.command_id)
         now = datetime.now(UTC)
         if packet.closed is not None:
             packet.refresh_after = now
@@ -94,6 +161,10 @@ async def bind_message(packet_id: int, message_id: int) -> None:
             await _close(session, packet, "expired")
         else:
             packet.expires_at = now + LIFETIME
+    if packet.passphrase is not None and packet.closed is None:
+        _active_phrases(get_sessionmaker())[packet.chat_id] = ActivePassphrase(
+            packet.id, packet.passphrase, message_id, packet.expires_at,
+        )
 
 
 def unclaimed_units(packet: PointsRedPacket) -> int:
@@ -123,6 +194,8 @@ def _active(packet: PointsRedPacket | None, chat_id: int, message_id: int) -> Po
         raise points.RuleError("请在红包原消息上操作。")
     if packet.closed is not None or packet.expires_at <= datetime.now(UTC):
         raise points.RuleError("这个红包已结束。")
+    if packet.passphrase is not None:
+        raise points.RuleError("请在群内发送口令领取。")
     return packet
 
 
@@ -167,15 +240,47 @@ async def grab(packet_id: int, chat_id: int, message_id: int, slot: int, user_id
         if amount == 0:
             limit = min(available, _mine_limit(sum(packet.amounts)))
             amount = -(1 + secrets.randbelow(limit))
-        reason = "红包踩雷回收" if amount < 0 else "抢红包"
-        await points.change(session, user_id, amount, f"red-packet:{packet_id}:grab:{slot}", reason)
-        packet.claims = [*packet.claims, {"slot": slot, "user_id": user_id, "name": name[:48], "units": amount}]
-        if len(packet.claims) == SLOTS:
-            packet.closed = "full"
-        packet.revision += 1
-        if packet.refresh_after is None:
-            packet.refresh_after = datetime.now(UTC)
+        await _record_claim(session, packet, slot, user_id, name, amount)
         return amount
+
+
+async def _record_claim(session, packet: PointsRedPacket, slot: int, user_id: int, name: str, amount: int) -> None:
+    reason = "红包踩雷回收" if amount < 0 else "抢红包"
+    await points.change(session, user_id, amount, f"red-packet:{packet.id}:grab:{slot}", reason)
+    packet.claims = [*packet.claims, {"slot": slot, "user_id": user_id, "name": name[:48], "units": amount}]
+    if len(packet.claims) == len(packet.amounts):
+        packet.closed = "full"
+    packet.revision += 1
+    if packet.refresh_after is None:
+        packet.refresh_after = datetime.now(UTC)
+
+
+async def claim_by_phrase(packet_id: int, chat_id: int, message_id: int, phrase: str, user_id: int, name: str) -> bool:
+    """True means this input belongs to a live packet and should be cleaned up."""
+    async with points.write() as session:
+        packet = await session.get(PointsRedPacket, packet_id)
+        if (packet is None or packet.closed is not None or packet.expires_at <= datetime.now(UTC)):
+            _forget_passphrase(chat_id, packet_id)
+            return False
+        if (packet.chat_id != chat_id or packet.passphrase != phrase or packet.message_id is None
+                or message_id <= packet.message_id):
+            return False
+        await _queue_input_deletion(session, chat_id, message_id)
+        if (user_id == packet.sender_id or any(c["user_id"] == user_id for c in packet.claims)
+                or await is_blacklisted(session, user_id)):
+            return True
+        slot = len(packet.claims)
+        await _record_claim(session, packet, slot, user_id, name, packet.amounts[slot])
+    if packet.closed:
+        _forget_passphrase(chat_id, packet_id)
+    return True
+
+
+async def _queue_input_deletion(session, chat_id: int, message_id: int) -> None:
+    # Commit cleanup with the payout, including the very last claim before a restart.
+    await session.execute(sqlite_insert(ScheduledGroupDeletion).values(
+        chat_id=chat_id, message_id=message_id, delete_at=datetime.now(UTC),
+    ).on_conflict_do_nothing())
 
 
 async def stop_packet(packet_id: int, chat_id: int, message_id: int) -> None:
@@ -185,6 +290,23 @@ async def stop_packet(packet_id: int, chat_id: int, message_id: int) -> None:
 
 
 def render(packet: PointsRedPacket) -> tuple[str, InlineKeyboardMarkup | None]:
+    if packet.passphrase is not None:
+        count = len(packet.amounts)
+        claimed = len(packet.claims)
+        sender = user_mention(packet.sender_id, " ".join(packet.sender_name.split()))
+        lines = [f"🧧 {sender} 的口令红包", f"口令：<code>{esc(packet.passphrase)}</code>",
+                 f"总额：{points.fmt(sum(packet.amounts))} 积分 · 已领 {claimed}/{count} 份"]
+        for claim in packet.claims:
+            name = " ".join(claim["name"].split()) or "群友"
+            lines.append(f"• {esc(name)}　+{points.fmt(claim['units'])} 分")
+        if packet.closed == "full":
+            lines.append("🧧 已领完")
+        elif packet.closed:
+            label = "已过期" if packet.closed == "expired" else "已终止"
+            lines.append(f"{label}，剩余 {points.fmt(unclaimed_units(packet))} 积分已退回。")
+        else:
+            lines.append(f"还剩 {count - claimed} 份，在本群发送完整口令即可领取。每人限领一次，10 分钟有效。")
+        return "\n".join(lines), None
     remaining = SLOTS - len(packet.claims)
     total = sum(packet.amounts)
     has_mine = 0 in packet.amounts
