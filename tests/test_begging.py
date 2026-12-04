@@ -9,10 +9,12 @@ from aiogram import Bot
 from aiogram.exceptions import TelegramRetryAfter
 from aiogram.methods import AnswerCallbackQuery, EditMessageText, GetChatMember, SendMessage
 from aiogram.types import CallbackQuery, Chat, Message, Update, User
-from sqlalchemy import select
+from sqlalchemy import func, select
 
+from bot.db.base import _apply_lightweight_migrations, get_engine
 from bot.db.models import BeggingDecline, BeggingRequest, KeywordReply, PointsEntry
 from bot.db.repo import ban_user
+from bot.i18n import t
 from bot.main import build_dispatcher
 from bot.service_scope import GROUP_ID
 from bot.services import begging, points
@@ -28,9 +30,17 @@ async def fund(uid, units):
         await points.change(session, uid, units, f"seed:{uid}", "初始积分")
 
 
-def click(row, uid, give=True, *, panel_id=80, reply_to_id=1):
+def click(row, uid, give=True, *, panel_id=80, reply_to_id=1, callback_id=None):
     return begging.respond(row.id, GROUP_ID, panel_id, row.requester_id, uid, f"群友{uid}",
-                           give=give, callback_id=f"test:{uid}", reply_to_id=reply_to_id)
+                           give=give, callback_id=callback_id or f"test:{uid}", reply_to_id=reply_to_id)
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    # Ten seconds before Beijing midnight.
+    clock = SimpleNamespace(now=datetime(2026, 5, 1, 15, 59, 50, tzinfo=UTC))
+    monkeypatch.setattr(begging, "datetime", SimpleNamespace(now=lambda _tz: clock.now))
+    return clock
 
 
 @pytest.mark.parametrize(("units", "eligible"), [(0, True), (19, True), (20, False), (25, False)])
@@ -160,7 +170,9 @@ async def test_retry_receipt_updates_original_panel_without_charging_again(sessi
         assert await points.balance(s, 22) == 0 and await points.balance(s, 11) == 10
 
 
-async def test_group_panel_decline_then_give_via_dispatcher(sessionmaker):
+@pytest.mark.parametrize("donated", [True, False], ids=["donation", "third-refusal"])
+async def test_group_panel_buttons_via_dispatcher(sessionmaker, monkeypatch, donated):
+    monkeypatch.setattr(begging.secrets, "choice", lambda lines: lines[0])
     await fund(DONOR.id, 10)
     async with sessionmaker.begin() as s:
         s.add(KeywordReply(keyword="求求大佬施舍", reply="关键词回复"))
@@ -217,12 +229,14 @@ async def test_group_panel_decline_then_give_via_dispatcher(sessionmaker):
         assert any(isinstance(m, AnswerCallbackQuery) and "重试" in m.text for m in failed)
         refusal = await press(decline, callback_id="decline-a")
         public, = [m for m in refusal if isinstance(m, SendMessage)]
-        assert public.text == f'<a href="tg://user?id={DONOR.id}">甲&lt;&amp;</a>路过发现个乞丐然后一脚踹开，并说哪来的野狗。'
+        assert public.text == (f'<a href="tg://user?id={DONOR.id}">甲&lt;&amp;</a>路过发现个乞丐然后一脚踹开，'
+                               '并说哪来的野狗。\n\n不施舍人数：1/3')
         assert public.reply_parameters.message_id == panel.message_id
         duplicate = await press(decline, callback_id="decline-a")
         assert not any(isinstance(m, SendMessage) for m in duplicate)
         another = await press(decline, callback_id="decline-b")
-        assert any(isinstance(m, SendMessage) and m.text == public.text for m in another)
+        assert not any(isinstance(m, SendMessage) for m in another)
+        assert any(isinstance(m, AnswerCallbackQuery) and "一票" in m.text for m in another)
         assert not any(isinstance(m, EditMessageText) for m in await press(give, actor=REQUESTER))
         roles[DONOR.id] = "left"
         assert not any(isinstance(m, (SendMessage, EditMessageText)) for m in await press(give))
@@ -234,13 +248,178 @@ async def test_group_panel_decline_then_give_via_dispatcher(sessionmaker):
             update={"message_id": panel.message_id + 1})))
         async with sessionmaker() as s:
             assert await points.balance(s, DONOR.id) == 10
-        success = await press(give)
+        if donated:
+            success = await press(give)
+        else:
+            second = await press(decline, actor=User(id=33, first_name="路人二", is_bot=False))
+            assert any(isinstance(m, SendMessage) and "2/3" in m.text for m in second)
+            success = await press(decline, actor=User(id=44, first_name="路人三", is_bot=False))
         finished, = [m for m in success if isinstance(m, EditMessageText)]
         assert finished.message_id == panel.message_id and finished.reply_markup is None
-        assert "1 积分，已到账" in finished.text and "本次乞求已结束" in finished.text
-        late = await press(decline)
+        assert "本次乞求已结束" in finished.text
+        if donated:
+            assert "1 积分" in finished.text and "积分已到账" in finished.text and "甲&lt;&amp;" in finished.text
+        else:
+            assert "路人三" in finished.text and "3 位群友" in finished.text and "45 秒" in finished.text
+            assert any(isinstance(m, SendMessage) and "路人三" in m.text and "3/3" in m.text for m in success)
+        late = await press(decline if donated else give)
         assert any(isinstance(m, AnswerCallbackQuery) and "结束" in m.text for m in late)
         assert not any(isinstance(m, (SendMessage, EditMessageText)) for m in late)
         async with sessionmaker() as s:
-            assert await points.balance(s, REQUESTER.id) == 10 and await points.balance(s, DONOR.id) == 0
-            assert await s.scalar(select(BeggingDecline.callback_id)) is None
+            assert await points.balance(s, REQUESTER.id) == (10 if donated else 0)
+            assert await points.balance(s, DONOR.id) == (0 if donated else 10)
+            assert await s.scalar(select(func.count()).select_from(BeggingDecline)) == (0 if donated else 3)
+
+
+async def test_three_distinct_refusals_start_personal_cooldown_across_midnight(sessionmaker, clock):
+    row = await begging.open_request(GROUP_ID, 1, 11, "甲")
+    first, _ = await click(row, 21, give=False)
+    assert first.decline_count == 1
+    for i in range(3):
+        with pytest.raises(points.RuleError, match="一票"):
+            await click(row, 21, give=False, callback_id=f"other-{i}")
+    second, _ = await click(row, 22, give=False)
+    assert second.decline_count == 2 and second.rejected_at is None
+    third, _ = await click(row, 23, give=False)
+    assert third.rejected_at == clock.now and third.decline_count == 3
+    assert not (await click(row, 24))[1]
+    with pytest.raises(points.RuleError, match="45 秒"):
+        await begging.open_request(GROUP_ID, 2, 11, "甲")
+    assert await begging.open_request(GROUP_ID, 3, 12, "乙")
+    clock.now += timedelta(seconds=44, milliseconds=999)
+    with pytest.raises(points.RuleError, match="1 秒"):
+        await begging.open_request(GROUP_ID, 4, 11, "甲")
+    clock.now += timedelta(milliseconds=1)
+    assert await begging.open_request(GROUP_ID, 5, 11, "甲")
+    async with sessionmaker() as s:
+        assert await s.scalar(select(PointsEntry.key)) is None
+        assert await s.scalar(select(func.count()).select_from(BeggingDecline)) == 3
+    bot = SimpleNamespace(edit_message_text=AsyncMock())
+    await begging.retry_receipts(bot)
+    assert bot.edit_message_text.await_args.kwargs["text"] == third.receipt_text
+    assert bot.edit_message_text.await_args.kwargs["reply_markup"] is None
+    await begging.retry_receipts(bot)
+    assert bot.edit_message_text.await_count == 1
+
+
+@pytest.mark.parametrize("give_first", [True, False])
+async def test_donation_racing_third_refusal_has_one_outcome(sessionmaker, give_first):
+    row = await begging.open_request(GROUP_ID, 1, 11, "甲")
+    await fund(42, 10)
+    for uid in (31, 32):
+        await click(row, uid, give=False)
+    final_clicks = [click(row, 42), click(row, 33, give=False)]
+    if not give_first:
+        final_clicks.reverse()
+    results = await asyncio.gather(*final_clicks)
+    winner, = [result for result, applied in results if applied]
+    rejected = winner.rejected_at is not None
+    assert rejected != (winner.donor_id is not None)
+    async with sessionmaker() as s:
+        assert await points.balance(s, 11) == (0 if rejected else 10)
+        assert await points.balance(s, 42) == (10 if rejected else 0)
+        assert await s.scalar(select(func.count()).select_from(PointsEntry)
+                              .where(PointsEntry.key.like("beg:%"))) == (0 if rejected else 2)
+    if rejected:
+        with pytest.raises(points.RuleError, match="冷却"):
+            await begging.open_request(GROUP_ID, 8, 11, "甲")
+    else:
+        assert await begging.open_request(GROUP_ID, 8, 11, "甲")  # Giving never starts a cooldown.
+
+
+async def test_burst_of_refusals_only_three_distinct_group_members_can_vote(sessionmaker):
+    row = await begging.open_request(GROUP_ID, 1, 11, "甲")
+    actors = [uid for uid in range(30, 50) for _ in range(3)]
+    results = await asyncio.gather(*(click(row, uid, give=False, callback_id=str(i))
+                                     for i, uid in enumerate(actors)), return_exceptions=True)
+    decisions = [result for result in results if isinstance(result, tuple)]
+    counted = [r for r, accepted in decisions if accepted]
+    assert sorted(r.decline_count for r in counted) == [1, 2, 3]
+    assert sum(r.rejected_at is not None for r in counted) == 1
+    assert all("一票" in str(r) for r in results if isinstance(r, Exception))
+    async with sessionmaker() as s:
+        voter_ids = (await s.scalars(select(BeggingDecline.actor_id))).all()
+        assert len(voter_ids) == len(set(voter_ids)) == 3
+
+
+async def test_daily_cap_is_atomic_per_user_and_resets_at_beijing_midnight(sessionmaker, clock):
+    requests = await asyncio.gather(*(begging.open_request(GROUP_ID, i, 11, "甲") for i in range(1, 31)),
+                                    return_exceptions=True)
+    opened = [row for row in requests if isinstance(row, BeggingRequest)]
+    refused = [str(error) for error in requests if isinstance(error, points.RuleError)]
+    assert len(opened) == len(refused) == 15 and all("15 次" in message for message in refused)
+    assert all(await asyncio.gather(*(begging.bind_panel(row.id, 100 + row.id) for row in opened)))
+    assert await begging.open_request(GROUP_ID, opened[0].command_id, 11, "甲") is None
+    assert await begging.open_request(GROUP_ID, 41, 12, "乙")
+    clock.now += timedelta(seconds=9, milliseconds=999)
+    with pytest.raises(points.RuleError, match="北京时间零点"):
+        await begging.open_request(GROUP_ID, 42, 11, "甲")
+    clock.now += timedelta(milliseconds=1)
+    assert await begging.open_request(GROUP_ID, 43, 11, "甲")
+
+
+async def test_failed_and_abandoned_sends_release_quota_and_late_panels_obey_cap(sessionmaker, clock):
+    clock.now -= timedelta(hours=1)
+    for command in range(1, 15):
+        row = await begging.open_request(GROUP_ID, command, 11, "甲")
+        assert await begging.bind_panel(row.id, command + 100)
+    failed = await begging.open_request(GROUP_ID, 15, 11, "甲")
+    await begging.release_opening(failed)
+    abandoned = await begging.open_request(GROUP_ID, 16, 11, "甲")
+    with pytest.raises(points.RuleError, match="15 次"):
+        await begging.open_request(GROUP_ID, 17, 11, "甲")
+    clock.now += begging.SEND_RESERVATION
+    final = await begging.open_request(GROUP_ID, 17, 11, "甲")
+    assert await begging.bind_panel(final.id, 117)
+    assert not await begging.bind_panel(abandoned.id, 116)
+    with pytest.raises(points.RuleError, match="15 次"):
+        await click(failed, 33, give=False, panel_id=115, reply_to_id=15)
+    await begging.release_opening(final)  # A late send failure cannot release an already visible panel.
+    with pytest.raises(points.RuleError, match="15 次"):
+        await begging.open_request(GROUP_ID, 18, 11, "甲")
+
+
+def test_all_group_copy_variants_render_names_and_amount(monkeypatch):
+    row = BeggingRequest(requester_id=11, requester_name="小<&禾", units=30)
+    for key in ("gifts", "refusals"):
+        lines = t(f"begging.{key}").splitlines()
+        assert len(set(lines)) == len(lines) >= 8
+        for template in lines:
+            monkeypatch.setattr(begging.secrets, "choice", lambda _, template=template: template)
+            line = begging.random_line(key, row, 22, "路<&人")
+            assert "路&lt;&amp;人" in line and "{" not in line
+            if key == "gifts":
+                assert "小&lt;&amp;禾" in line and "3 积分" in line
+
+
+async def test_existing_panels_and_pending_receipt_survive_sqlite_upgrade(sessionmaker):
+    async with get_engine().begin() as conn:
+        for index in ("ix_begging_requester_opened", "ix_begging_requester_rejected", "ix_begging_decline_voter"):
+            await conn.exec_driver_sql(f"DROP INDEX {index}")
+        for column in ("opened_at", "rejected_at", "decline_count", "receipt_text"):
+            await conn.exec_driver_sql(f"ALTER TABLE begging_requests DROP COLUMN {column}")
+        for column in ("actor_id", "retry_notice"):
+            await conn.exec_driver_sql(f"ALTER TABLE begging_declines DROP COLUMN {column}")
+        await conn.exec_driver_sql(
+            "INSERT INTO begging_requests (id, chat_id, command_id, requester_id, requester_name, panel_id) "
+            "VALUES (1, ?, 1, 11, '甲', 80)", (GROUP_ID,),
+        )
+        await conn.exec_driver_sql("INSERT INTO begging_declines VALUES (1, 'legacy-click')")
+        await conn.exec_driver_sql(
+            "INSERT INTO begging_requests (id, chat_id, command_id, requester_id, requester_name, panel_id, "
+            "donor_id, donor_name, units, receipt_due) VALUES (2, ?, 2, 12, '乙', 81, 23, '旧群友', 30, "
+            "'2020-01-01 00:00:00.000000')", (GROUP_ID,),
+        )
+        await _apply_lightweight_migrations(conn)
+        await _apply_lightweight_migrations(conn)
+    bot = SimpleNamespace(edit_message_text=AsyncMock())
+    await begging.retry_receipts(bot)
+    assert "3 积分" in bot.edit_message_text.await_args.kwargs["text"]
+    async with sessionmaker() as s:
+        row = await s.get(BeggingRequest, 1)
+        assert row.opened_at is None and row.decline_count == 0
+    with pytest.raises(points.RuleError, match="已处理"):
+        await click(row, 31, give=False, callback_id="legacy-click")
+    for uid in (31, 32, 33):
+        row, _ = await click(row, uid, give=False)
+    assert row.decline_count == 3 and row.rejected_at is not None

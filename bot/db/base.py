@@ -67,6 +67,12 @@ _LIGHTWEIGHT_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("giveaway_channel_posts", "unpin_pending", "BOOLEAN NOT NULL DEFAULT 0"),
     ("points_groups", "enabled_at", "DATETIME"),
     ("points_red_packets", "blessing", "VARCHAR(160)"),
+    ("begging_requests", "opened_at", "DATETIME"),
+    ("begging_requests", "rejected_at", "DATETIME"),
+    ("begging_requests", "decline_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("begging_requests", "receipt_text", "TEXT"),
+    ("begging_declines", "actor_id", "BIGINT"),
+    ("begging_declines", "retry_notice", "BOOLEAN NOT NULL DEFAULT 0"),
     ("points_accounts", "partner_id", "INTEGER REFERENCES points_accounts(id)"),
     ("join_gate_restrictions", "expires_at", "DATETIME"),
     ("join_gate_restrictions", "retry_at", "DATETIME"),
@@ -180,6 +186,15 @@ async def _apply_lightweight_migrations(conn) -> None:
     )
     await conn.exec_driver_sql(
         "CREATE INDEX IF NOT EXISTS ix_points_wallets_ranking ON points_wallets (units, user_id)"
+    )
+    await conn.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_begging_requester_opened ON begging_requests (requester_id, opened_at)"
+    )
+    await conn.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_begging_requester_rejected ON begging_requests (requester_id, rejected_at)"
+    )
+    await conn.exec_driver_sql(
+        "CREATE UNIQUE INDEX IF NOT EXISTS ix_begging_decline_voter ON begging_declines (request_id, actor_id)"
     )
     await conn.exec_driver_sql(
         "CREATE UNIQUE INDEX IF NOT EXISTS ix_points_accounts_partner ON points_accounts (partner_id) "

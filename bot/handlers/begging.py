@@ -41,12 +41,15 @@ def build_begging_router() -> Router:
             try:
                 sent = await message.bot(message.reply(
                     f"🙏 {user_mention(user.id, user.full_name)}：求求大佬施舍！\n"
-                    "点击「施舍」会从你的余额中随机赠送 1～4 个整分，以可用余额为限。首笔到账后结束本次乞求。",
+                    "点「施舍」会从你的余额中随机赠送 1～4 个整分，以可用余额为限，首笔到账即收摊。\n"
+                    "3 位不同群友点「不施舍」也会收摊，发起人冷却 45 秒。每人每天最多发起 15 次。",
                     reply_markup=InlineKeyboardMarkup(inline_keyboard=[buttons]),
                 ), request_timeout=5)
             except TelegramRetryAfter:
+                await begging.release_opening(row)
                 return
             except (TelegramAPIError, TimeoutError):
+                await begging.release_opening(row)
                 with suppress(TelegramAPIError, TimeoutError):
                     await message.bot(message.reply("面板发送暂未确认。如果没有看到面板，请稍后重试。"), request_timeout=5)
                 return
@@ -87,20 +90,24 @@ def build_begging_router() -> Router:
         if not applied:
             await query.answer("本次乞求已经结束。")
             return
-        if give:
+        if give or row.rejected_at is not None:
+            answer = f"已赠送 {points.fmt(row.units)} 积分。" if give else "第 3 票，本次乞求已结束。"
             with suppress(TelegramAPIError, TimeoutError):
-                await query.bot.answer_callback_query(query.id, text=f"已赠送 {points.fmt(row.units)} 积分。",
-                                                      request_timeout=4)
+                await query.bot.answer_callback_query(query.id, text=answer, request_timeout=4)
             await begging.publish_receipt(query.bot, row)
-        else:
-            try:
-                await query.bot(panel.reply(
-                    f"{user_mention(actor.id, actor.full_name)}路过发现个乞丐然后一脚踹开，并说哪来的野狗。"
-                ), request_timeout=5)
-            except (TelegramAPIError, TimeoutError):
-                await begging.undo_decline(row.id, query.id)
-                await query.answer("暂时无法发送群消息，请稍后重试。")
-                return
+        if give:
+            return
+        try:
+            line = begging.random_line("refusals", row, actor.id, actor.full_name)
+            await query.bot(panel.reply(
+                f"{line}\n\n不施舍人数：{row.decline_count}/{begging.REFUSAL_LIMIT}"
+            ), request_timeout=5)
+        except (TelegramAPIError, TimeoutError):
+            if row.rejected_at is None:
+                await begging.retry_decline_notice(row.id, actor.id)
+                await query.answer("你的票已计入。群消息暂时发送失败，可点击重试。")
+            return
+        if row.rejected_at is None:
             await query.answer()
 
     return router
