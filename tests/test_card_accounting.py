@@ -89,7 +89,7 @@ async def test_slow_announcement_does_not_hold_next_tables_stakes(sessionmaker):
     await cards.settle_due(restart=True)
     entered, released = asyncio.Event(), asyncio.Event()
 
-    async def slow_send(*args):
+    async def slow_send(*args, message_thread_id=None):
         entered.set()
         await released.wait()
         return SimpleNamespace(message_id=99)

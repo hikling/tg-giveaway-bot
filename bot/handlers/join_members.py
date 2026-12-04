@@ -11,11 +11,9 @@ from aiogram import Bot, F, Router
 from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import JOIN_TRANSITION, ChatMemberUpdatedFilter
-from aiogram.filters.callback_data import CallbackData
 from aiogram.types import (
     CallbackQuery,
     ChatMemberUpdated,
-    InlineKeyboardButton,
     Message,
 )
 
@@ -26,6 +24,7 @@ from bot.services.channels import (
 )
 from bot.services.join_gate import gate_access, get_rule, member_is_blacklisted, member_lock
 from bot.services.join_members import (
+    JoinMemberCb,
     VERIFY_WINDOW,
     attach_join_message,
     clear_restriction,
@@ -34,18 +33,14 @@ from bot.services.join_members import (
     get_restriction,
     remember_join_message,
     restrict_joined_member,
+    send_verify_prompt,
     set_prompt_message,
+    verify_button,
 )
 from bot.services.scheduler import GiveawayScheduler
 from bot.utils.esc import user_mention
-from bot.utils.ids import DatabaseId
 
 log = logging.getLogger(__name__)
-
-
-class JoinMemberCb(CallbackData, prefix="join_member"):
-    user_id: DatabaseId
-    until_timestamp: DatabaseId
 
 
 async def _missing(bot: Bot, user_id: int, channels: list[str]) -> tuple[str, ...]:
@@ -54,13 +49,6 @@ async def _missing(bot: Bot, user_id: int, channels: list[str]) -> tuple[str, ..
             return await missing_channels(bot, user_id, channels)
     except TimeoutError:
         return tuple(channels)
-
-
-def _verify_button(user_id: int, until_timestamp: int) -> InlineKeyboardButton:
-    return InlineKeyboardButton(
-        text="验证频道并恢复发言",
-        callback_data=JoinMemberCb(user_id=user_id, until_timestamp=until_timestamp).pack(),
-    )
 
 
 def build_join_members_router() -> Router:
@@ -118,16 +106,8 @@ def build_join_members_router() -> Router:
                 until = await restrict_joined_member(bot, chat_id, user.id)
                 if until is None:
                     return
-                markup = requirement_buttons(missing, _verify_button(user.id, until))
                 try:
-                    sent = await bot.send_message(
-                        chat_id,
-                        f"🔐 {mention}，请在 60 秒内点击下方按钮加入频道，再点「验证频道并恢复发言」，超时将移出群组。"
-                        f"{unlinked_requirement_notice(missing)}",
-                        reply_markup=markup,
-                        link_preview_options={"is_disabled": True},
-                        request_timeout=4,
-                    )
+                    sent = await send_verify_prompt(bot, chat_id, user.id, user.full_name, until, missing)
                 except (TelegramAPIError, TimeoutError):
                     # A member needs a way to finish verification. Do not
                     # intentionally leave them muted without a usable notice.
@@ -196,7 +176,7 @@ def build_join_members_router() -> Router:
                         if missing:
                             await query.answer("还有频道未通过验证，请加入后重试。", show_alert=True)
                             markup = requirement_buttons(
-                                missing, _verify_button(uid, callback_data.until_timestamp)
+                                missing, verify_button(uid, callback_data.until_timestamp)
                             )
                             with suppress(TelegramAPIError, TimeoutError):
                                 await bot.edit_message_text(

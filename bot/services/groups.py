@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
+from weakref import WeakValueDictionary
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError
 from sqlalchemy import delete, select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from bot.db.base import get_sessionmaker
@@ -27,6 +30,7 @@ from bot.db.repo import ban_user, delete_participations, unban_user
 from bot.services.join_gate import member_lock
 
 log = logging.getLogger(__name__)
+_moderation_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
 _NEG_ID_RE = re.compile(r"-[1-9][0-9]{0,18}")
 
 
@@ -41,12 +45,15 @@ class GroupModerationResult:
 async def record_bot_group(session: AsyncSession, chat_id: int, title: str | None = None) -> None:
     if chat_id >= 0:
         return
-    row = await session.get(BotGroup, chat_id)
     cleaned = (title or "")[:255] or None
-    if row is None:
-        session.add(BotGroup(chat_id=chat_id, title=cleaned))
-    elif cleaned and row.title != cleaned:
-        row.title = cleaned
+    entry = sqlite_insert(BotGroup).values(chat_id=chat_id, title=cleaned)
+    if cleaned is None:
+        await session.execute(entry.on_conflict_do_nothing(index_elements=[BotGroup.chat_id]))
+    else:
+        await session.execute(entry.on_conflict_do_update(
+            index_elements=[BotGroup.chat_id], set_={"title": cleaned},
+            where=BotGroup.title.is_distinct_from(cleaned),
+        ))
 
 
 async def remove_bot_group(session: AsyncSession, chat_id: int) -> None:
@@ -77,31 +84,6 @@ async def known_group_ids(session: AsyncSession, *, include_chat_id: int | None 
     return sorted(ids)
 
 
-async def clear_user_restrictions(
-    session: AsyncSession, user_id: int, group_ids: list[int], *, scheduler=None
-) -> list[tuple[int, int]]:
-    rows = list(
-        await session.scalars(
-            select(JoinGateRestriction).where(JoinGateRestriction.user_id == user_id)
-        )
-    )
-    if rows:
-        await session.execute(
-            delete(JoinGateRestriction).where(JoinGateRestriction.user_id == user_id)
-        )
-    targets: list[tuple[int, int]] = []
-    cancel_gids = set(group_ids)
-    for row in rows:
-        cancel_gids.add(row.chat_id)
-        for msg_id in (row.prompt_message_id, row.join_message_id):
-            if msg_id is not None:
-                targets.append((row.chat_id, msg_id))
-    if scheduler is not None and hasattr(scheduler, "cancel_join_verification"):
-        for gid in cancel_gids:
-            scheduler.cancel_join_verification(gid, user_id)
-    return targets
-
-
 async def _run_group_action(
     group_ids: list[int],
     call: Callable[[int], Awaitable[bool]],
@@ -128,12 +110,31 @@ async def _run_group_action(
 
 
 async def ban_in_groups(
-    bot: Bot, group_ids: list[int], user_id: int, *, primary_chat_id: int | None = None
+    bot: Bot, group_ids: list[int], user_id: int, *, primary_chat_id: int | None = None, scheduler=None,
 ) -> tuple[int, bool]:
     """Kick and permanently ban ``user_id`` across known groups."""
+    async def ban_and_clear(gid: int) -> bool:
+        if not await bot.ban_chat_member(gid, user_id, request_timeout=5):
+            return False
+        # A successful ban supersedes our mute. A failed ban leaves both the
+        # verification prompt and its owner record available for recovery.
+        async with get_sessionmaker().begin() as session:
+            row = await session.get(JoinGateRestriction, (gid, user_id))
+            if row is None:
+                return True
+            message_ids = (row.prompt_message_id, row.join_message_id)
+            await session.delete(row)
+        if scheduler is not None:
+            scheduler.cancel_join_verification(gid, user_id)
+        for mid in message_ids:
+            if mid is not None:
+                with suppress(TelegramAPIError, TimeoutError):
+                    await bot.delete_message(gid, mid, request_timeout=4)
+        return True
+
     return await _run_group_action(
         group_ids,
-        lambda gid: bot.ban_chat_member(gid, user_id, request_timeout=5),
+        ban_and_clear,
         action_label="拉黑",
         user_id=user_id,
         primary_chat_id=primary_chat_id,
@@ -164,33 +165,28 @@ async def ban_user_globally(
     scheduler=None,
 ) -> GroupModerationResult:
     """Blacklist ``user_id``, purge giveaway entries, and permanently ban across known groups."""
-    primary_chat_id = chat_id if chat_id is not None and chat_id < 0 else None
-    async with get_sessionmaker()() as session:
-        if primary_chat_id is not None:
-            await record_bot_group(session, primary_chat_id, chat_title)
-        await ban_user(session, user_id, reason=reason, banned_by=banned_by)
-        removed = await delete_participations(session, user_id)
-        group_ids = await known_group_ids(session, include_chat_id=primary_chat_id)
-        cleanup_targets = await clear_user_restrictions(
-            session, user_id, group_ids, scheduler=scheduler
-        )
-        await session.commit()
-    if removed:
-        from bot.services.publication import schedule_running_post_counts_sync
+    async with _moderation_locks.setdefault(user_id, asyncio.Lock()):
+        primary_chat_id = chat_id if chat_id is not None and chat_id < 0 else None
+        async with get_sessionmaker()() as session:
+            if primary_chat_id is not None:
+                await record_bot_group(session, primary_chat_id, chat_title)
+            await ban_user(session, user_id, reason=reason, banned_by=banned_by)
+            removed = await delete_participations(session, user_id)
+            group_ids = await known_group_ids(session, include_chat_id=primary_chat_id)
+            await session.commit()
+        if removed:
+            from bot.services.publication import schedule_running_post_counts_sync
 
-        await schedule_running_post_counts_sync(bot)
-    for cid, mid in cleanup_targets:
-        with suppress(TelegramAPIError, TimeoutError):
-            await bot.delete_message(cid, mid, request_timeout=4)
-    synced_groups, primary_failed = await ban_in_groups(
-        bot, group_ids, user_id, primary_chat_id=primary_chat_id
-    )
-    return GroupModerationResult(
-        synced_groups=synced_groups,
-        known_groups=len(group_ids),
-        primary_failed=primary_failed,
-        removed_participations=removed,
-    )
+            await schedule_running_post_counts_sync(bot)
+        synced_groups, primary_failed = await ban_in_groups(
+            bot, group_ids, user_id, primary_chat_id=primary_chat_id, scheduler=scheduler,
+        )
+        return GroupModerationResult(
+            synced_groups=synced_groups,
+            known_groups=len(group_ids),
+            primary_failed=primary_failed,
+            removed_participations=removed,
+        )
 
 
 async def unban_user_globally(
@@ -201,21 +197,22 @@ async def unban_user_globally(
     chat_title: str | None = None,
 ) -> GroupModerationResult:
     """Remove ``user_id`` from the giveaway blacklist and Telegram group ban lists."""
-    primary_chat_id = chat_id if chat_id is not None and chat_id < 0 else None
-    async with get_sessionmaker()() as session:
-        if primary_chat_id is not None:
-            await record_bot_group(session, primary_chat_id, chat_title)
-        await unban_user(session, user_id)
-        group_ids = await known_group_ids(session, include_chat_id=primary_chat_id)
-        await session.commit()
-    synced_groups, primary_failed = await unban_in_groups(
-        bot, group_ids, user_id, primary_chat_id=primary_chat_id
-    )
-    return GroupModerationResult(
-        synced_groups=synced_groups,
-        known_groups=len(group_ids),
-        primary_failed=primary_failed,
-    )
+    async with _moderation_locks.setdefault(user_id, asyncio.Lock()):
+        primary_chat_id = chat_id if chat_id is not None and chat_id < 0 else None
+        async with get_sessionmaker()() as session:
+            if primary_chat_id is not None:
+                await record_bot_group(session, primary_chat_id, chat_title)
+            await unban_user(session, user_id)
+            group_ids = await known_group_ids(session, include_chat_id=primary_chat_id)
+            await session.commit()
+        synced_groups, primary_failed = await unban_in_groups(
+            bot, group_ids, user_id, primary_chat_id=primary_chat_id
+        )
+        return GroupModerationResult(
+            synced_groups=synced_groups,
+            known_groups=len(group_ids),
+            primary_failed=primary_failed,
+        )
 
 
 def format_group_sync_note(action: str, result: GroupModerationResult) -> str:

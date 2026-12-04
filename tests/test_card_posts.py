@@ -34,11 +34,12 @@ def photo_bot(uid):
 
 async def test_photo_opener_and_result_announcement_keeps_result_visible(sessionmaker):
     await game_setup(8)
-    tid = await cards.open_table(-1, 1, "牛牛", 2, 1, "<小林>🌷")
+    tid = await cards.open_table(-1, 1, "牛牛", 2, 1, "<小林>🌷", message_thread_id=47)
     bot = photo_bot(100)
     await cards.publish(bot, tid)
     bot.send_photo.assert_awaited_once()
     start = bot.send_photo.await_args
+    assert start.kwargs["message_thread_id"] == 47
     assert start.args[0] == -1 and isinstance(start.args[1], FSInputFile)
     assert start.args[1].path.name == "niuniu.jpg"
     uploaded = b"".join([chunk async for chunk in start.args[1].read(bot)])
@@ -58,6 +59,7 @@ async def test_photo_opener_and_result_announcement_keeps_result_visible(session
     assert bot.edit_message_caption.await_count == 1
     bot.send_message.assert_awaited_once()
     final_chat, final_text = bot.send_message.await_args.args
+    assert bot.send_message.await_args.kwargs["message_thread_id"] == 47
     assert final_chat == -1
     assert "到账 14.4" in final_text and "赢家" in final_text and "<blockquote>" in final_text
     assert telegram_text_length(final_text) <= 4096
@@ -113,7 +115,7 @@ async def test_timeout_settlement_sends_separate_result_and_removes_opener(sessi
         table = await s.get(CardTable, tid)
         assert table.announced and not table.photo_post and table.message_id == 101
         assert "到账 1.8" in table.result and "赢家" in table.result
-        bot.send_message.assert_awaited_once_with(-1, table.result)
+        bot.send_message.assert_awaited_once_with(-1, table.result, message_thread_id=None)
 
 
 @pytest.mark.parametrize("text", ["斗牛 1", "斗牛2", "斗牛 2 分", "斗牛 1积分"])
@@ -131,9 +133,9 @@ def test_only_niuniu_command_is_recognized(text):
 @pytest.mark.parametrize(("text", "stake"), [("斗牛 1", 10), ("斗牛 2", 20), ("斗牛 20", 200), ("斗牛 13", 130)])
 async def test_chinese_game_commands_open_a_group_table(sessionmaker, text, stake):
     await game_setup(1)
-    group = Chat(id=-1, type="group")
+    group = Chat(id=-1, type="supergroup", is_forum=True)
     incoming = Message(
-        chat=group, message_id=7, date=datetime.now(UTC), text=text,
+        chat=group, message_id=7, message_thread_id=3, is_topic_message=True, date=datetime.now(UTC), text=text,
         from_user=User(id=1, is_bot=False, first_name="玩家"),
     )
     async with Bot("777000:fake-token") as bot:
@@ -148,6 +150,7 @@ async def test_chinese_game_commands_open_a_group_table(sessionmaker, text, stak
 
         bot.session.make_request.assert_awaited_once()
         assert isinstance(bot.session.make_request.await_args.args[1], SendPhoto)
+        assert bot.session.make_request.await_args.args[1].message_thread_id == 3
         jobs = dispatcher["scheduler"]._scheduler.get_jobs()
         assert len(jobs) == 1
         assert jobs[0].kwargs == {"chat_id": group.id, "message_id": 7}

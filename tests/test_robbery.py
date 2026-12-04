@@ -7,7 +7,14 @@ from unittest.mock import AsyncMock
 import pytest
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
-from aiogram.methods import DeleteMessage, EditMessageText, GetChatMember, SendMessage
+from aiogram.methods import (
+    DeleteMessage,
+    EditMessageCaption,
+    EditMessageText,
+    GetChatMember,
+    SendMessage,
+    SendPhoto,
+)
 from aiogram.types import Chat, Message, Update, User
 from sqlalchemy import func, select
 
@@ -222,24 +229,25 @@ async def test_edit_retry_reuses_the_receipt_without_rerolling(sessionmaker, mon
 async def test_retry_after_progress_notice_was_deleted_expires_replacement(sessionmaker, monkeypatch):
     await fund()
     rolls(monkeypatch, 64, 2, 99)
-    row = await play(7, receipt_id=70)
-    missing = TelegramBadRequest(EditMessageText(chat_id=GROUP_ID, message_id=70, text="结果"), "message to edit not found")
-    bot = SimpleNamespace(edit_message_text=AsyncMock(side_effect=missing),
-                          send_message=AsyncMock(return_value=SimpleNamespace(message_id=71)))
+    row = await play(7, receipt_id=70, receipt_photo=True, message_thread_id=6)
+    missing = TelegramBadRequest(EditMessageCaption(chat_id=GROUP_ID, message_id=70, caption="结果"), "message to edit not found")
+    bot = SimpleNamespace(id=701, edit_message_caption=AsyncMock(side_effect=missing),
+                          send_photo=AsyncMock(return_value=SimpleNamespace(message_id=71, photo=[])))
     scheduler = SimpleNamespace(delete_group_message=AsyncMock(), expire_group_message=AsyncMock())
     await robbery.retry_receipts(bot, scheduler)
     await robbery.retry_receipts(bot, scheduler)
-    bot.send_message.assert_awaited_once()
+    bot.send_photo.assert_awaited_once()
+    assert bot.send_photo.await_args.kwargs["message_thread_id"] == 6
     scheduler.expire_group_message.assert_awaited_once_with(GROUP_ID, 71, delay=timedelta(seconds=30))
     async with sessionmaker() as s:
         replacement = await s.get(RobberyResult, (GROUP_ID, 7))
-        assert replacement.receipt_due is None and replacement.receipt_id == 71
+        assert replacement.receipt_due is None and replacement.receipt_id == 71 and replacement.receipt_photo
         assert replacement.receipt_text == row.receipt_text
         assert await points.balance(s, ACTOR.id) == 230 and await points.balance(s, TARGET.id) == 170
 
 
 @pytest.mark.parametrize("case", [
-    "valid", "failed", "funds", "target-funds", "day-limit", "actor-cooldown", "target-cooldown",
+    "valid", "failed", "no-media", "funds", "target-funds", "day-limit", "actor-cooldown", "target-cooldown",
     "blacklisted", "self", "target-left", "lookup-error", "bot-target", "no-reply", "actor-left", "private",
 ])
 async def test_dispatcher_settles_only_a_valid_group_reply_and_cleans_command(sessionmaker, monkeypatch, case):
@@ -262,9 +270,9 @@ async def test_dispatcher_settles_only_a_valid_group_reply_and_cleans_command(se
         target = ACTOR
     original = Message(message_id=12, date=now, chat=chat, from_user=target, text="群聊内容")
     request = Message(message_id=13, date=now, chat=chat, from_user=ACTOR, text="抢劫",
-                      reply_to_message=None if case == "no-reply" else original)
+                      reply_to_message=None if case == "no-reply" else original, message_thread_id=6, is_topic_message=True)
     left = {"actor-left": ACTOR.id, "target-left": TARGET.id}.get(case)
-    settled = case in {"valid", "failed"}
+    settled = case in {"valid", "failed", "no-media"}
     silent = case in {"actor-left", "private"}
     sent, edited, deleted = [], [], []
     async with Bot("777000:fake-token") as bot:
@@ -277,10 +285,16 @@ async def test_dispatcher_settles_only_a_valid_group_reply_and_cleans_command(se
                 if case == "lookup-error" and method.user_id == TARGET.id:
                     raise TimeoutError
                 return SimpleNamespace(status="left" if method.user_id == left else "member")
+            if isinstance(method, SendPhoto):
+                assert method.message_thread_id == 6 and method.reply_parameters.message_id == 12
+                if case == "no-media":
+                    raise TelegramBadRequest(method, "CHAT_SEND_PHOTOS_FORBIDDEN")
+                sent.append(method)
+                return Message(message_id=100 + len(sent), date=now, chat=chat, from_user=bot_user, caption=method.caption)
             if isinstance(method, SendMessage):
                 sent.append(method)
                 return Message(message_id=100 + len(sent), date=now, chat=chat, from_user=bot_user, text=method.text)
-            if isinstance(method, EditMessageText):
+            if isinstance(method, (EditMessageCaption, EditMessageText)):
                 edited.append(method)
                 return True
             assert isinstance(method, DeleteMessage)
@@ -293,7 +307,11 @@ async def test_dispatcher_settles_only_a_valid_group_reply_and_cleans_command(se
         finished = datetime.now(UTC)
         if settled:
             assert len(sent) == len(edited) == 1
-            assert edited[0].message_id == 101 and "4 积分" in edited[0].text
+            assert edited[0].message_id == 101
+            if case == "no-media":
+                assert isinstance(edited[0], EditMessageText) and "4 积分" in edited[0].text
+            else:
+                assert isinstance(edited[0], EditMessageCaption) and "4 积分" in edited[0].caption
             assert deleted == [request.message_id]
             await dp.feed_update(bot, Update(update_id=11, message=request))
             assert len(sent) == len(edited) == 1 and set(deleted) == {request.message_id}
@@ -301,7 +319,8 @@ async def test_dispatcher_settles_only_a_valid_group_reply_and_cleans_command(se
             assert not sent and not edited and not deleted
         else:
             assert len(sent) == 1 and set(deleted) == {request.message_id}
-            text = (edited or sent)[-1].text
+            notice = (edited or sent)[-1]
+            text = notice.caption if isinstance(notice, (EditMessageCaption, SendPhoto)) else notice.text
             if case == "day-limit":
                 assert "10 次" in text
             if case in {"funds", "target-funds"}:
@@ -325,7 +344,8 @@ async def test_dispatcher_settles_only_a_valid_group_reply_and_cleans_command(se
         result = await s.get(RobberyResult, (GROUP_ID, request.message_id))
         assert (result is not None) == settled
         if settled:
-            assert result.success == (case == "valid")
+            assert result.success == (case != "failed")
+            assert result.receipt_photo == (case != "no-media")
             assert await points.balance(s, ACTOR.id) == (240 if result.success else 160)
             assert await points.balance(s, TARGET.id) == (160 if result.success else 240)
 

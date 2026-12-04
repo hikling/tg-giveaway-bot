@@ -24,7 +24,7 @@ async def set_admin_menu(bot: Bot, settings: Settings, user_id: int) -> None:
                 web_app=WebAppInfo(url=settings.mini_app_base_url + "/admin/"),
             ),
         )
-    except TelegramAPIError as exc:
+    except (TelegramAPIError, TimeoutError) as exc:
         # An administrator may not have opened a private chat with the bot yet.
         log.warning("管理员 %s 设置小程序菜单失败（%s）", user_id, type(exc).__name__)
 

@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import func, or_, select, update
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,6 +14,7 @@ from bot.db.models import (
     AdminUser,
     Blacklist,
     Giveaway,
+    GiveawayFinalPost,
     GiveawayPost,
     GiveawayStatus,
     Participant,
@@ -230,6 +232,14 @@ async def giveaway_post_locations(
     if legacy_chat and legacy_message:
         locations.setdefault(legacy_chat, legacy_message)
     return list(locations.items())
+
+
+async def queue_final_posts(session: AsyncSession, gw: Giveaway) -> None:
+    locations = await giveaway_post_locations(session, gw.id, gw.chat_id, gw.message_id)
+    if locations:
+        await session.execute(sqlite_insert(GiveawayFinalPost).values([
+            dict(giveaway_id=gw.id, chat_id=chat, message_id=mid) for chat, mid in locations
+        ]).on_conflict_do_nothing())
 
 
 async def list_running_giveaways(session: AsyncSession) -> Sequence[Giveaway]:
@@ -475,7 +485,7 @@ async def mark_winner_notified(
         w.notify_error = (error or "")[:256] or None
 
 
-def _pending_notifications(*, only_unattempted: bool):
+def _pending_notifications(*, only_unattempted: bool, due_only: bool = True):
     stmt = (
         select(WinnerLog)
         .join(Giveaway, Giveaway.id == WinnerLog.giveaway_id)
@@ -495,6 +505,8 @@ def _pending_notifications(*, only_unattempted: bool):
             ),
         )
     )
+    if due_only:
+        stmt = stmt.where(or_(WinnerLog.notify_retry_at.is_(None), WinnerLog.notify_retry_at <= _now()))
     if only_unattempted:
         return stmt.where(
             WinnerLog.notified_at.is_(None), WinnerLog.notify_error.is_(None),
@@ -502,9 +514,12 @@ def _pending_notifications(*, only_unattempted: bool):
     return stmt.where(or_(WinnerLog.notified_at.is_(None), WinnerLog.notified_ok.is_(False)))
 
 
-async def unattempted_notification_giveaways(session: AsyncSession) -> list[int]:
+async def unattempted_notification_giveaways(session: AsyncSession, *, delayed_only: bool = False) -> list[int]:
     stmt = _pending_notifications(only_unattempted=True)
-    return list(await session.scalars(stmt.with_only_columns(WinnerLog.giveaway_id).distinct()))
+    stmt = stmt.with_only_columns(WinnerLog.giveaway_id).distinct()
+    if delayed_only:
+        stmt = stmt.where(WinnerLog.notify_retry_at.is_not(None)).order_by(WinnerLog.notify_retry_at).limit(32)
+    return list(await session.scalars(stmt))
 
 
 async def pending_notifications(
@@ -518,7 +533,7 @@ async def pending_notifications(
 
 
 async def count_pending_notifications(session: AsyncSession, giveaway_id: int) -> int:
-    stmt = _pending_notifications(only_unattempted=False).where(WinnerLog.giveaway_id == giveaway_id)
+    stmt = _pending_notifications(only_unattempted=False, due_only=False).where(WinnerLog.giveaway_id == giveaway_id)
     return await session.scalar(stmt.with_only_columns(func.count(WinnerLog.id)))
 
 
@@ -530,7 +545,7 @@ async def begin_winner_notification(
     eligible = _pending_notifications(only_unattempted=only_unattempted).where(WinnerLog.id == winner_id)
     stmt = update(WinnerLog).where(WinnerLog.id.in_(eligible.with_only_columns(WinnerLog.id)))
     result = await session.execute(stmt.values(
-        notified_at=_now(), notified_ok=False, notify_error="发送结果待确认",
+        notified_at=_now(), notified_ok=False, notify_error="发送结果待确认", notify_retry_at=None,
     ).execution_options(synchronize_session=False))
     return result.rowcount == 1
 
@@ -567,9 +582,8 @@ async def is_admin_db(session: AsyncSession, user_id: int) -> bool:
 
 
 async def add_admin(session: AsyncSession, user_id: int, added_by: int | None = None) -> None:
-    if await session.get(AdminUser, user_id):
-        return
-    session.add(AdminUser(user_id=user_id, added_by=added_by))
+    row = sqlite_insert(AdminUser).values(user_id=user_id, added_by=added_by)
+    await session.execute(row.on_conflict_do_nothing(index_elements=[AdminUser.user_id]))
 
 
 async def remove_admin(session: AsyncSession, user_id: int) -> None:

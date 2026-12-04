@@ -144,7 +144,7 @@ def admin_endpoint(handler):
             response = await handler(request)
         except AdminError as exc:
             response = web.json_response({"error": str(exc)}, status=exc.status)
-        except TelegramAPIError:
+        except (TelegramAPIError, TimeoutError):
             response = web.json_response(
                 {"error": "Telegram 暂时未能完成操作，请检查结果后重试。"}, status=502
             )

@@ -218,6 +218,41 @@ async def test_cancel_removes_signup_buttons_from_all_published_posts(
     assert all(edit.kwargs["reply_markup"] is None for edit in edits)
 
 
+@pytest.mark.parametrize("finish", [False, True])
+async def test_terminal_post_update_retries_only_failed_destination_after_restart(sessionmaker, finish):
+    from aiogram.exceptions import TelegramRetryAfter
+
+    from bot.db.models import GiveawayFinalPost
+    from bot.services.publication import refresh_running_post_counts
+
+    bot = PostingBot()
+    gw = await new_multi_game()
+    await publish_all(bot, gw.id)
+    bot.edit_message_text = AsyncMock(side_effect=[TelegramRetryAfter("editMessageText", "busy", 600), None])
+    if finish:
+        async with sessionmaker.begin() as session:
+            active = await session.get(Giveaway, gw.id)
+            active.end_at = datetime.now(UTC) - timedelta(seconds=1)
+        await finalize_and_publish(gw.id, bot)
+    else:
+        await cancel(gw.id, bot=bot)
+    bot.edit_message_text.assert_awaited()
+    restored = PostingBot()
+    restored.edit_message_text = AsyncMock()
+    assert await refresh_running_post_counts(restored) == 0
+    async with sessionmaker.begin() as session:
+        row = (await session.scalars(select(GiveawayFinalPost))).one()
+        assert row.retry_at > datetime.now(UTC) + timedelta(minutes=9)
+        expected_location = (row.chat_id, row.message_id)
+        row.retry_at = datetime.now(UTC) - timedelta(seconds=1)
+    assert await refresh_running_post_counts(restored) == 1
+    assert await refresh_running_post_counts(restored) == 0
+    call = restored.edit_message_text.await_args
+    assert call.kwargs["reply_markup"] is None
+    assert (call.kwargs["chat_id"], call.kwargs["message_id"]) == expected_location
+    assert restored.edit_message_text.await_count == 1 and not restored.sent
+
+
 async def test_partial_failure_can_retry_without_duplicate_posts(sessionmaker):
     bot = PostingBot()
     gw = await new_multi_game()

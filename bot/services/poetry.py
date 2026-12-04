@@ -228,6 +228,6 @@ async def expire_due_questions(bot: Bot, *, limit: int = 100) -> int:
                 ),
                 reply_markup=markup,
             )
-        except TelegramAPIError:
+        except (TelegramAPIError, TimeoutError):
             log.warning("超时已计错，通知发送失败：抽奖%s 用户%s", gid, uid)
     return expired

@@ -99,7 +99,7 @@ async def seat(s, table, uid, name):
     return True
 
 
-async def open_table(chat, msg, kind, stake, uid, name):
+async def open_table(chat, msg, kind, stake, uid, name, *, message_thread_id: int | None = None):
     if kind not in _PHOTOS:
         raise RuleError("目前仅支持斗牛和黑白。")
     if type(stake) is not int or not 1 <= stake <= 20:
@@ -120,6 +120,7 @@ async def open_table(chat, msg, kind, stake, uid, name):
                 raise RuleError("可用积分不足。")
         table = CardTable(
             chat_id=chat,
+            message_thread_id=message_thread_id,
             command_id=msg,
             host_id=uid,
             host_name=_clean_name(name),
@@ -229,6 +230,7 @@ async def _send_opening(bot, table: CardTable, caption: str, markup: InlineKeybo
                 table.chat_id,
                 cached or FSInputFile(photo_path),
                 caption=caption,
+                message_thread_id=table.message_thread_id,
                 show_caption_above_media=False,
                 reply_markup=markup,
             )
@@ -240,6 +242,7 @@ async def _send_opening(bot, table: CardTable, caption: str, markup: InlineKeybo
                 table.chat_id,
                 FSInputFile(photo_path),
                 caption=caption,
+                message_thread_id=table.message_thread_id,
                 show_caption_above_media=False,
                 reply_markup=markup,
             )
@@ -250,7 +253,9 @@ async def _send_opening(bot, table: CardTable, caption: str, markup: InlineKeybo
             and "not enough rights to send photos" not in error
         ):
             raise
-        return await bot.send_message(table.chat_id, caption, reply_markup=markup), False
+        return await bot.send_message(
+            table.chat_id, caption, reply_markup=markup, message_thread_id=table.message_thread_id,
+        ), False
     if sent.photo:
         _photo_ids[key] = sent.photo[-1].file_id
     return sent, True
@@ -286,7 +291,7 @@ async def publish(bot, tid, scheduler=None):
         )
         if completed_round:
             old_mid = mid
-            sent = await bot.send_message(table.chat_id, body)
+            sent = await bot.send_message(table.chat_id, body, message_thread_id=table.message_thread_id)
             mid = sent.message_id
             photo = False
             async with write() as s:
@@ -337,7 +342,7 @@ async def publish(bot, tid, scheduler=None):
                             await settle(s, fresh, cancel=True)
                     raise
             else:
-                sent, photo = await bot.send_message(table.chat_id, body), False
+                sent, photo = await bot.send_message(table.chat_id, body, message_thread_id=table.message_thread_id), False
             mid = sent.message_id
         async with write() as s:
             fresh = await s.get(CardTable, tid)

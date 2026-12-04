@@ -8,17 +8,23 @@ import time
 import weakref
 from collections import OrderedDict
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRetryAfter
-from sqlalchemy import select
+from sqlalchemy import delete, func, select, update
 
 from bot.db.base import get_sessionmaker
-from bot.db.models import Giveaway, GiveawayPost, GiveawayStatus
-from bot.db.repo import claim_giveaway, count_participants, giveaway_post_locations
+from bot.db.models import Giveaway, GiveawayFinalPost, GiveawayPost, GiveawayStatus
+from bot.db.repo import (
+    claim_giveaway,
+    count_participants,
+    giveaway_post_locations,
+    queue_final_posts,
+)
 from bot.keyboards.participate import participate_keyboard
 from bot.prize_policy import CLAIM_WINDOW_HOURS
+from bot.service_scope import OutsideServiceChat
 from bot.services.channels import linked_requirement
 from bot.services.giveaway_pins import (
     pending_unpin_groups,
@@ -173,6 +179,9 @@ async def publish_all(bot: Bot, gid: int) -> PublicationResult:
                     # 保留旧版单目标字段，兼容旧公告与数据备份。
                     gw.chat_id, gw.message_id = chat_id, sent.message_id
                 commit_key = gw.draw_commit or ""
+                if gw.status != GiveawayStatus.running:
+                    # The host canceled while Telegram was sending this location.
+                    await queue_final_posts(session, gw)
                 await session.commit()
             _remember_recent(
                 _last_displayed_states, (commit_key, gid, chat_id, sent.message_id), (count, GiveawayStatus.running),
@@ -259,6 +268,9 @@ async def _edit_post_count(
     cache_key: tuple[str, int, int, int],
     state: tuple[int, GiveawayStatus],
 ) -> bool:
+    final = state[1] != GiveawayStatus.running
+    retry = None
+    edited = False
     for attempt in range(2):
         try:
             await bot.edit_message_text(
@@ -269,22 +281,42 @@ async def _edit_post_count(
                 link_preview_options={"is_disabled": True},
             )
             _remember_recent(_last_displayed_states, cache_key, state)
-            return True
+            edited = True
+            break
         except TelegramRetryAfter as exc:
+            if final:
+                retry = max(1, exc.retry_after)
+                break
             if attempt == 0:
                 await asyncio.sleep(exc.retry_after)
                 continue
             log.warning("刷新抽奖%s人数失败（TelegramRetryAfter）", gid)
+        except OutsideServiceChat:
+            break
         except TelegramBadRequest as exc:
             if "message is not modified" in str(exc).lower():
                 _remember_recent(_last_displayed_states, cache_key, state)
             else:
                 log.warning("刷新抽奖%s人数失败：%s", gid, exc)
-            return False
+                reason = str(exc).lower()
+                if "message to edit not found" not in reason and "message can't be edited" not in reason:
+                    retry = 300
+            break
         except (TelegramAPIError, TimeoutError) as exc:
             log.warning("刷新抽奖%s人数失败（%s）", gid, type(exc).__name__)
-            return False
-    return False
+            retry = 300
+            break
+    if final:
+        key = (GiveawayFinalPost.giveaway_id == gid, GiveawayFinalPost.chat_id == chat_id,
+               GiveawayFinalPost.message_id == message_id)
+        async with get_sessionmaker().begin() as session:
+            if retry is None:
+                await session.execute(delete(GiveawayFinalPost).where(*key))
+            else:
+                await session.execute(update(GiveawayFinalPost).where(*key).values(
+                    retry_at=datetime.now(UTC) + timedelta(seconds=retry),
+                ))
+    return edited
 
 
 async def refresh_canceled_posts(bot: Bot, gid: int) -> None:
@@ -314,16 +346,19 @@ async def _refresh_posts(bot: Bot, gid: int, status: GiveawayStatus) -> int:
             return 0
         count = await count_participants(session, gid, exclude_blacklisted=True)
         text = render_running_post(gw, count)
-        legacy_chat, legacy_msg = gw.chat_id, gw.message_id
         commit_key = gw.draw_commit or ""
+        state = (count, status)
+        if status == GiveawayStatus.running:
+            locations = await giveaway_post_locations(session, gid, gw.chat_id, gw.message_id)
+            targets = [
+                (chat_id, message_id) for chat_id, message_id in locations
+                if _last_displayed_states.get((commit_key, gid, chat_id, message_id)) != state
+            ]
+        else:
+            targets = (await session.execute(select(GiveawayFinalPost.chat_id, GiveawayFinalPost.message_id).where(
+                GiveawayFinalPost.giveaway_id == gid, GiveawayFinalPost.retry_at <= datetime.now(UTC),
+            ))).all()
 
-    state = (count, status)
-    locations = await post_locations(gid, legacy_chat, legacy_msg)
-    targets = [
-        (chat_id, message_id)
-        for chat_id, message_id in locations
-        if _last_displayed_states.get((commit_key, gid, chat_id, message_id)) != state
-    ]
     if not targets:
         return 0
 
@@ -348,10 +383,16 @@ async def _refresh_posts(bot: Bot, gid: int, status: GiveawayStatus) -> int:
 
 
 async def refresh_running_post_counts(bot: Bot) -> int:
-    """定时刷新进行中抽奖帖的已报名人数，避免帖子长期停留在 0 人。"""
+    """更新报名人数并恢复开奖或取消时未能关闭的原帖。"""
     if not hasattr(bot, "edit_message_text"):
         return 0
+    async with get_sessionmaker()() as session:
+        terminal = (await session.execute(select(Giveaway.id, Giveaway.status).join(GiveawayFinalPost)
+            .where(GiveawayFinalPost.retry_at <= datetime.now(UTC)).group_by(Giveaway.id)
+            .order_by(func.min(GiveawayFinalPost.retry_at)).limit(_SCAN_PAGE_SIZE))).all()
     updated = 0
+    for gid, status in terminal:
+        updated += await refresh_giveaway_post_count(bot, gid, status=status)
     after_id = 0
     while True:
         async with get_sessionmaker()() as session:

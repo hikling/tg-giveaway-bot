@@ -77,6 +77,26 @@ async def test_targeted_points7d_grants_only_requested_user_once(sessionmaker, s
         ]
 
 
+async def test_points7d_overflow_rolls_back_batch_and_allows_retry(sessionmaker, send_points7d):
+    now = datetime.now(UTC)
+    maximum = 2**63 - 1
+    async with points.write() as session:
+        session.add(PointsGroup(chat_id=GROUP_A, enabled_at=now - timedelta(days=1)))
+        session.add_all([GroupSpeech(chat_id=GROUP_A, user_id=uid, last_spoke_at=now) for uid in (101, 102)])
+        await points.change(session, 101, maximum, "opening:101", "测试")
+    assert "上限" in await send_points7d("/points7d", 8)
+    async with points.write() as session:
+        assert await points.balance(session, 101) == maximum
+        assert await points.balance(session, 102) == 0
+        assert await session.scalar(select(PointsEntry.key).where(PointsEntry.reason == "7天活跃奖励")) is None
+        await points.change(session, 101, -10, "spent", "测试")
+    assert "2 位成员" in await send_points7d("/points7d", 8)
+    assert "已处理" in await send_points7d("/points7d", 8)
+    async with points.write() as session:
+        assert await points.balance(session, 101) == maximum
+        assert await points.balance(session, 102) == 10
+
+
 async def test_points7d_counts_only_the_service_group(sessionmaker, send_points7d):
     now = datetime.now(UTC)
     async with points.write() as session:

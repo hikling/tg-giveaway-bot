@@ -20,6 +20,7 @@ from bot.db.models import (
     GiveawayPost,
     GiveawayStatus,
     HiddenLocation,
+    Participant,
     PrizeClaim,
     User,
     WinnerLog,
@@ -27,7 +28,6 @@ from bot.db.models import (
 from bot.db.prize_repo import stock_by_tier
 from bot.db.repo import (
     add_admin,
-    count_participants,
     count_pending_notifications,
     get_giveaway,
     is_admin_db,
@@ -135,9 +135,16 @@ async def giveaway_index(request: web.Request) -> web.Response:
     counts = {item.value: 0 for item in GiveawayStatus}
     async with get_sessionmaker()() as session:
         rows = (await session.scalars(stmt)).all()
-        items = [
-            _summary(gw, await count_participants(session, gw.id), tz) for gw in rows[:_PAGE_SIZE]
-        ]
+        visible = rows[:_PAGE_SIZE]
+        participant_counts = {}
+        if visible:
+            count_query = (
+                select(Participant.giveaway_id, func.count(Participant.id))
+                .where(Participant.giveaway_id.in_([gw.id for gw in visible]), Participant.verified.is_(True))
+                .group_by(Participant.giveaway_id)
+            )
+            participant_counts = dict((await session.execute(count_query)).all())
+        items = [_summary(gw, participant_counts.get(gw.id, 0), tz) for gw in visible]
         status_rows = (
             await session.execute(select(Giveaway.status, func.count(Giveaway.id)).group_by(Giveaway.status))
         ).all()
@@ -495,6 +502,6 @@ async def access_action(request: web.Request) -> web.Response:
         elif payload.action == "remove-admin":
             try:
                 await bot.set_chat_menu_button(chat_id=uid, menu_button=MenuButtonDefault())
-            except TelegramAPIError as exc:
+            except (TelegramAPIError, TimeoutError) as exc:
                 log.warning("管理员 %s 恢复默认菜单失败（%s）", uid, type(exc).__name__)
     return web.json_response({"message": message})

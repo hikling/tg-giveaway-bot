@@ -47,6 +47,7 @@ _LIGHTWEIGHT_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("winner_logs", "replaced_at", "DATETIME"),
     ("winner_logs", "notified_ok", "BOOLEAN"),
     ("winner_logs", "notify_error", "VARCHAR(256)"),
+    ("winner_logs", "notify_retry_at", "DATETIME"),
     ("participants", "verified_at", "DATETIME"),
     ("participants", "turnstile_nonce", "VARCHAR(64)"),
     ("participants", "turnstile_expires_at", "DATETIME"),
@@ -63,17 +64,22 @@ _LIGHTWEIGHT_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("card_tables", "photo_post", "BOOLEAN NOT NULL DEFAULT 0"),
     ("card_tables", "host_id", "BIGINT"),
     ("card_tables", "host_name", "VARCHAR(40)"),
+    ("card_tables", "message_thread_id", "BIGINT"),
     ("giveaway_posts", "pin_pending", "BOOLEAN NOT NULL DEFAULT 0"),
     ("giveaway_channel_posts", "unpin_pending", "BOOLEAN NOT NULL DEFAULT 0"),
     ("points_groups", "enabled_at", "DATETIME"),
     ("points_red_packets", "blessing", "VARCHAR(160)"),
     ("points_red_packets", "passphrase", "VARCHAR(64)"),
     ("points_red_packets", "balance_based_mines", "BOOLEAN NOT NULL DEFAULT 0"),
+    ("points_red_packets", "photo_panel", "BOOLEAN NOT NULL DEFAULT 0"),
+    ("points_robberies", "receipt_photo", "BOOLEAN NOT NULL DEFAULT 0"),
+    ("points_robberies", "message_thread_id", "BIGINT"),
     ("points_accounts", "partner_id", "INTEGER REFERENCES points_accounts(id)"),
     ("join_gate_restrictions", "expires_at", "DATETIME"),
     ("join_gate_restrictions", "retry_at", "DATETIME"),
     ("join_gate_restrictions", "prompt_message_id", "BIGINT"),
     ("join_gate_restrictions", "join_message_id", "BIGINT"),
+    ("pending_group_deletions", "permission_retry", "BOOLEAN NOT NULL DEFAULT 0"),
 )
 
 
@@ -203,6 +209,10 @@ async def _apply_lightweight_migrations(conn) -> None:
     await conn.exec_driver_sql(
         "CREATE INDEX IF NOT EXISTS ix_winner_logs_unattempted ON winner_logs (giveaway_id, id) "
         "WHERE notified_at IS NULL AND replaced_at IS NULL"
+    )
+    await conn.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_winner_logs_delayed ON winner_logs (notify_retry_at) "
+        "WHERE notify_retry_at IS NOT NULL"
     )
     await conn.exec_driver_sql(
         "CREATE INDEX IF NOT EXISTS ix_card_tables_pending_notice ON card_tables (announced, active, id) "

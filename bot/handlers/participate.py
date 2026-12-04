@@ -103,7 +103,7 @@ async def _eligible(cq: CallbackQuery, gid: int) -> bool:
                         uid, t("join.not_member", channels=linked_requirements(missing))
                     )
                     summary = "请先加入必加频道和群组，完整清单已发送到私聊。"
-                except TelegramAPIError:
+                except (TelegramAPIError, TimeoutError):
                     summary = "请先私聊机器人发送 /start，再点击参加查看完整的必加频道和群组清单。"
                 await cq.answer(summary, show_alert=True)
             return False
@@ -152,7 +152,7 @@ async def _send_question(cq: CallbackQuery, challenge: Challenge) -> bool:
     text, keyboard = question_message(challenge)
     try:
         await cq.bot.send_message(cq.from_user.id, text, reply_markup=keyboard)
-    except TelegramAPIError as exc:
+    except (TelegramAPIError, TimeoutError) as exc:
         if isinstance(exc, (TelegramForbiddenError, TelegramBadRequest, TelegramRetryAfter)):
             await record_delivery(challenge, cq.from_user.id, delivered=False)
         log.warning("无法向用户 %s 发送答题私信", cq.from_user.id)
@@ -189,7 +189,7 @@ async def _report_answer(cq: CallbackQuery, result: str, challenge: Challenge | 
     if result != "stale" and getattr(cq, "message", None) and cq.message.chat.id == cq.from_user.id:
         try:
             await cq.message.edit_text(t(messages[result]))
-        except TelegramAPIError:
+        except (TelegramAPIError, TimeoutError):
             log.debug("旧答题消息更新失败", exc_info=True)
 
 

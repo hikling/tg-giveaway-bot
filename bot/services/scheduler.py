@@ -28,6 +28,7 @@ log = logging.getLogger("bot.services.scheduler")
 _GROUP_MESSAGE_LIFETIME = timedelta(seconds=15)
 _DELETE_BATCH_SIZE = 100  # Telegram deleteMessages limit
 _DELETE_RETRY_WINDOW = timedelta(hours=48) - _GROUP_MESSAGE_LIFETIME
+_PERMISSION_RETRY_DELAY = timedelta(minutes=5)
 _RESTORE_RETRY_SECONDS = 30
 _message_locks: WeakValueDictionary[tuple[int, int], asyncio.Lock] = WeakValueDictionary()
 
@@ -35,6 +36,26 @@ _message_locks: WeakValueDictionary[tuple[int, int], asyncio.Lock] = WeakValueDi
 def group_message_lock(chat_id: int, message_id: int) -> asyncio.Lock:
     """Serialize editing a temporary message with its deadline expiring."""
     return _message_locks.setdefault((chat_id, message_id), asyncio.Lock())
+
+
+def _may_regain_delete_permission(exc: TelegramAPIError) -> bool:
+    reason = exc.message.lower()
+    return any(marker in reason for marker in (
+        "not enough rights", "chat_admin_required", "administrator rights",
+        "message can't be deleted", "message cannot be deleted",
+    ))
+
+
+async def _deletion_watermark(session) -> datetime | None:
+    queue = PendingGroupDeletion
+    backoff = await session.scalar(select(func.max(queue.retry_at)).where(queue.permission_retry.is_(False)))
+    if backoff is not None:
+        return backoff
+    # Permission failures apply to individual messages. Keep the worker awake
+    # without stopping Telegram from deleting other users' or the bot's messages.
+    if await session.scalar(select(queue.message_id).limit(1)) is not None:
+        return datetime.now(UTC)
+    return None
 
 
 def _as_utc(value: datetime, giveaway_id: int) -> datetime:
@@ -111,6 +132,7 @@ class GiveawayScheduler:
         from bot.services.points import expire_reservations
         from bot.services.red_packets import sweep
         from bot.services.robbery import retry_receipts as retry_robbery_receipts
+        from bot.services.tip_receipts import retry_due as retry_tip_receipts
         self._scheduler.add_job(
             retry_announcements, "interval", seconds=15, kwargs={"bot": self._bot},
             max_instances=1, coalesce=True, id="giveaway-announcements",
@@ -128,6 +150,8 @@ class GiveawayScheduler:
                                 max_instances=1, coalesce=True, id="red-packet-expiry")
         self._scheduler.add_job(retry_robbery_receipts, "interval", seconds=15, kwargs={"bot": self._bot, "scheduler": self},
                                 max_instances=1, coalesce=True, id="robbery-receipts")
+        self._scheduler.add_job(retry_tip_receipts, "interval", seconds=15, kwargs={"bot": self._bot, "scheduler": self},
+                                max_instances=1, coalesce=True, id="tip-receipts")
         self._scheduler.add_job(
             sweep_unverified_members,
             "interval",
@@ -157,7 +181,7 @@ class GiveawayScheduler:
         # rounds keep their deadline. Telegram retries below never restart a table.
         await settle_due(restart=True)
         async with get_sessionmaker()() as session:
-            self._delete_after = await session.scalar(select(func.max(PendingGroupDeletion.retry_at)))
+            self._delete_after = await _deletion_watermark(session)
             expiries = list(await session.scalars(select(ScheduledGroupDeletion)))
             running = await list_running_giveaways(session)
             unfinished_notices = set(await unattempted_notification_giveaways(session))
@@ -297,7 +321,9 @@ class GiveawayScheduler:
             kwargs={"chat_id": chat_id, "message_id": message_id},
         )
 
-    async def expire_group_message(self, chat_id: int, message_id: int, *, delay: timedelta) -> None:
+    async def expire_group_message(
+        self, chat_id: int, message_id: int, *, delay: timedelta = _GROUP_MESSAGE_LIFETIME,
+    ) -> None:
         delete_at = datetime.now(UTC) + delay
         table = ScheduledGroupDeletion
         entry = sqlite_insert(table).values(chat_id=chat_id, message_id=message_id, delete_at=delete_at)
@@ -355,6 +381,7 @@ class GiveawayScheduler:
                 del self._due_deletions[chat_id]
         now = datetime.now(UTC)
         until = self._delete_after
+        permission_retry = False
         if until is None or until <= now:
             try:
                 async with asyncio.timeout(5):
@@ -365,29 +392,35 @@ class GiveawayScheduler:
                 return
             except TelegramRetryAfter as exc:
                 until = self._defer_deletions(exc.retry_after)
-            except (TelegramBadRequest, TelegramNotFound):
+            except (TelegramBadRequest, TelegramNotFound, TelegramForbiddenError) as exc:
                 if len(ids) == 1:
+                    if not _may_regain_delete_permission(exc):
+                        return
+                    permission_retry = True
+                    until = now + _PERMISSION_RETRY_DELAY
+                elif isinstance(exc, TelegramForbiddenError) and not _may_regain_delete_permission(exc):
                     return
-                # Let the existing retry worker isolate an undeletable message.
-                until = now
-            except TelegramForbiddenError:
-                return
+                else:
+                    # Check separately: the bot may still delete its own replies.
+                    until = now
             except (TelegramAPIError, TimeoutError):
                 until = self._defer_deletions(30)
 
         row = sqlite_insert(PendingGroupDeletion).values([
-            dict(chat_id=chat_id, message_id=mid, retry_at=until, expires_at=now + _DELETE_RETRY_WINDOW)
+            dict(chat_id=chat_id, message_id=mid, retry_at=until, expires_at=now + _DELETE_RETRY_WINDOW,
+                 permission_retry=permission_retry)
             for mid in dict.fromkeys(ids)
         ])
         async with get_sessionmaker().begin() as session:
             await session.execute(row.on_conflict_do_update(
                 index_elements=[PendingGroupDeletion.chat_id, PendingGroupDeletion.message_id],
-                set_={"retry_at": row.excluded.retry_at},
+                set_={"retry_at": row.excluded.retry_at, "permission_retry": row.excluded.permission_retry},
                 where=PendingGroupDeletion.retry_at < row.excluded.retry_at,
             ))
         # Publish the wakeup *after* commit so an idle scan cannot miss a new row.
         self._delete_generation += 1
-        self._delete_after = max(self._delete_after or until, until)
+        wake_at = now if permission_retry else until
+        self._delete_after = max(self._delete_after or wake_at, wake_at)
 
     async def retry_group_deletions(self) -> None:
         if self._delete_after is None:
@@ -406,7 +439,7 @@ class GiveawayScheduler:
                 .order_by(queue.retry_at, queue.message_id).limit(_DELETE_BATCH_SIZE)
             )).all()
             if not due:
-                latest = await session.scalar(select(func.max(queue.retry_at)))
+                latest = await _deletion_watermark(session)
                 if self._delete_generation == generation:
                     self._delete_after = latest
                 return
@@ -430,20 +463,27 @@ class GiveawayScheduler:
         try:
             async with asyncio.timeout(5):
                 await self._bot.delete_messages(chat_id=chat_id, message_ids=ids)
-        except (TelegramBadRequest, TelegramNotFound):
-            if len(ids) > 1:
+        except (TelegramBadRequest, TelegramNotFound, TelegramForbiddenError) as exc:
+            recoverable = _may_regain_delete_permission(exc)
+            if len(ids) == 1 and recoverable:
+                async with get_sessionmaker().begin() as session:
+                    await session.execute(update(queue).where(batch).values(
+                        retry_at=datetime.now(UTC) + _PERMISSION_RETRY_DELAY, permission_retry=True,
+                    ))
+                return
+            if len(ids) > 1 and (recoverable or not isinstance(exc, TelegramForbiddenError)):
                 # One undeletable message must not discard its batchmates.
                 for mid in ids:
                     if self._delete_after and self._delete_after > datetime.now(UTC):
                         break
                     await self._retry_delete_batch(chat_id, [mid])
                 return
-        except TelegramForbiddenError:
-            log.debug("没有权限删除群 %s 的消息", chat_id)
         except (TelegramAPIError, TimeoutError) as exc:
             until = self._defer_deletions(exc.retry_after if isinstance(exc, TelegramRetryAfter) else 30)
             async with get_sessionmaker().begin() as session:
-                await session.execute(update(queue).where(batch, queue.retry_at < until).values(retry_at=until))
+                await session.execute(update(queue).where(batch, queue.retry_at < until).values(
+                    retry_at=until, permission_retry=False,
+                ))
             return
         async with get_sessionmaker().begin() as session:
             await session.execute(delete(queue).where(batch))

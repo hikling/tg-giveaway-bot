@@ -5,8 +5,15 @@ from unittest.mock import AsyncMock
 
 import pytest
 from aiogram import Bot
-from aiogram.exceptions import TelegramForbiddenError
-from aiogram.methods import DeleteMessage, DeleteMessages, EditMessageText, SendMessage
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.methods import (
+    DeleteMessage,
+    DeleteMessages,
+    EditMessageCaption,
+    EditMessageText,
+    SendMessage,
+    SendPhoto,
+)
 from aiogram.types import Chat, Message, Update, User
 from sqlalchemy import func, select
 
@@ -17,6 +24,7 @@ from bot.main import build_dispatcher
 from bot.service_scope import GROUP_ID
 from bot.services import points, red_packets
 from bot.services.scheduler import GiveawayScheduler
+from bot.utils.esc import telegram_text_length
 
 PHRASE = "今晚  吃 <火锅>"
 HOST = 123
@@ -178,7 +186,26 @@ def test_expired_unclaimed_passphrase_shows_refund_without_empty_ranking():
     assert keyboard is None and "已过期，剩余 1 积分已退回。" in text
 
 
-async def test_exact_phrase_routing_membership_panel_and_post_completion_chat(sessionmaker, monkeypatch):
+@pytest.mark.parametrize("closed", [None, "full", "expired"])
+def test_photo_caption_fits_every_claim_with_long_names(closed):
+    count = 30 if closed == "full" else 29
+    amounts = [0] * 3 + [3700] * 27
+    packet = PointsRedPacket(
+        sender_id=HOST, sender_name="🧧" * 64, passphrase="🎁" * 64, amounts=amounts, closed=closed,
+        balance_based_mines=True,
+        claims=[{"slot": i, "name": f"{i:02}<&" + "🎉" * 44, "user_id": i + 1,
+                 "units": amount or -(2**61)} for i, amount in enumerate(amounts[:count])],
+    )
+    text, markup = red_packets.render(packet, photo=True)
+    assert markup is None and telegram_text_length(text) <= 1024
+    assert packet.passphrase in text and text.count("💥 踩雷") == 3
+    for i in range(count):
+        assert f'tg://user?id={i + 1}">' in text and f"{i:02}" in text
+    assert len([s for s in text.splitlines() if "　" in s]) == count
+
+
+@pytest.mark.parametrize("text_only", [False, True])
+async def test_exact_phrase_routing_membership_panel_and_post_completion_chat(sessionmaker, monkeypatch, text_only):
     await fund_host(4)
     await fund_players([51, 53, 54])
     monkeypatch.setattr(red_packets.secrets, "randbelow", lambda limit: limit - 1)
@@ -193,7 +220,9 @@ async def test_exact_phrase_routing_membership_panel_and_post_completion_chat(se
 
         async def telegram(_bot, method, timeout=None):
             seen.append(method)
-            if isinstance(method, SendMessage):
+            if isinstance(method, SendPhoto) and text_only:
+                raise TelegramBadRequest(method, "CHAT_SEND_PHOTOS_FORBIDDEN")
+            if isinstance(method, (SendPhoto, SendMessage)):
                 visible.set()
                 await release.wait()
                 return Message(chat=chat, date=datetime.now(UTC), message_id=10)
@@ -232,17 +261,19 @@ async def test_exact_phrase_routing_membership_panel_and_post_completion_chat(se
         bot.get_chat_member.reset_mock()
         await send(55, 20, PHRASE)
         bot.get_chat_member.assert_not_awaited()
-        sends = [m for m in seen if isinstance(m, SendMessage)]
+        sends = [m for m in seen if isinstance(m, SendMessage if text_only else SendPhoto)]
         assert len(sends) == 1 and sends[0].reply_markup is None and sends[0].message_thread_id == 4
-        edits = [m for m in seen if isinstance(m, EditMessageText)]
+        edits = [m for m in seen if isinstance(m, EditMessageText if text_only else EditMessageCaption)]
         assert [m.message_id for m in edits] == [10, 10]
-        for method in [*sends, *edits]:
-            assert "<blockquote><b>今晚  吃 &lt;火锅&gt;</b></blockquote>" in method.text
-            assert method.text.count("<blockquote>") == method.text.count("</blockquote>") == 1
-            assert "1 份奖励 · 1 个雷包" in method.text and method.reply_markup is None
-        assert "余额至少 0.1 分" in sends[0].text and "25%" in sends[0].text
-        assert "已领 1/2" in edits[0].text and "&lt;甲&gt;　+0.4 分" in edits[0].text
-        assert "&lt;甲&gt;　💥 踩雷 扣 0 分" in edits[1].text and "已领完" in edits[1].text
+        panels = [m.text if text_only else m.caption for m in [*sends, *edits]]
+        for text in panels:
+            assert "<blockquote><b>今晚  吃 &lt;火锅&gt;</b></blockquote>" in text
+            assert text.count("<blockquote>") == text.count("</blockquote>") == 1
+            assert "1 份奖励 · 1 个雷包" in text
+        assert all(m.reply_markup is None for m in edits)
+        assert "余额至少 0.1 分" in panels[0] and "25%" in panels[0]
+        assert "已领 1/2" in panels[1] and "&lt;甲&gt;　+0.4 分" in panels[1]
+        assert "&lt;甲&gt;　💥 踩雷 扣 0 分" in panels[2] and "已领完" in panels[2]
         deleted = {m.message_id for m in seen if isinstance(m, DeleteMessage)}
         for method in seen:
             if isinstance(method, DeleteMessages):
@@ -359,12 +390,13 @@ async def test_upgrade_preserves_live_button_packet(sessionmaker):
     await red_packets.bind_message(ordinary.id, 9)
     async with base.get_engine().begin() as conn:
         await conn.exec_driver_sql("ALTER TABLE points_red_packets DROP COLUMN passphrase")
+        await conn.exec_driver_sql("ALTER TABLE points_red_packets DROP COLUMN photo_panel")
         await base._apply_lightweight_migrations(conn)
         await base._apply_lightweight_migrations(conn)
     await red_packets.restore_passphrases()
     async with sessionmaker() as s:
         row = await s.get(PointsRedPacket, ordinary.id)
-        assert row.passphrase is None and row.amounts == ordinary.amounts
+        assert row.passphrase is None and row.amounts == ordinary.amounts and not row.photo_panel
         assert red_packets.render(row)[1] is not None
 
 

@@ -14,6 +14,7 @@ from aiogram.types import CallbackQuery, Message
 from bot.handlers.common import answer_notice
 from bot.service_scope import member_access
 from bot.services import points, red_packets
+from bot.services.game_media import send_game_post
 from bot.services.red_packets import RedPacketButton
 from bot.services.scheduler import GiveawayScheduler
 
@@ -61,13 +62,14 @@ def build_red_packet_router() -> Router:
             return
         if packet is None:
             return
-        text, markup = red_packets.render(packet)
+        text, markup = red_packets.render(packet, photo=True)
         publication = None
         if phrase is not None:
             publication = publishing[message.chat.id, phrase] = asyncio.Event()
         try:
-            sent = await message.bot.send_message(
-                chat_id=message.chat.id, text=text, reply_markup=markup,
+            kind = "passphrase" if phrase is not None else "red_packet"
+            sent, photo = await send_game_post(
+                message.bot, message.chat.id, kind, text, reply_markup=markup,
                 message_thread_id=message.message_thread_id if message.is_topic_message else None,
                 request_timeout=5,
             )
@@ -77,7 +79,7 @@ def build_red_packet_router() -> Router:
                 await answer_notice(message, "红包发送失败，积分已退回。", scheduler)
             return
         else:
-            await red_packets.bind_message(packet.id, sent.message_id)
+            await red_packets.bind_message(packet.id, sent.message_id, photo=photo)
         finally:
             if publication is not None:
                 publication.set()

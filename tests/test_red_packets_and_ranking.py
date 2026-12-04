@@ -8,10 +8,12 @@ from aiogram import Bot, Dispatcher
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.methods import (
     AnswerCallbackQuery,
+    EditMessageCaption,
     EditMessageText,
     GetChatAdministrators,
     GetChatMember,
     SendMessage,
+    SendPhoto,
 )
 from aiogram.types import CallbackQuery, Chat, Message, Update, User
 
@@ -209,7 +211,7 @@ async def test_full_packet_ranks_signed_payouts_and_retries_throttled_edit(sessi
 
 
 @pytest.mark.parametrize("send_fails", [False, True])
-async def test_group_text_posts_nine_buttons_and_admin_stop_returns_remaining(sessionmaker, send_fails, monkeypatch):
+async def test_group_photo_posts_nine_buttons_and_admin_stop_returns_remaining(sessionmaker, send_fails, monkeypatch):
     await fund_host()
     mine_player = User(id=13, is_bot=False, first_name="踩雷人")
     await fund_players([GUEST.id, mine_player.id], 6)
@@ -226,7 +228,7 @@ async def test_group_text_posts_nine_buttons_and_admin_stop_returns_remaining(se
 
         async def telegram(_bot, method, timeout=None):
             nonlocal attempts
-            if isinstance(method, SendMessage):
+            if isinstance(method, (SendPhoto, SendMessage)):
                 attempts += 1
                 if send_fails and attempts == 1:
                     raise TelegramForbiddenError(method, "Forbidden")
@@ -241,15 +243,15 @@ async def test_group_text_posts_nine_buttons_and_admin_stop_returns_remaining(se
             text="红包 20" if send_fails else "红包 20积分 春日 <平安> & 好运🌸",
         )))
         opened = calls.await_args_list[0].args[1]
-        assert isinstance(opened, SendMessage)
+        assert isinstance(opened, SendPhoto)
         keyboard = opened.reply_markup.inline_keyboard
         assert [len(row) for row in keyboard] == [3, 3, 3, 1]
         assert [b.text for row in keyboard[:3] for b in row] == [f"🧧 {i}" for i in range(1, 10)]
-        assert "1 个雷包" in opened.text and "最高扣 6 分" in opened.text
+        assert "1 个雷包" in opened.caption and "最高扣 6 分" in opened.caption
         if send_fails:
             assert "积分已退回" in calls.await_args.args[1].text
         else:
-            assert "送来祝福红包" in opened.text and "春日 &lt;平安&gt; &amp; 好运🌸" in opened.text
+            assert "送来祝福红包" in opened.caption and "春日 &lt;平安&gt; &amp; 好运🌸" in opened.caption
             posted = posted.model_copy(update={"reply_markup": opened.reply_markup})
 
             async def click(button, update_id, actor=GUEST):
@@ -265,23 +267,23 @@ async def test_group_text_posts_nine_buttons_and_admin_stop_returns_remaining(se
             assert isinstance(calls.await_args.args[1], AnswerCallbackQuery)
             await red_packets.sweep(bot)
             edited = calls.await_args.args[1]
-            assert isinstance(edited, EditMessageText) and "余位：8/9" in edited.text
-            assert "春日 &lt;平安&gt; &amp; 好运🌸" in edited.text
+            assert isinstance(edited, EditMessageCaption) and "余位：8/9" in edited.caption
+            assert "春日 &lt;平安&gt; &amp; 好运🌸" in edited.caption
             assert edited.reply_markup.inline_keyboard[0][0].text.startswith("✅")
             await click(keyboard[2][2], 4, mine_player)
             mine_alert = calls.await_args.args[1]
             assert isinstance(mine_alert, AnswerCallbackQuery) and "系统已回收 0.6 积分" in mine_alert.text
             await red_packets.sweep(bot)
             mine_edit = calls.await_args.args[1]
-            assert "踩雷人 -0.6 分" in mine_edit.text
+            assert "踩雷人 -0.6 分" in mine_edit.caption
             assert mine_edit.reply_markup.inline_keyboard[2][2].text == "💥 9"
             role = "administrator"
             await click(keyboard[3][0], 5)
             await red_packets.sweep(bot)
             closed = calls.await_args.args[1]
-            assert isinstance(closed, EditMessageText) and closed.reply_markup is None
-            assert "已终止" in closed.text
-            assert "春日 &lt;平安&gt; &amp; 好运🌸" in closed.text
+            assert isinstance(closed, EditMessageCaption) and closed.reply_markup is None
+            assert "已终止" in closed.caption
+            assert "春日 &lt;平安&gt; &amp; 好运🌸" in closed.caption
     async with sessionmaker() as session:
         balance = await points.balance(session, GUEST.id)
         assert (balance == 6) == send_fails

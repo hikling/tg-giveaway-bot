@@ -140,7 +140,7 @@ async def missing_channels(bot: Bot, user_id: int, channels: Sequence[str]) -> t
     for raw in channels:
         try:
             member = await bot.get_chat_member(_normalise(raw), user_id)
-        except (TelegramAPIError, ValueError) as exc:
+        except (TelegramAPIError, TimeoutError, ValueError) as exc:
             log.warning("成员校验失败：%s：%s", display_requirement(raw), type(exc).__name__)
             missing.append(raw)
             continue
@@ -160,7 +160,10 @@ async def validate_channels(
     problems = []
     if not channels:
         return ()
-    me = await bot.get_me()
+    try:
+        me = await bot.get_me()
+    except (TelegramAPIError, TimeoutError):
+        return ("暂时无法核对机器人身份，请稍后重试。",)
     for raw in channels:
         name = display_requirement(raw)
         try:
@@ -178,7 +181,7 @@ async def validate_channels(
         except OutsideServiceChat:
             problems.append(f"{name}（{SCOPE_NOTICE}）")
             continue
-        except (TelegramAPIError, ValueError):
+        except (TelegramAPIError, TimeoutError, ValueError):
             problems.append(f"{name}（无法访问，请检查编号并添加机器人）")
             continue
         status = str(getattr(member.status, "value", member.status) or "")

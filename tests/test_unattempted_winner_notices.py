@@ -1,18 +1,51 @@
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+
+from aiogram.exceptions import TelegramRetryAfter
 
 from bot.db.models import Giveaway, GiveawayStatus, PrizeClaim, PrizeCode, WinnerLog
 from bot.db.repo import (
     add_participant,
     ban_user,
+    count_pending_notifications,
     get_giveaway_view,
     log_winners,
     mark_winner_notified,
 )
 from bot.prize_policy import CLAIM_WINDOW
 from bot.services.giveaway import finalize_and_publish
-from bot.services.notifier import publish_winners, retry_pending
+from bot.services.notifier import publish_winners, retry_announcements, retry_pending
 from bot.services.scheduler import GiveawayScheduler
+
+
+async def test_slow_winner_dm_releases_draw_and_retries_only_after_deadline(sessionmaker, new_giveaway, bot):
+    gid = await new_giveaway(prize_mode="unique")
+    async with sessionmaker.begin() as session:
+        (await session.get(Giveaway, gid)).status = GiveawayStatus.finished
+        delayed, other = await log_winners(session, gid, [(10, "Steam card"), (11, "Steam card")])
+    send = bot.send_message
+    attempts = []
+
+    async def throttled(uid, *args, **kwargs):
+        attempts.append(uid)
+        if attempts == [10]:
+            raise TelegramRetryAfter("sendMessage", "busy", 600)
+        return await send(uid, *args, **kwargs)
+
+    bot.send_message = throttled
+    async with asyncio.timeout(5):
+        assert await retry_pending(bot, gid, only_unattempted=True) == 1
+    assert attempts == [delayed.user_id, other.user_id]
+    await retry_announcements(bot)
+    assert await retry_pending(bot, gid) == 0 and len(attempts) == 2
+    async with sessionmaker.begin() as session:
+        assert await count_pending_notifications(session, gid) == 1
+        row = await session.get(WinnerLog, delayed.id)
+        assert row.notify_retry_at > datetime.now(UTC) + timedelta(minutes=9)
+        row.notify_retry_at = datetime.now(UTC) - timedelta(seconds=1)
+    await retry_announcements(bot)
+    await retry_announcements(bot)
+    assert attempts == [10, 11, 10] and [m[0] for m in bot.sent] == [11, 10]
 
 
 async def test_restart_only_notifies_current_unattempted_unclaimed_winners(

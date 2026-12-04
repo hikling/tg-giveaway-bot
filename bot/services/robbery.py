@@ -20,6 +20,7 @@ from bot.db.models import RobberyResult
 from bot.db.repo import blacklist_ids
 from bot.i18n import t
 from bot.services import points
+from bot.services.game_media import send_game_post
 from bot.services.scheduler import group_message_lock
 from bot.utils.esc import user_mention
 
@@ -32,8 +33,9 @@ NOTICE_LIFETIME = timedelta(seconds=30)
 
 
 def _receipt(row: RobberyResult, base: int, actor_name: str, target_name: str) -> str:
-    actor = user_mention(row.actor_id, actor_name)
-    target = user_mention(row.target_id, target_name)
+    # Both names appear twice, so reserve space for the story in a 1024-unit caption.
+    actor = user_mention(row.actor_id, actor_name[:90])
+    target = user_mention(row.target_id, target_name[:90])
     if row.success:
         kind = "lucky" if row.doubled else "success"
         title = "🍀 抢劫成功 · 好运翻倍" if row.doubled else "🎯 抢劫成功"
@@ -56,7 +58,8 @@ async def settled(chat_id: int, command_id: int) -> RobberyResult | None:
 
 
 async def play(chat_id: int, command_id: int, actor_id: int, target_id: int, *, now: datetime | None = None,
-               receipt_id: int | None = None, actor_name: str = "", target_name: str = "") -> RobberyResult | None:
+               receipt_id: int | None = None, actor_name: str = "", target_name: str = "",
+               receipt_photo: bool = False, message_thread_id: int | None = None) -> RobberyResult | None:
     async with points.write() as s:
         if await s.get(RobberyResult, (chat_id, command_id)) is not None:
             return None
@@ -101,7 +104,8 @@ async def play(chat_id: int, command_id: int, actor_id: int, target_id: int, *, 
         if not await points.change(s, recipient, units, key + ":in", reason, created_at=when):
             raise points.RuleError("这条抢劫指令已处理。")
         row = RobberyResult(chat_id=chat_id, command_id=command_id, actor_id=actor_id, target_id=target_id,
-                            settled_at=when, success=success, doubled=doubled, units=units, receipt_id=receipt_id)
+                            settled_at=when, success=success, doubled=doubled, units=units, receipt_id=receipt_id,
+                            receipt_photo=receipt_photo, message_thread_id=message_thread_id)
         if receipt_id is not None:
             row.receipt_text = _receipt(row, base, actor_name, target_name)
             row.receipt_due = when
@@ -120,16 +124,24 @@ async def publish_receipt(bot: Bot, row: RobberyResult, scheduler) -> None:
 
 async def _deliver_receipt(bot: Bot, row: RobberyResult, scheduler) -> None:
     message_id = row.receipt_id
+    is_photo = row.receipt_photo
     retry_at = None
     try:
         try:
-            await bot.edit_message_text(text=row.receipt_text, chat_id=row.chat_id, message_id=message_id,
-                                        request_timeout=5)
+            if is_photo:
+                await bot.edit_message_caption(caption=row.receipt_text, chat_id=row.chat_id,
+                                               message_id=message_id, request_timeout=5)
+            else:
+                await bot.edit_message_text(text=row.receipt_text, chat_id=row.chat_id, message_id=message_id,
+                                            request_timeout=5)
         except TelegramBadRequest as exc:
             reason = str(exc).lower()
             if "message to edit not found" in reason:
                 # Telegram can rate-limit the edit for longer than the progress notice lives.
-                replacement = await bot.send_message(row.chat_id, row.receipt_text, request_timeout=5)
+                replacement, is_photo = await send_game_post(
+                    bot, row.chat_id, "robbery", row.receipt_text, message_thread_id=row.message_thread_id,
+                    request_timeout=5,
+                )
                 message_id = replacement.message_id
             elif "message is not modified" not in reason:
                 raise
@@ -143,7 +155,7 @@ async def _deliver_receipt(bot: Bot, row: RobberyResult, scheduler) -> None:
         await s.execute(update(RobberyResult).where(
             RobberyResult.chat_id == row.chat_id, RobberyResult.command_id == row.command_id,
             RobberyResult.receipt_due == row.receipt_due,
-        ).values(receipt_id=message_id, receipt_due=retry_at))
+        ).values(receipt_id=message_id, receipt_photo=is_photo, receipt_due=retry_at))
 
 
 async def retry_receipts(bot: Bot, scheduler) -> None:

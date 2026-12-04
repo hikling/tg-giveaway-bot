@@ -33,6 +33,7 @@ from bot.db.repo import (
     list_winners,
     mark_winner_notified,
     pending_notifications,
+    unattempted_notification_giveaways,
 )
 from bot.i18n import t
 from bot.prize_policy import CLAIM_WINDOW, SELF_SERVICE_MODES
@@ -45,7 +46,6 @@ from bot.utils.esc import user_mention
 
 log = logging.getLogger("bot.services.notifier")
 
-MAX_SEND_RETRIES = 2
 _winner_delivery_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
 
 
@@ -55,15 +55,12 @@ def winner_delivery_lock(giveaway_id: int) -> asyncio.Lock:
 
 
 async def _send_with_retry(bot: Bot, chat_id: int, text: str, **kwargs):
-    for attempt in range(MAX_SEND_RETRIES + 1):
-        try:
-            return await bot.send_message(chat_id, text, **kwargs)
-        except TelegramRetryAfter as exc:
-            if attempt >= MAX_SEND_RETRIES:
-                raise
-            delay = max(float(getattr(exc, "retry_after", 1) or 1), 0.1)
-            log.warning("Telegram flood limit for chat %s, sleeping %.1fs", chat_id, delay)
-            await asyncio.sleep(delay)
+    try:
+        return await bot.send_message(chat_id, text, **kwargs)
+    except TelegramRetryAfter as exc:
+        if exc.retry_after > 0:
+            raise
+        return await bot.send_message(chat_id, text, **kwargs)
 
 
 def _build_announcement(
@@ -198,14 +195,18 @@ async def retry_announcements(bot: Bot) -> None:
         gid = GiveawayAnnouncement.giveaway_id
         due = _due_announcements().with_only_columns(gid).group_by(gid)
         ids = list(await session.scalars(due.order_by(func.min(GiveawayAnnouncement.retry_at)).limit(32)))
-    for gid in ids:
+        delayed = await unattempted_notification_giveaways(session, delayed_only=True)
+    for gid in dict.fromkeys([*ids, *delayed]):
         lock = winner_delivery_lock(gid)
         if lock.locked():
             continue
         async with lock:
             try:
-                await _publish_announcements(bot, gid)
-                await _refresh_finished_post(bot, gid)
+                if gid in ids:
+                    await _publish_announcements(bot, gid)
+                    await _refresh_finished_post(bot, gid)
+                if gid in delayed:
+                    await _retry_pending(bot, gid, only_unattempted=True)
             except Exception:
                 log.exception("恢复抽奖 %s 公告失败", gid)
 
@@ -269,6 +270,15 @@ async def _notify_winner(
             "\n".join(lines),
             reply_markup=_claim_keyboard(giveaway, winner.tier_name, lang),
         )
+    except TelegramRetryAfter as exc:
+        # Telegram explicitly rejected this send. Release the draw lock and let
+        # a later worker check the winner, deadline and claim again before sending.
+        async with get_sessionmaker().begin() as session:
+            await session.execute(update(WinnerLog).where(WinnerLog.id == winner.id).values(
+                notified_at=None, notify_error=None,
+                notify_retry_at=datetime.now(UTC) + timedelta(seconds=max(1, exc.retry_after)),
+            ))
+        return False
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
         log.warning("winner DM failed for %d: %s", winner.user_id, error)
@@ -391,12 +401,19 @@ async def notify_guarantees(bot: Bot):
         if current is None:
             continue
         try:
-            await _send_with_retry(bot, uid,
+            await bot.send_message(uid,
                 f"🎁 抽奖 #{gid} 已开奖，你的 {guarantee_terms(item)[1]} 个保底账户可以领取了。\n"
                 + claim_deadline_notice(item.deadline) + f"\n也可以发送 /claim {gid} 一次领取本场奖品。",
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
                     text="🎁 领取本场奖品", callback_data=ClaimCb(giveaway_id=gid, tier_index=-1).pack()
                 )]]))
+        except TelegramRetryAfter as exc:
+            async with write() as session:
+                await session.execute(update(PointsAccount).where(
+                    PointsAccount.id == item.id, PointsAccount.receipt == item.receipt,
+                    PointsAccount.notify_after.is_not(None), PointsAccount.claimed_at.is_(None),
+                ).values(notify_after=datetime.now(UTC) + timedelta(seconds=max(1, exc.retry_after))))
+            continue
         except (TelegramAPIError, TimeoutError):
             log.info("保底通知待重试，抽奖 %s 用户 %s", gid, uid)
             continue

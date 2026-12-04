@@ -92,6 +92,24 @@ async def test_gate_keeps_owned_mute_until_cleanup_succeeds(sessionmaker, failur
     bot.delete_message.assert_awaited_once()
 
 
+async def test_restart_before_prompt_gives_member_full_verification_window(sessionmaker):
+    await _add_gate(sessionmaker)
+    now = datetime.now(UTC)
+    until = int((now + timedelta(days=365)).timestamp())
+    async with sessionmaker.begin() as session:
+        session.add(JoinGateRestriction(chat_id=GROUP.id, user_id=APPLICANT.id,
+            expires_at=now - timedelta(seconds=1), until_timestamp=until))
+    member = SimpleNamespace(status="restricted", is_member=True, until_date=datetime.fromtimestamp(until, UTC), user=APPLICANT)
+    bot = SimpleNamespace(get_chat_member=AsyncMock(return_value=member), ban_chat_member=AsyncMock(),
+                          send_message=AsyncMock(return_value=SimpleNamespace(message_id=17)))
+    assert await sweep_unverified_members(bot, startup=True) == 0
+    recovered = await get_restriction(GROUP.id, APPLICANT.id)
+    assert recovered.prompt_message_id == 17 and recovered.expires_at >= now + timedelta(seconds=60)
+    assert await sweep_unverified_members(bot) == 0
+    bot.ban_chat_member.assert_not_awaited()
+    bot.send_message.assert_awaited_once()
+
+
 async def test_gate_expiry_respects_manual_unmute(sessionmaker):
     await _add_gate(sessionmaker)
     now = datetime.now(UTC)

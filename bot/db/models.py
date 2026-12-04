@@ -129,6 +129,7 @@ class WinnerLog(Base):
     # unretryable, even though mark_winner_notified() already existed.
     notified_ok: Mapped[bool] = mapped_column(Boolean, default=False)
     notify_error: Mapped[str | None] = mapped_column(String(256))
+    notify_retry_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
 
     giveaway: Mapped[Giveaway] = relationship(back_populates="winners")
 
@@ -136,6 +137,7 @@ class WinnerLog(Base):
         Index("ix_winner_logs_current", "giveaway_id", "tier_name", "replaced_at"),
         Index("ix_winner_logs_unattempted", giveaway_id, id,
               sqlite_where=notified_at.is_(None) & replaced_at.is_(None)),
+        Index("ix_winner_logs_delayed", notify_retry_at, sqlite_where=notify_retry_at.is_not(None)),
     )
 
 
@@ -238,6 +240,15 @@ class GiveawayPost(Base):
     send_error: Mapped[str | None] = mapped_column(String(128))
 
 
+class GiveawayFinalPost(Base):
+    """The registration post still needs its final status and buttons updated."""
+    __tablename__ = "giveaway_final_posts"
+    giveaway_id: Mapped[int] = mapped_column(ForeignKey("giveaways.id", ondelete="CASCADE"), primary_key=True)
+    chat_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    message_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    retry_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utcnow, index=True)
+
+
 class GiveawayAnnouncement(Base):
     """An undelivered public draw announcement for one destination."""
 
@@ -311,6 +322,16 @@ class PointsEntry(Base):
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utcnow)
 
 
+class PendingTipReceipt(Base):
+    __tablename__ = "pending_tip_receipts"
+    chat_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    command_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    reply_to_id: Mapped[int] = mapped_column(BigInteger)
+    message_thread_id: Mapped[int | None] = mapped_column(BigInteger)
+    caption: Mapped[str] = mapped_column(Text)
+    retry_at: Mapped[datetime] = mapped_column(UTCDateTime, default=_utcnow, index=True)
+
+
 class RobberyResult(Base):
     __tablename__ = "points_robberies"
     __table_args__ = (
@@ -328,6 +349,8 @@ class RobberyResult(Base):
     receipt_id: Mapped[int | None] = mapped_column(BigInteger)
     receipt_text: Mapped[str | None] = mapped_column(Text)
     receipt_due: Mapped[datetime | None] = mapped_column(UTCDateTime, index=True)
+    receipt_photo: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    message_thread_id: Mapped[int | None] = mapped_column(BigInteger)
 
 
 class PointsAwardBatch(Base):
@@ -365,6 +388,7 @@ class PointsRedPacket(Base):
     blessing: Mapped[str | None] = mapped_column(String(160))
     passphrase: Mapped[str | None] = mapped_column(String(64))
     balance_based_mines: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
+    photo_panel: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     amounts: Mapped[list[int]] = mapped_column(JSON)
     claims: Mapped[list[dict]] = mapped_column(JSON, default=list)
     expires_at: Mapped[datetime] = mapped_column(UTCDateTime)
@@ -415,6 +439,7 @@ class PendingGroupDeletion(Base):
     message_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     retry_at: Mapped[datetime] = mapped_column(UTCDateTime)
     expires_at: Mapped[datetime] = mapped_column(UTCDateTime, index=True)
+    permission_retry: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
 
 
 class BotGroup(Base):
@@ -499,6 +524,7 @@ class CardTable(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     active: Mapped[int | None] = mapped_column(Integer, unique=True)
     chat_id: Mapped[int] = mapped_column(BigInteger)
+    message_thread_id: Mapped[int | None] = mapped_column(BigInteger)
     command_id: Mapped[int] = mapped_column(BigInteger)
     host_id: Mapped[int | None] = mapped_column(BigInteger)
     host_name: Mapped[str | None] = mapped_column(String(40))

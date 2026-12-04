@@ -29,7 +29,7 @@ from bot.db.base import get_sessionmaker
 from bot.db.models import Blacklist, PointsRedPacket, PointsWallet, ScheduledGroupDeletion
 from bot.db.repo import is_blacklisted
 from bot.services import points
-from bot.utils.esc import esc, user_mention
+from bot.utils.esc import esc, telegram_text_length, user_mention
 from bot.utils.ids import DatabaseId
 
 SLOTS = 9
@@ -153,12 +153,13 @@ async def open_packet(chat_id: int, command_id: int, sender_id: int, sender_name
         return packet
 
 
-async def bind_message(packet_id: int, message_id: int) -> None:
+async def bind_message(packet_id: int, message_id: int, *, photo: bool = False) -> None:
     async with points.write() as session:
         packet = await session.get(PointsRedPacket, packet_id)
         if packet.message_id is not None:
             return
         packet.message_id = message_id
+        packet.photo_panel = photo
         if packet.passphrase is not None:
             await _queue_input_deletion(session, packet.chat_id, packet.command_id)
         now = datetime.now(UTC)
@@ -306,7 +307,15 @@ async def stop_packet(packet_id: int, chat_id: int, message_id: int) -> None:
         await _close(session, packet, "stopped")
 
 
-def _render_passphrase(packet: PointsRedPacket) -> str:
+def _claim_name(claim: dict, width: int) -> str:
+    label = " ".join(claim["name"].split()) or "群友"
+    if len(label) <= width:
+        return esc(label)
+    shortened = label[:width - 1] + "…"
+    return user_mention(claim["user_id"], shortened) if claim.get("user_id") else esc(shortened)
+
+
+def _render_passphrase(packet: PointsRedPacket, name_width: int) -> str:
     count = len(packet.amounts)
     total = sum(packet.amounts)
     mines = packet.amounts.count(0)
@@ -332,7 +341,7 @@ def _render_passphrase(packet: PointsRedPacket) -> str:
     if packet.closed:
         claims = sorted(claims, key=lambda claim: claim["units"], reverse=True)
     for position, claim in enumerate(claims, 1):
-        name = " ".join(claim["name"].split()) or "群友"
+        name = _claim_name(claim, name_width)
         amount = claim["units"]
         if amount > 0:
             delta = f"+{points.fmt(amount)} 分"
@@ -341,7 +350,7 @@ def _render_passphrase(packet: PointsRedPacket) -> str:
         else:
             delta = "💥 踩雷 扣 0 分"
         prefix = f"{position}." if packet.closed else "•"
-        lines.append(f"{prefix} {esc(name)}　{delta}")
+        lines.append(f"{prefix} {name}　{delta}")
     if packet.closed and packet.closed != "full":
         label = "已过期" if packet.closed == "expired" else "已终止"
         lines.extend(["", f"{label}，剩余 {points.fmt(unclaimed_units(packet))} 积分已退回。"])
@@ -353,9 +362,20 @@ def _render_passphrase(packet: PointsRedPacket) -> str:
     return "\n".join(lines)
 
 
-def render(packet: PointsRedPacket) -> tuple[str, InlineKeyboardMarkup | None]:
+def render(packet: PointsRedPacket, *, photo: bool = False) -> tuple[str, InlineKeyboardMarkup | None]:
+    # Keep every payout and the full passphrase on the original Telegram panel.
+    width = 48
+    limit = 1024 if photo else 4096
+    while True:
+        text, markup = _render(packet, width)
+        if telegram_text_length(text) <= limit or width == 1:
+            return text, markup
+        width //= 2
+
+
+def _render(packet: PointsRedPacket, name_width: int) -> tuple[str, InlineKeyboardMarkup | None]:
     if packet.passphrase is not None:
-        return _render_passphrase(packet), None
+        return _render_passphrase(packet, name_width), None
     remaining = SLOTS - len(packet.claims)
     total = sum(packet.amounts)
     has_mine = 0 in packet.amounts
@@ -374,17 +394,17 @@ def render(packet: PointsRedPacket) -> tuple[str, InlineKeyboardMarkup | None]:
     lines.append(f"余位：{remaining}/{SLOTS}")
 
     full = packet.closed == "full"
-    results = [(claim["name"], claim.get("units", packet.amounts[claim["slot"]])) for claim in packet.claims]
+    results = [(claim, claim.get("units", packet.amounts[claim["slot"]])) for claim in packet.claims]
     if full:
         lines.extend(["", "🏆 红包已抢完 · 领取排行"])
         results.sort(key=lambda result: result[1], reverse=True)
     elif results:
         lines.extend(["", "领取记录"])
-    for position, (name, amount) in enumerate(results, 1):
+    for position, (claim, amount) in enumerate(results, 1):
         prefix = f"{position}." if full else "•"
-        display_name = " ".join(name.split()) or "群友"
+        display_name = _claim_name(claim, name_width)
         delta = f"+{points.fmt(amount)} 分" if amount > 0 else f"{points.fmt(amount)} 分 💥 踩雷"
-        lines.append(f"{prefix} {esc(display_name)} {delta}")
+        lines.append(f"{prefix} {display_name} {delta}")
     if packet.closed:
         if not full:
             title = "红包已过期" if packet.closed == "expired" else "红包已终止"
@@ -418,13 +438,14 @@ async def refresh(bot: Bot, packet_id: int) -> None:
             return
         if packet.refresh_after > datetime.now(UTC):
             return
-        text, markup = render(packet)
+        text, markup = render(packet, photo=packet.photo_panel)
         retry_after = None
         try:
-            await bot.edit_message_text(
-                text=text, chat_id=packet.chat_id, message_id=packet.message_id,
-                reply_markup=markup, request_timeout=5,
-            )
+            options = dict(chat_id=packet.chat_id, message_id=packet.message_id, reply_markup=markup, request_timeout=5)
+            if packet.photo_panel:
+                await bot.edit_message_caption(caption=text, **options)
+            else:
+                await bot.edit_message_text(text=text, **options)
         except (TelegramForbiddenError, TelegramBadRequest) as exc:
             if "message is not modified" not in str(exc).lower():
                 disappeared = any(

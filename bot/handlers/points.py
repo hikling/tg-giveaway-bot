@@ -23,14 +23,21 @@ from sqlalchemy import delete, func, select
 
 from bot.callbacks.factories import TransferCb
 from bot.db.base import get_sessionmaker
-from bot.db.models import Giveaway, GiveawayStatus, GroupSpeech, PointsGroup, PointsStockRelease
+from bot.db.models import (
+    Giveaway,
+    GiveawayStatus,
+    GroupSpeech,
+    PendingTipReceipt,
+    PointsGroup,
+    PointsStockRelease,
+)
 from bot.filters.admin import IsAdmin
 from bot.handlers.common import answer_notice, is_group_command
 from bot.handlers.wallet_queries import WalletQueries
 from bot.i18n import t
 from bot.keyboards.delivery import delivery_keyboard
 from bot.service_scope import GROUP_ID, SCOPE_NOTICE, is_service_member, member_access
-from bot.services import blackwhite, cards, points, points_ranking
+from bot.services import blackwhite, cards, points, points_ranking, tip_receipts
 from bot.services.keyword_replies import match_reply
 from bot.services.scheduler import GiveawayScheduler
 from bot.utils.esc import user_mention
@@ -184,7 +191,7 @@ def build_points_router():
                 [
                     f"群 {chat} 积分功能已开启。",
                     f"群友在群内发送「签到」即可每日领取 {points.fmt(points.CHECKIN_REWARD_UNITS)} 分，同时系统已开始统计开启积分后 7 天内发言的成员。",
-                    "请确认机器人为本群管理员（或已在 BotFather 关闭隐私模式），否则可能无法收到普通群消息。",
+                    "请确认机器人为本群管理员（或已在 BotFather 关闭隐私模式），否则可能无法收到普通群消息。清理签到指令需要授予机器人群管理员的删除消息权限。",
                 ]
             ),
             scheduler,
@@ -214,23 +221,26 @@ def build_points_router():
             return
         amount = points.fmt(units)
 
-        async with points.write() as s:
-            batch_key = await points.begin_award(s, m.chat.id, m.message_id)
-            if batch_key is None:
-                response = "这条加分指令已处理。"
-            elif user_id is not None:
-                await points.change(s, user_id, units, f"{batch_key}:{user_id}", "管理员加分")
-                total = points.fmt(await points.balance(s, user_id))
-                response = f"已为用户 {user_id} 增加 {amount} 分。当前可用积分 {total} 分。"
-            elif target_chat is not None and await s.get(PointsGroup, target_chat) is None:
-                response = f"群 {target_chat} 尚未开启积分。"
-            else:
-                scope = f"群 {GROUP_ID} "
-                count = await points.award_recent_speakers(s, [GROUP_ID], units, batch_key)
-                if count:
-                    response = f"已为{scope}近 7 天内发言的 {count} 位成员每人增加 {amount} 分。"
+        try:
+            async with points.write() as s:
+                batch_key = await points.begin_award(s, m.chat.id, m.message_id)
+                if batch_key is None:
+                    response = "这条加分指令已处理。"
+                elif user_id is not None:
+                    await points.change(s, user_id, units, f"{batch_key}:{user_id}", "管理员加分")
+                    total = points.fmt(await points.balance(s, user_id))
+                    response = f"已为用户 {user_id} 增加 {amount} 分。当前可用积分 {total} 分。"
+                elif target_chat is not None and await s.get(PointsGroup, target_chat) is None:
+                    response = f"群 {target_chat} 尚未开启积分。"
                 else:
-                    response = f"{scope}在开启积分后近 7 天内暂无可加分的发言记录。"
+                    scope = f"群 {GROUP_ID} "
+                    count = await points.award_recent_speakers(s, [GROUP_ID], units, batch_key)
+                    if count:
+                        response = f"已为{scope}近 7 天内发言的 {count} 位成员每人增加 {amount} 分。"
+                    else:
+                        response = f"{scope}在开启积分后近 7 天内暂无可加分的发言记录。"
+        except points.RuleError as exc:
+            response = str(exc)
         await answer_notice(m, response, scheduler)
 
     @router.message(
@@ -267,7 +277,13 @@ def build_points_router():
             try:
                 if not await is_service_member(m.bot, recipient.id):
                     raise points.RuleError("只能打赏当前仍在群里的群友。")
-                applied = await points.tip(m.chat.id, m.message_id, sender.id, recipient.id, units)
+                receipt = PendingTipReceipt(
+                    chat_id=m.chat.id, command_id=m.message_id, reply_to_id=original.message_id,
+                    message_thread_id=m.message_thread_id if m.is_topic_message else None,
+                    caption=f"🎁 {user_mention(sender.id, sender.full_name)} 打赏给 "
+                            f"{user_mention(recipient.id, recipient.full_name)} {points.fmt(units)} 积分，已到账。",
+                )
+                applied = await points.tip(m.chat.id, m.message_id, sender.id, recipient.id, units, receipt=receipt)
             except (TelegramAPIError, TimeoutError):
                 await m.reply("暂时无法核对收款人的群成员身份，请稍后重试。")
                 return
@@ -275,12 +291,7 @@ def build_points_router():
                 await m.reply(str(exc))
                 return
             if applied:
-                await m.answer(
-                    f"🎁 {user_mention(sender.id, sender.full_name)} 打赏给 "
-                    f"{user_mention(recipient.id, recipient.full_name)} {points.fmt(units)} 积分，已到账。",
-                    reply_parameters=original.as_reply_parameters(allow_sending_without_reply=True),
-                )
-                await scheduler.delete_group_message(m.chat.id, m.message_id)
+                await tip_receipts.deliver(m.bot, scheduler, m.chat.id, m.message_id)
             return
         if action == "扣除":
             try:
@@ -545,51 +556,60 @@ def build_points_router():
             return
         await cq.answer(notice, show_alert=True)
 
+    @router.message(GROUP, StateFilter(None), F.text.strip() == "签到", ~F.func(is_group_command),
+                    ~F.forward_origin, ~F.via_bot, flags={"checks_group_member": True})
+    async def check_in(m: Message, scheduler: GiveawayScheduler, require_group_member: bool = False):
+        if not m.from_user or m.from_user.is_bot or m.sender_chat:
+            return
+        # Cleanup is independent of eligibility and must survive a restart.
+        await scheduler.expire_group_message(m.chat.id, m.message_id)
+        if require_group_member and not await member_access(m.bot, m.from_user.id):
+            return
+        outcome = await points.check_in(m.chat.id, m.from_user.id, m.date, include_repeat_balance=False)
+        if outcome is None:
+            return
+        credited_now, total_units = outcome
+        if credited_now:
+            notice = (
+                f"✅ 签到完成！本次 +{points.fmt(points.CHECKIN_REWARD_UNITS)} 分，"
+                f"当前可用积分：{points.fmt(total_units)} 分。\n"
+                "为避免机器人集体签到，已调整每日签到积分。"
+            )
+        else:
+            notice = "今天已经签到过了，今日积分已领取。"
+        sent = await m.answer(notice, reply_parameters=m.as_reply_parameters(allow_sending_without_reply=True))
+        await scheduler.expire_group_message(m.chat.id, sent.message_id)
+
     @router.message(GROUP, StateFilter(None), F.text.strip().regexp(GAME_PREFIX), ~F.func(is_group_command))
-    @router.message(GROUP, StateFilter(None), F.text.strip() == "签到", ~F.func(is_group_command))
     async def group_points_command(m: Message, scheduler: GiveawayScheduler):
         if not m.from_user or m.from_user.is_bot or m.sender_chat or m.forward_origin or m.via_bot:
             return
         body = m.text.strip()
-        if command := GAME_PREFIX.match(body):
-            scheduler.schedule_group_message_deletion(m.chat.id, m.message_id)
-            match = GAME.fullmatch(body)
-            if not match:
-                await answer_notice(
-                    m,
-                    f"发送「{command[1]} 2」开桌，每人可押 1～20 整数积分。",
-                    scheduler,
-                    reply=True,
-                )
-                return
-            try:
-                tid = await cards.open_table(
-                    m.chat.id,
-                    m.message_id,
-                    cards.BULL_KIND if match[1] == "斗牛" else blackwhite.KIND,
-                    int(match[2]),
-                    m.from_user.id,
-                    m.from_user.full_name,
-                )
-            except points.RuleError as e:
-                await answer_notice(m, str(e), scheduler, reply=True)
-                return
-            await cards.publish(m.bot, tid, scheduler=scheduler)
-        else:
-            outcome = await points.check_in(m.chat.id, m.from_user.id, m.date, include_repeat_balance=False)
-            if outcome is None:
-                return
-            scheduler.schedule_group_message_deletion(m.chat.id, m.message_id)
-            credited_now, total_units = outcome
-            if credited_now:
-                notice = (
-                    f"✅ 签到完成！本次 +{points.fmt(points.CHECKIN_REWARD_UNITS)} 分，"
-                    f"当前可用积分：{points.fmt(total_units)} 分。\n"
-                    "为避免机器人集体签到，已调整每日签到积分。"
-                )
-            else:
-                notice = "今天已经签到过了，今日积分已领取。"
-            await answer_notice(m, notice, scheduler, reply=True)
+        scheduler.schedule_group_message_deletion(m.chat.id, m.message_id)
+        match = GAME.fullmatch(body)
+        if not match:
+            await answer_notice(
+                m,
+                f"发送「{body[:2]} 2」开桌，每人可押 1～20 整数积分。",
+                scheduler,
+                reply=True,
+            )
+            return
+        try:
+            tid = await cards.open_table(
+                m.chat.id,
+                m.message_id,
+                cards.BULL_KIND if match[1] == "斗牛" else blackwhite.KIND,
+                int(match[2]),
+                m.from_user.id,
+                m.from_user.full_name,
+                message_thread_id=m.message_thread_id if m.is_topic_message else None,
+            )
+        except points.RuleError as e:
+            await answer_notice(m, str(e), scheduler, reply=True)
+            return
+        await cards.publish(m.bot, tid, scheduler=scheduler)
+
     keyword_retry_at = 0.0
 
     @router.message(GROUP, StateFilter(None), F.text | F.caption, ~F.func(is_group_command),

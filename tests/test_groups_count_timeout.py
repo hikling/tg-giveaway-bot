@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from aiogram.exceptions import TelegramNetworkError
 
 from bot.callbacks.factories import PoetryCb
 from bot.db import base
@@ -573,19 +574,29 @@ async def test_timeout_worker_skips_finished_games(sessionmaker, new_giveaway, b
     assert (await stored(sessionmaker, gid)).wrong_count == 0
 
 
-async def test_ambiguous_network_failure_keeps_timeout_active(sessionmaker, new_giveaway, bot):
-    from aiogram.exceptions import TelegramNetworkError
-
+@pytest.mark.parametrize("failure", [TimeoutError(), TelegramNetworkError("sendMessage", "连接中断")])
+async def test_ambiguous_network_failure_keeps_timeout_active(sessionmaker, new_giveaway, bot, failure):
     gid = await new_giveaway()
-    bot.send_message = AsyncMock(
-        side_effect=TelegramNetworkError("sendMessage", "连接中断，是否送达未知")
-    )
-    challenge, _ = await begin(bot, gid)
+    bot.send_message = AsyncMock(side_effect=failure)
+    challenge, query = await begin(bot, gid)
+    query.answer.assert_awaited_once()
     # 请求可能已被Telegram接收，不能暂停计时而让已送达题目永不过期。
     assert challenge.expires_at is not None
     await make_expired(sessionmaker, gid)
     assert await poetry.expire_due_questions(bot) == 1
     assert (await stored(sessionmaker, gid)).wrong_count == 1
+
+
+async def test_one_expiry_notice_timing_out_does_not_drop_other_notices(sessionmaker, new_giveaway, bot):
+    gid = await new_giveaway()
+    for uid in (1001, 1002):
+        await begin(bot, gid, uid)
+        await make_expired(sessionmaker, gid, uid)
+    bot.send_message = AsyncMock(side_effect=[TimeoutError(), None])
+    assert await poetry.expire_due_questions(bot) == 2
+    assert {call.args[0] for call in bot.send_message.await_args_list} == {1001, 1002}
+    assert await poetry.expire_due_questions(bot) == 0
+    assert bot.send_message.await_count == 2
 
 
 async def test_failed_resend_never_pauses_original_deadline(sessionmaker, new_giveaway, bot):

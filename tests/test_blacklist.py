@@ -6,6 +6,12 @@ every entry it had already made and could still be drawn.
 
 from __future__ import annotations
 
+import asyncio
+from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock, Mock
+
+from aiogram.exceptions import TelegramForbiddenError
+
 from bot.db.models import GiveawayStatus
 from bot.db.repo import (
     add_participant,
@@ -110,6 +116,89 @@ async def test_blacklist_ids_ignores_absent_users(sessionmaker):
         await session.commit()
         assert await blacklist_ids(session, [1, 2, 3]) == {1}
         assert await blacklist_ids(session, []) == set()
+
+
+async def test_failed_group_ban_preserves_verification_record_and_prompt(sessionmaker):
+    from bot.db.models import JoinGateRestriction
+    from bot.services import groups
+
+    now = datetime.now(UTC)
+    async with sessionmaker.begin() as session:
+        session.add(JoinGateRestriction(
+            chat_id=-11, user_id=20, until_timestamp=int((now + timedelta(days=365)).timestamp()),
+            expires_at=now + timedelta(seconds=50), prompt_message_id=37,
+        ))
+    bot, scheduler = AsyncMock(), Mock()
+    bot.ban_chat_member.side_effect = TelegramForbiddenError("banChatMember", "no rights")
+    report = await groups.ban_user_globally(bot, 20, banned_by=1, chat_id=-11, scheduler=scheduler)
+    assert report.primary_failed and not report.synced_groups
+    scheduler.cancel_join_verification.assert_not_called()
+    bot.delete_message.assert_not_called()
+    async with sessionmaker() as session:
+        assert await is_blacklisted(session, 20)
+        assert (await session.get(JoinGateRestriction, (-11, 20))).prompt_message_id == 37
+
+    bot.ban_chat_member.side_effect = None
+    bot.ban_chat_member.return_value = True
+    report = await groups.ban_user_globally(bot, 20, banned_by=1, chat_id=-11, scheduler=scheduler)
+    assert report.synced_groups == 1
+    bot.delete_message.assert_awaited_once_with(-11, 37, request_timeout=4)
+    scheduler.cancel_join_verification.assert_called_once_with(-11, 20)
+    async with sessionmaker() as session:
+        assert await session.get(JoinGateRestriction, (-11, 20)) is None
+
+
+async def test_unban_waits_for_an_inflight_ban_of_same_user(sessionmaker, new_giveaway, monkeypatch):
+    from bot.services import groups, publication
+
+    gid = await new_giveaway()
+    async with sessionmaker.begin() as session:
+        await add_participant(session, giveaway_id=gid, user_id=20, username="tester")
+    paused, resume = asyncio.Event(), asyncio.Event()
+
+    async def pause_refresh(_bot):
+        paused.set()
+        await resume.wait()
+
+    monkeypatch.setattr(publication, "schedule_running_post_counts_sync", pause_refresh)
+    bot = AsyncMock()
+    ban = asyncio.create_task(groups.ban_user_globally(bot, 20, banned_by=1, chat_id=-11))
+    await asyncio.wait_for(paused.wait(), 3)
+    undo = asyncio.create_task(groups.unban_user_globally(bot, 20, chat_id=-11))
+    try:
+        await asyncio.wait([undo], timeout=0.15)
+        async with sessionmaker() as session:
+            assert await is_blacklisted(session, 20)
+        bot.unban_chat_member.assert_not_awaited()
+    finally:
+        resume.set()
+        await asyncio.gather(ban, undo)
+    bot.ban_chat_member.assert_awaited_once()
+    bot.unban_chat_member.assert_awaited_once()
+    async with sessionmaker() as session:
+        assert not await is_blacklisted(session, 20)
+
+
+async def test_concurrent_group_registration_and_admin_grants_are_idempotent(sessionmaker):
+    from bot.db.models import AdminUser, BotGroup
+    from bot.db.repo import add_admin
+    from bot.services.groups import record_bot_group
+
+    async def register(actor, title):
+        async with sessionmaker.begin() as session:
+            await record_bot_group(session, -11, title)
+            await add_admin(session, 21, added_by=actor)
+
+    await asyncio.gather(register(1, None), register(2, "服务群"))
+    async with sessionmaker() as session:
+        assert (await session.get(BotGroup, -11)).title == "服务群"
+        admin = await session.get(AdminUser, 21)
+        assert admin.added_by in (1, 2)
+        original_actor = admin.added_by
+    await register(3, None)
+    async with sessionmaker() as session:
+        assert (await session.get(AdminUser, 21)).added_by == original_actor
+        assert (await session.get(BotGroup, -11)).title == "服务群"
 
 
 async def test_admin_ban_and_unban_sync_with_known_groups_and_track_bot_membership(

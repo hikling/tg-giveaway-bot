@@ -23,12 +23,14 @@ from bot.db.models import (
     Giveaway,
     GiveawayStatus,
     GroupSpeech,
+    PendingTipReceipt,
     PointsAccount,
     PointsAwardBatch,
     PointsEntry,
     PointsGroup,
     PointsTransferRequest,
     PointsWallet,
+    ScheduledGroupDeletion,
     ShopAccount,
 )
 from bot.db.prize_repo import code_delivered_as_regular_prize, new_unique_codes
@@ -154,7 +156,8 @@ async def _post_transfer(s, key: str, sender_id: int, recipient_id: int, units: 
         raise RuleError("这笔转账已处理。")
 
 
-async def tip(chat_id: int, message_id: int, sender_id: int, recipient_id: int, units: int) -> bool:
+async def tip(chat_id: int, message_id: int, sender_id: int, recipient_id: int, units: int,
+              *, receipt: PendingTipReceipt | None = None) -> bool:
     if units <= 0 or sender_id == recipient_id:
         raise RuleError("请向其他群友打赏正数积分。")
     key = f"tip:{chat_id}:{message_id}"
@@ -177,6 +180,11 @@ async def tip(chat_id: int, message_id: int, sender_id: int, recipient_id: int, 
         await change(session, sender_id, -units, key + ":out", "打赏群友", created_at=now)
         if not await change(session, recipient_id, units, key + ":in", "收到打赏", created_at=now):
             raise RuleError("这笔打赏已处理。")
+        if receipt is not None:
+            session.add(receipt)
+            await session.execute(sqlite_insert(ScheduledGroupDeletion).values(
+                chat_id=chat_id, message_id=message_id, delete_at=now,
+            ).on_conflict_do_nothing())
         return True
 
 
@@ -411,6 +419,13 @@ async def award_recent_speakers(
     if chat_ids is not None:
         query = query.where(GroupSpeech.chat_id.in_(chat_ids))
     eligible = query.distinct().subquery()
+    # SQLite promotes overflowing integer addition to REAL. Check headroom before the bulk write.
+    overflow = await s.scalar(select(PointsWallet.user_id).where(
+        PointsWallet.units > _MAX_WALLET_UNITS - units,
+        select(eligible.c.user_id).where(eligible.c.user_id == PointsWallet.user_id).exists(),
+    ).limit(1))
+    if overflow is not None:
+        raise RuleError(f"用户 {overflow} 的钱包余额将超出存储上限，本次批量加分已取消。")
     # SQLite's UPSERT parser needs a WHERE clause after INSERT ... SELECT.
     wallets = sqlite_insert(PointsWallet).from_select(
         ["user_id", "units"], select(eligible.c.user_id, literal(units)).where(true()),

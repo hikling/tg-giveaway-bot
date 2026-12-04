@@ -32,6 +32,7 @@ from bot.db.repo import (
     get_giveaway,
     invalidate_undrawn_winners,
     log_winners,
+    queue_final_posts,
     replace_tier_winners,
     set_giveaway_message,
 )
@@ -146,6 +147,7 @@ async def cancel(giveaway_id: int, *, bot: Bot | None = None) -> bool:
         if gw is None:
             return False
         gw.publishing = False
+        await queue_final_posts(session, gw)
         await close_pool(session, giveaway_id, set())
         await session.commit()
     cancel_post_count_sync(giveaway_id)
@@ -312,6 +314,7 @@ async def _draw_locked(session: AsyncSession, gw: Giveaway) -> DrawResult:
     """调用方已取得抽奖写锁；开奖状态、名单和最后一次报名一起提交。"""
     await invalidate_undrawn_winners(session, gw.id)
     gw.status = GiveawayStatus.finished
+    await queue_final_posts(session, gw)
     eligible, digest = await _draw_pool(session, gw.id)
     picks: list[tuple[int, str]] = []
     already_awarded = await claimed_user_ids(session, gw.id)

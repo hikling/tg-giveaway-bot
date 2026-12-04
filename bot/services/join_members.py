@@ -17,12 +17,16 @@ from aiogram.exceptions import (
     TelegramNetworkError,
     TelegramRetryAfter,
 )
-from aiogram.types import ChatMember, ChatPermissions
+from aiogram.filters.callback_data import CallbackData
+from aiogram.types import ChatMember, ChatPermissions, InlineKeyboardButton
 from sqlalchemy import or_, select, tuple_, update
 
 from bot.db.base import get_sessionmaker
 from bot.db.models import JoinGateRestriction
+from bot.services.channels import requirement_buttons, unlinked_requirement_notice
 from bot.services.join_gate import gate_access, get_rule, member_lock
+from bot.utils.esc import user_mention
+from bot.utils.ids import DatabaseId
 
 if TYPE_CHECKING:
     from bot.services.scheduler import GiveawayScheduler
@@ -35,6 +39,29 @@ _MUTE_DURATION = timedelta(days=365)
 _MUTED = ChatPermissions(**dict.fromkeys(ChatPermissions.model_fields, False))
 _UNRESTRICTED = ChatPermissions(**dict.fromkeys(ChatPermissions.model_fields, True))
 _pending_join_messages: OrderedDict[tuple[int, int], tuple[float, int]] = OrderedDict()
+
+
+class JoinMemberCb(CallbackData, prefix="join_member"):
+    user_id: DatabaseId
+    until_timestamp: DatabaseId
+
+
+def verify_button(user_id: int, until_timestamp: int) -> InlineKeyboardButton:
+    return InlineKeyboardButton(
+        text="验证频道并恢复发言",
+        callback_data=JoinMemberCb(user_id=user_id, until_timestamp=until_timestamp).pack(),
+    )
+
+
+async def send_verify_prompt(bot, chat_id, user_id, name, until, channels):
+    return await bot.send_message(
+        chat_id,
+        f"🔐 {user_mention(user_id, name)}，请在 60 秒内点击下方按钮加入频道，再点「验证频道并恢复发言」，超时将移出群组。"
+        f"{unlinked_requirement_notice(channels)}",
+        reply_markup=requirement_buttons(channels, verify_button(user_id, until)),
+        link_preview_options={"is_disabled": True},
+        request_timeout=4,
+    )
 
 
 def remember_join_message(chat_id: int, user_id: int, message_id: int) -> None:
@@ -141,6 +168,8 @@ async def set_prompt_message(
             return None
         previous = row.prompt_message_id
         row.prompt_message_id = prompt_message_id
+        row.expires_at = datetime.now(UTC) + VERIFY_WINDOW
+        row.retry_at = None
         return previous
 
 
@@ -225,6 +254,17 @@ async def expire_unverified_member(
                 if owns_restriction(member, record.until_timestamp):
                     delete_join_message = True
                     if member.is_member:
+                        if record.prompt_message_id is None:
+                            # The process can stop after muting, before it saves the prompt.
+                            sent = await send_verify_prompt(
+                                bot, chat_id, user_id, member.user.full_name, record.until_timestamp, rule.channels,
+                            )
+                            await set_prompt_message(chat_id, user_id, record.until_timestamp, sent.message_id)
+                            if scheduler is not None:
+                                refreshed = await get_restriction(chat_id, user_id)
+                                if refreshed is not None:
+                                    scheduler.schedule_join_verification(chat_id, user_id, refreshed.expires_at)
+                            return False
                         kicked = await _kick_member(bot, chat_id, user_id)
                         if not kicked:
                             await _retry_cleanup(record)

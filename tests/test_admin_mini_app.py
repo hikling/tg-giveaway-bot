@@ -799,6 +799,7 @@ async def test_index_search_counts_detail_winners_and_access_management(
     assert res.status == 200
     listing = await res.json()
     assert listing["counts"] == {"running": 1, "finished": 1, "canceled": 0, "all": 2}
+    assert {item["id"]: item["participants"] for item in listing["items"]} == {gid_running: 0, gid_finished: 1}
 
     res = await client.get("/admin/api/giveaways?status=all&q=Autumn", headers=headers)
     assert [item["id"] for item in (await res.json())["items"]] == [gid_finished]

@@ -7,23 +7,24 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 from aiogram import Bot
-from aiogram.exceptions import TelegramForbiddenError
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.methods import (
     AnswerCallbackQuery,
     DeleteMessage,
     EditMessageText,
     GetChatMember,
     SendMessage,
+    SendPhoto,
 )
 from aiogram.types import CallbackQuery, Chat, Message, Update, User
 from sqlalchemy import select
 
 from bot.db.base import get_engine, get_sessionmaker, init_db
-from bot.db.models import PointsEntry
+from bot.db.models import PendingTipReceipt, PointsEntry, ScheduledGroupDeletion
 from bot.db.repo import add_admin
 from bot.main import build_dispatcher
 from bot.service_scope import GROUP_ID
-from bot.services import points
+from bot.services import points, tip_receipts
 from bot.services.scheduler import GiveawayScheduler
 
 _GROUP = Chat(id=GROUP_ID, type="supergroup")
@@ -53,7 +54,7 @@ async def transfer_bot(sessionmaker):
                     return SimpleNamespace(status=role if method.user_id == actor.id else recipient_role)
                 if isinstance(method, (AnswerCallbackQuery, DeleteMessage, EditMessageText)):
                     return True
-                assert isinstance(method, SendMessage)
+                assert isinstance(method, (SendMessage, SendPhoto))
                 if method.chat_id == _RECIPIENT.id:
                     if fail_dm:
                         raise TelegramForbiddenError(method, "Forbidden: bot was blocked by the user")
@@ -62,7 +63,9 @@ async def transfer_bot(sessionmaker):
                     assert method.chat_id == _GROUP.id
                     chat = _GROUP
                 post = Message(message_id=next(message_ids), date=datetime.now(UTC), chat=chat,
-                               from_user=bot_user, reply_markup=method.reply_markup, text=method.text)
+                               from_user=bot_user, reply_markup=method.reply_markup,
+                               text=method.text if isinstance(method, SendMessage) else None,
+                               caption=method.caption if isinstance(method, SendPhoto) else None)
                 if method.reply_markup is not None:
                     posts[id(method)] = post
                 return post
@@ -73,9 +76,9 @@ async def transfer_bot(sessionmaker):
             return [call.args[1] for call in requests.await_args_list]
 
         async def send(*, role="administrator", text="转账 2.5", message_id=8, update_id=1,
-                       fail_dm=False, recipient_role="member"):
+                       fail_dm=False, recipient_role="member", topic=None):
             message = Message(message_id=message_id, date=datetime.now(UTC), chat=_GROUP, from_user=_ADMIN,
-                              text=text, reply_to_message=target)
+                              text=text, reply_to_message=target, message_thread_id=topic, is_topic_message=bool(topic))
             return await feed(Update(update_id=update_id, message=message), _ADMIN, role, fail_dm, recipient_role)
 
         async def press(prompt, label, *, actor=_ADMIN, role="administrator", fail_dm=False):
@@ -232,14 +235,15 @@ async def test_delivered_button_can_recover_if_its_binding_was_interrupted(trans
 
 
 async def test_ordinary_member_can_tip_only_within_current_balance(transfer_bot, sessionmaker):
-    calls = await transfer_bot(text="打赏 2", role="member")
-    receipt, = [m for m in calls if isinstance(m, SendMessage)]
-    assert receipt.chat_id == GROUP_ID and "2 积分，已到账" in receipt.text
+    calls = await transfer_bot(text="打赏 2", role="member", topic=6)
+    receipt, = [m for m in calls if isinstance(m, (SendPhoto, SendMessage))]
+    assert isinstance(receipt, SendPhoto) and receipt.message_thread_id == 6
+    assert receipt.chat_id == GROUP_ID and "2 积分，已到账" in receipt.caption
     assert receipt.reply_parameters.message_id == 7 and receipt.reply_parameters.allow_sending_without_reply
     assert [(m.chat_id, m.message_id) for m in calls if isinstance(m, DeleteMessage)] == [(GROUP_ID, 8)]
-    assert calls.index(receipt) < next(i for i, call in enumerate(calls) if isinstance(call, DeleteMessage))
+    assert next(i for i, call in enumerate(calls) if isinstance(call, DeleteMessage)) < calls.index(receipt)
     replay = await transfer_bot(text="打赏 2", role="member", update_id=2)
-    assert not any(isinstance(m, SendMessage) for m in replay)
+    assert not any(isinstance(m, (SendMessage, SendPhoto)) for m in replay)
     refused = await transfer_bot(text="打赏 2", role="member", message_id=9)
     assert any(isinstance(m, SendMessage) and "1.6 分" in m.text for m in refused)
     absent = await transfer_bot(text="打赏 0.5", role="left", message_id=10)
@@ -248,6 +252,67 @@ async def test_ordinary_member_can_tip_only_within_current_balance(transfer_bot,
     assert any(isinstance(m, SendMessage) and "仍在群里" in m.text for m in departed)
     async with sessionmaker() as s:
         assert [await points.balance(s, uid) for uid in (_ADMIN.id, _RECIPIENT.id)] == [80, 20]
+
+
+async def test_paid_tip_survives_rate_limit_and_concurrent_delivery_retry(sessionmaker):
+    key = (GROUP_ID, 8)
+    async with points.write() as session:
+        await points.change(session, _ADMIN.id, 100, "initial", "测试")
+    receipt = PendingTipReceipt(chat_id=GROUP_ID, command_id=8, reply_to_id=7, message_thread_id=6, caption="到账")
+    assert await points.tip(*key, _ADMIN.id, _RECIPIENT.id, 20, receipt=receipt)
+    async with sessionmaker() as session:
+        assert await session.get(ScheduledGroupDeletion, key) is not None
+    limited = TelegramRetryAfter(SendPhoto(chat_id=GROUP_ID, photo="photo"), "busy", 60)
+    bot = SimpleNamespace(id=73, send_photo=AsyncMock(side_effect=[limited, SimpleNamespace(photo=[])]),
+                          delete_message=AsyncMock())
+    scheduler = GiveawayScheduler(bot)
+    await tip_receipts.deliver(bot, scheduler, *key)
+    await tip_receipts.retry_due(bot, scheduler)
+    bot.send_photo.assert_awaited_once()
+    bot.delete_message.assert_awaited_once_with(chat_id=GROUP_ID, message_id=8)
+    async with sessionmaker.begin() as session:
+        pending = await session.get(PendingTipReceipt, key)
+        assert pending.retry_at >= datetime.now(UTC) + timedelta(seconds=55)
+        pending.retry_at = datetime.now(UTC) - timedelta(seconds=1)
+    await asyncio.gather(tip_receipts.retry_due(bot, scheduler), tip_receipts.retry_due(bot, scheduler))
+    assert bot.send_photo.await_count == 2
+    bot.delete_message.assert_awaited_once_with(chat_id=GROUP_ID, message_id=8)
+    assert not await points.tip(*key, _ADMIN.id, _RECIPIENT.id, 20)
+    async with sessionmaker() as session:
+        assert [await points.balance(session, uid) for uid in (_ADMIN.id, _RECIPIENT.id)] == [80, 20]
+        assert await session.get(PendingTipReceipt, key) is None
+        assert await session.get(ScheduledGroupDeletion, key) is None
+
+
+@pytest.mark.parametrize("reason", ["kicked", "missing", "late"])
+async def test_tip_receipt_stops_for_unreachable_chat_or_after_deadline(sessionmaker, reason):
+    key = (GROUP_ID, 8)
+    async with points.write() as session:
+        await points.change(session, _ADMIN.id, 100, "initial", "测试")
+    receipt = PendingTipReceipt(chat_id=GROUP_ID, command_id=8, reply_to_id=7, caption="已到账")
+    await points.tip(*key, _ADMIN.id, _RECIPIENT.id, 20, receipt=receipt)
+    method = SendPhoto(chat_id=GROUP_ID, photo="photo")
+    error = {
+        "kicked": TelegramForbiddenError(method, "Forbidden: bot was kicked from the supergroup chat"),
+        "missing": TelegramBadRequest(method, "Bad Request: chat not found"),
+        "late": TelegramRetryAfter(method, "busy", 3 * 86400),
+    }[reason]
+    bot = SimpleNamespace(id=73, send_photo=AsyncMock(side_effect=error), delete_message=AsyncMock())
+    scheduler = GiveawayScheduler(bot)
+    await tip_receipts.retry_due(bot, scheduler)
+    bot.delete_message.assert_awaited_once_with(chat_id=GROUP_ID, message_id=8)
+    if reason == "late":
+        async with sessionmaker.begin() as session:
+            pending = await session.get(PendingTipReceipt, key)
+            entry = await session.get(PointsEntry, f"tip:{GROUP_ID}:8:out")
+            assert pending.retry_at == entry.created_at + timedelta(hours=48)
+            entry.created_at -= timedelta(days=3)
+            pending.retry_at = datetime.now(UTC) - timedelta(seconds=1)
+    await tip_receipts.retry_due(bot, scheduler)
+    bot.send_photo.assert_awaited_once()
+    async with sessionmaker() as session:
+        assert await session.get(PendingTipReceipt, key) is None
+        assert [await points.balance(session, uid) for uid in (_ADMIN.id, _RECIPIENT.id)] == [80, 20]
 
 
 async def test_concurrent_tips_count_receipts_across_senders_and_reset_at_beijing_midnight(sessionmaker, monkeypatch):

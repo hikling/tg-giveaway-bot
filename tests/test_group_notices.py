@@ -9,7 +9,7 @@ import pytest
 from aiogram import Bot, Dispatcher
 from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
-from aiogram.methods import DeleteMessage, PinChatMessage, SendMessage
+from aiogram.methods import DeleteMessage, DeleteMessages, PinChatMessage, SendMessage
 from aiogram.types import Chat, Message, Update, User
 from sqlalchemy import select
 
@@ -18,18 +18,89 @@ from bot.db.models import (
     GiveawayPost,
     GiveawayStatus,
     PendingGroupDeletion,
+    PointsGroup,
     ScheduledGroupDeletion,
 )
-from bot.db.repo import add_admin, log_winners
+from bot.db.repo import add_admin, ban_user, log_winners
 from bot.filters import admin as admin_filter
 from bot.handlers import build_router
 from bot.handlers import start as start_handler
+from bot.main import build_dispatcher
+from bot.service_scope import GROUP_ID
+from bot.services import points
 from bot.services import prize as prize_service
 from bot.services import scheduler as scheduler_module
 from bot.services.scheduler import GiveawayScheduler
 
 _USER = User(id=1001, is_bot=False, first_name="Alice")
 _GROUP = Chat(id=-1001234, type=ChatType.SUPERGROUP)
+
+
+async def test_checkin_expires_inputs_and_receipts_after_restart_even_when_ineligible(sessionmaker, monkeypatch):
+    now = datetime.now(UTC)
+    chat = Chat(id=GROUP_ID, type=ChatType.SUPERGROUP)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr(scheduler_module, "datetime", Clock)
+    replies = []
+    deleted = set()
+
+    async with Bot("777000:fake-token") as bot:
+        dp = build_dispatcher(bot)
+        dp["scheduler"] = GiveawayScheduler(bot)
+        bot.get_chat_member = AsyncMock(return_value=SimpleNamespace(status="member"))
+
+        async def transport(_bot, method, **kwargs):
+            if isinstance(method, SendMessage):
+                mid = method.reply_parameters.message_id
+                assert method.reply_parameters.allow_sending_without_reply
+                replies.append((mid, method.text))
+                return Message(chat=chat, message_id=100 + mid, date=now)
+            if isinstance(method, DeleteMessage):
+                deleted.add(method.message_id)
+            else:
+                assert isinstance(method, DeleteMessages)
+                deleted.update(method.message_ids)
+            return True
+
+        bot.session.make_request = transport
+
+        async def signin(mid, uid=8, **kwargs):
+            msg = Message(message_id=mid, chat=chat, date=now, from_user=User(id=uid, is_bot=False, first_name="群友"),
+                          text="签到", **kwargs)
+            await dp.feed_update(bot, Update(update_id=mid, message=msg))
+
+        await signin(1)  # Inactive group
+        async with sessionmaker.begin() as s:
+            s.add(PointsGroup(chat_id=GROUP_ID, enabled_at=now - timedelta(seconds=1)))
+            await ban_user(s, 9)
+        await signin(2, uid=9)
+        bot.get_chat_member.side_effect = TimeoutError
+        await signin(3, uid=10)
+        bot.get_chat_member.side_effect = None
+        await signin(4)
+        await signin(5)
+        await signin(6, forward_origin={"type": "hidden_user", "sender_user_name": "转发", "date": 1})
+        assert [mid for mid, _ in replies] == [4, 5]
+        assert "+0.5 分" in replies[0][1] and "已经签到过了" in replies[1][1]
+        async with sessionmaker() as s:
+            assert await points.balance(s, 8) == points.CHECKIN_REWARD_UNITS
+            assert await points.balance(s, 9) == await points.balance(s, 10) == 0
+        expected = {1, 2, 3, 4, 5, 104, 105}
+        restarted = GiveawayScheduler(bot)
+        await restarted.restore_from_db()
+        jobs = restarted._scheduler.get_jobs()
+        assert {job.kwargs["message_id"] for job in jobs} == expected
+        assert all(job.trigger.run_date == now + timedelta(seconds=15) for job in jobs)
+        now += timedelta(seconds=15)
+        await asyncio.gather(*(job.func(**job.kwargs) for job in jobs))
+        assert deleted == expected
+        async with sessionmaker() as s:
+            assert list(await s.scalars(select(ScheduledGroupDeletion))) == []
 
 
 async def test_concurrent_cleanup_batches_messages_and_persists_failed_batch(sessionmaker):
@@ -44,6 +115,40 @@ async def test_concurrent_cleanup_batches_messages_and_persists_failed_batch(ses
         rows = (await session.scalars(select(PendingGroupDeletion))).all()
         assert {row.message_id for row in rows} == set(range(1, 41))
         assert len({row.retry_at for row in rows}) == 1
+
+
+async def test_deleted_after_group_rights_restored_without_delaying_receipts(sessionmaker, bot, monkeypatch):
+    now = datetime.now(UTC)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr(scheduler_module, "datetime", Clock)
+    method = DeleteMessage(chat_id=_GROUP.id, message_id=8)
+    no_rights = TelegramBadRequest(method, "message can't be deleted")
+    bot.delete_message = AsyncMock(side_effect=[no_rights, True])
+    scheduler = GiveawayScheduler(bot)
+    await scheduler.delete_group_message(_GROUP.id, 8)
+    restarted = GiveawayScheduler(bot)
+    await restarted.restore_from_db()
+    # The bot may delete its own receipt even without rights to delete the command.
+    await restarted.delete_group_message(_GROUP.id, 9)
+    assert bot.delete_message.await_args.kwargs["message_id"] == 9
+    bot.delete_messages = AsyncMock(side_effect=[no_rights, True])
+    await restarted.retry_group_deletions()
+    bot.delete_messages.assert_not_awaited()
+    now += scheduler_module._PERMISSION_RETRY_DELAY
+    await restarted.retry_group_deletions()
+    async with sessionmaker() as session:
+        row = await session.get(PendingGroupDeletion, (_GROUP.id, 8))
+        assert row.permission_retry and row.retry_at == now + scheduler_module._PERMISSION_RETRY_DELAY
+    now += scheduler_module._PERMISSION_RETRY_DELAY
+    await restarted.retry_group_deletions()
+    async with sessionmaker() as session:
+        assert await session.get(PendingGroupDeletion, (_GROUP.id, 8)) is None
+    assert bot.delete_messages.await_count == 2
 
 
 async def _feed_message(bot: Bot, scheduler: GiveawayScheduler, chat: Chat, text: str) -> None:
@@ -362,7 +467,7 @@ async def test_bad_message_does_not_discard_its_neighbors_and_network_errors_ret
         session.add_all([PendingGroupDeletion(chat_id=_GROUP.id, message_id=mid, retry_at=now,
                                               expires_at=now + timedelta(hours=2)) for mid in (1, 2, 3)])
     method = DeleteMessage(chat_id=_GROUP.id, message_id=2)
-    bad = TelegramBadRequest(method=method, message="message can't be deleted")
+    bad = TelegramBadRequest(method=method, message="message to delete not found")
     bot.delete_messages = AsyncMock(side_effect=[bad, True, bad, TimeoutError()])
     scheduler = GiveawayScheduler(bot)
     await scheduler.restore_from_db()
