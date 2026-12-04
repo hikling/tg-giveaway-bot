@@ -354,6 +354,7 @@ class BeggingRequest(Base):
     opened_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
     rejected_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
     decline_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    decline_history: Mapped[str | None] = mapped_column(Text)
     receipt_text: Mapped[str | None] = mapped_column(Text)
     receipt_due: Mapped[datetime | None] = mapped_column(UTCDateTime, index=True)
 

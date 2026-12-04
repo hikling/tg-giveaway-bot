@@ -71,6 +71,7 @@ _LIGHTWEIGHT_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("begging_requests", "rejected_at", "DATETIME"),
     ("begging_requests", "decline_count", "INTEGER NOT NULL DEFAULT 0"),
     ("begging_requests", "receipt_text", "TEXT"),
+    ("begging_requests", "decline_history", "TEXT"),
     ("begging_declines", "actor_id", "BIGINT"),
     ("begging_declines", "retry_notice", "BOOLEAN NOT NULL DEFAULT 0"),
     ("points_accounts", "partner_id", "INTEGER REFERENCES points_accounts(id)"),
@@ -158,6 +159,14 @@ async def _apply_lightweight_migrations(conn) -> None:
         if column in existing:
             continue
         await conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {column} {ddl_type}")
+        if table == "begging_requests" and column == "decline_history":
+            # Old votes have no saved wording. Refresh open panels and settle those already at two.
+            await conn.exec_driver_sql(
+                "UPDATE begging_requests SET receipt_due=strftime('%Y-%m-%d %H:%M:%f000','now'), "
+                "rejected_at=CASE WHEN decline_count >= 2 THEN strftime('%Y-%m-%d %H:%M:%f000','now') END, "
+                "decline_history=CASE WHEN decline_count > 0 THEN '升级前已有 ' || decline_count || ' 位群友选择不施舍。' END "
+                "WHERE panel_id IS NOT NULL AND donor_id IS NULL AND rejected_at IS NULL"
+            )
         if table == "poetry_attempts" and column == "expires_at":
             # 升级前已发出的旧题统一获得60秒作答时间，仅在首次添加列时执行。
             await conn.exec_driver_sql(
