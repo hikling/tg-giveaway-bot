@@ -364,6 +364,7 @@ class PointsRedPacket(Base):
     sender_name: Mapped[str] = mapped_column(String(64))
     blessing: Mapped[str | None] = mapped_column(String(160))
     passphrase: Mapped[str | None] = mapped_column(String(64))
+    balance_based_mines: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     amounts: Mapped[list[int]] = mapped_column(JSON)
     claims: Mapped[list[dict]] = mapped_column(JSON, default=list)
     expires_at: Mapped[datetime] = mapped_column(UTCDateTime)

@@ -51,24 +51,34 @@ async def test_mine_counts_at_tier_boundaries(sessionmaker, shares, mines):
     assert f"{shares - mines} 份奖励 · {mines} 个雷包" in red_packets.render(packet)[0]
 
 
-@pytest.mark.parametrize(("balance", "expected"), [(1, 1), (3, 3), (100, 6)])
-async def test_passphrase_mine_uses_live_balance_and_total_cap_only_once(sessionmaker, monkeypatch, balance, expected):
-    await fund_host(23)  # 30% of 2.3 points rounds down to 0.6 points.
+@pytest.mark.parametrize(("balance", "pick_max", "expected"), [
+    (1, True, 0), (2, True, 0), (3, True, 0), (4, True, 1), (7, True, 1),
+    (8, True, 2), (100, True, 25), (100, False, 1),
+])
+async def test_passphrase_mine_uses_quarter_of_live_balance_only_once(sessionmaker, monkeypatch, balance, pick_max, expected):
+    await fund_host(23)
     await fund_players([50], 100)
     monkeypatch.setattr(red_packets.secrets, "randbelow", lambda limit: 0)
     packet = await open_phrase(shares=2, units=23)
     await red_packets.bind_message(packet.id, 10)
-    assert packet.amounts == [0, 23]
+    assert packet.balance_based_mines and packet.amounts == [0, 23]
     if balance < 100:
         async with points.write() as s:
             await points.change(s, 50, balance - 100, "spent", "测试")
-    monkeypatch.setattr(red_packets.secrets, "randbelow", lambda limit: limit - 1)
+    monkeypatch.setattr(red_packets.secrets, "randbelow", lambda limit: limit - 1 if pick_max else 0)
     assert all(await asyncio.gather(*(claim(packet, 50, mid) for mid in range(11, 19))))
     assert await claim(packet, 51, 19)  # The balance requirement also applies to a remaining reward.
     async with sessionmaker() as s:
         row = await s.get(PointsRedPacket, packet.id)
         assert row.closed is None and len(row.claims) == 1
         assert row.claims[0]["units"] == -expected and row.claims[0]["slot"] == 0
+        entry = await s.get(PointsEntry, f"red-packet:{packet.id}:grab:0")
+        if expected:
+            assert entry.units == -expected and entry.reason == "红包踩雷回收"
+        else:
+            text, _ = red_packets.render(row)
+            assert "💥 踩雷 扣 0 分" in text and "+0 分" not in text
+            assert entry is None
         assert await points.balance(s, 50) == balance - expected
         assert await points.balance(s, HOST) == 0
         assert red_packets.unclaimed_units(row) == 23
@@ -82,7 +92,7 @@ async def test_passphrase_mine_uses_live_balance_and_total_cap_only_once(session
 async def test_concurrent_claims_conserve_points_and_cleanup_only_live_inputs(sessionmaker):
     await fund_host()
     players = range(200, 240)
-    await fund_players([65, 66, *players])
+    await fund_players([65, 66, *players], units=4)
     packet = await open_phrase(shares=21)
     assert sum(packet.amounts) == 200 and packet.amounts.count(0) == 3
     assert await open_phrase() is None
@@ -114,9 +124,9 @@ async def test_concurrent_claims_conserve_points_and_cleanup_only_live_inputs(se
         assert sum(c["units"] for c in row.claims if c["units"] > 0) == 200
         assert [c["units"] for c in row.claims if c["units"] < 0] == [-1, -1, -1]
         for c in row.claims:
-            assert await points.balance(s, c["user_id"]) == 1 + c["units"]
+            assert await points.balance(s, c["user_id"]) == 4 + c["units"]
         assert await points.balance(s, HOST) == await points.balance(s, 67) == 0
-        assert await points.balance(s, 65) == 1
+        assert await points.balance(s, 65) == 4
         payouts = await s.scalars(select(PointsEntry).where(PointsEntry.key.like(f"red-packet:{packet.id}:grab:%")))
         records = {entry.user_id: (entry.units, entry.reason) for entry in payouts}
         assert records == {c["user_id"]: (c["units"], "红包踩雷回收" if c["units"] < 0 else "抢红包") for c in row.claims}
@@ -188,23 +198,23 @@ async def test_exact_phrase_routing_membership_panel_and_post_completion_chat(se
         for method in [*sends, *edits]:
             assert "\n\n<b>今晚  吃 &lt;火锅&gt;</b>\n\n" in method.text
             assert "1 份奖励 · 1 个雷包" in method.text and method.reply_markup is None
-        assert "余额至少 0.1 分" in sends[0].text and "最多扣 0.1 分" in sends[0].text
+        assert "余额至少 0.1 分" in sends[0].text and "25%" in sends[0].text
         assert "已领 1/2" in edits[0].text and "&lt;甲&gt;　+0.4 分" in edits[0].text
-        assert "&lt;甲&gt;　💥 踩雷 -0.1 分" in edits[1].text and "已领完" in edits[1].text
+        assert "&lt;甲&gt;　💥 踩雷 扣 0 分" in edits[1].text and "已领完" in edits[1].text
         deleted = {m.message_id for m in seen if isinstance(m, DeleteMessage)}
         for method in seen:
             if isinstance(method, DeleteMessages):
                 deleted.update(method.message_ids)
         assert deleted == {1, 11, 16, 17, 19}
         async with sessionmaker() as s:
-            assert await points.balance(s, 51) == 5 and await points.balance(s, 54) == 0
+            assert await points.balance(s, 51) == 5 and await points.balance(s, 54) == 1
             assert await points.balance(s, 52) == 0 and await points.balance(s, 53) == 1
             assert await s.scalar(select(func.count()).select_from(ScheduledGroupDeletion)) == 0
 
 
 async def test_restore_expiry_and_reuse_of_same_phrase(sessionmaker, monkeypatch):
     await fund_host(204)
-    await fund_players([50, 51, 52])
+    await fund_players([50, 51, 52], units=4)
     monkeypatch.setattr(red_packets.secrets, "randbelow", lambda limit: min(1, limit - 1))
     packet = await open_phrase()
     assert packet.amounts[0] > 0 and packet.amounts[1] == 0
@@ -225,7 +235,7 @@ async def test_restore_expiry_and_reuse_of_same_phrase(sessionmaker, monkeypatch
     assert "已退回" in edits.edit_message_text.await_args.kwargs["text"]
     async with sessionmaker() as s:
         assert await points.balance(s, HOST) == 204 - packet.amounts[0]
-        assert await points.balance(s, 51) == 0
+        assert await points.balance(s, 51) == 3
         refund = await s.get(PointsEntry, f"red-packet:{packet.id}:refund")
         assert refund.units == 200 - packet.amounts[0]
     replacement = await open_phrase(command_id=15, units=4, shares=2)
@@ -261,11 +271,12 @@ async def test_restart_after_last_mine_restores_panel_and_input_cleanup(sessionm
         job.kwargs["message_id"] for job in jobs
     ]
     assert "已领完" in bot.edit_message_text.await_args.kwargs["text"]
-    assert "💥 踩雷 -0.1 分" in bot.edit_message_text.await_args.kwargs["text"]
+    assert "💥 踩雷 扣 0 分" in bot.edit_message_text.await_args.kwargs["text"]
     assert red_packets.match_passphrase(GROUP_ID, 13, PHRASE) is None
     async with sessionmaker() as s:
         assert await points.balance(s, 55) == 5
-        assert await points.balance(s, 56) == 0
+        assert await points.balance(s, 56) == 1
+        assert await s.get(PointsEntry, f"red-packet:{packet.id}:grab:1") is None
         assert await s.scalar(select(func.count()).select_from(ScheduledGroupDeletion)) == 0
 
 
@@ -313,6 +324,35 @@ async def test_upgrade_preserves_live_button_packet(sessionmaker):
         row = await s.get(PointsRedPacket, ordinary.id)
         assert row.passphrase is None and row.amounts == ordinary.amounts
         assert red_packets.render(row)[1] is not None
+
+
+@pytest.mark.parametrize(("balance", "deduction"), [(2, 0), (7, 1), (100, 6)])
+async def test_upgrade_of_live_passphrase_enforces_both_caps(sessionmaker, monkeypatch, balance, deduction):
+    await fund_host(23)
+    await fund_players([50], units=balance)
+    monkeypatch.setattr(red_packets.secrets, "randbelow", lambda limit: 0)
+    packet = await open_phrase(shares=2, units=23)
+    await red_packets.bind_message(packet.id, 10)
+    async with base.get_engine().begin() as conn:
+        await conn.exec_driver_sql("ALTER TABLE points_red_packets DROP COLUMN balance_based_mines")
+        await base._apply_lightweight_migrations(conn)
+    red_packets._active_phrases.cache_clear()
+    await red_packets.restore_passphrases()
+    bot = SimpleNamespace(edit_message_text=AsyncMock())
+    await red_packets.sweep(bot)
+    bot.edit_message_text.assert_awaited_once()
+    panel = bot.edit_message_text.await_args.kwargs["text"]
+    assert "25%" in panel and "最多扣 0.6 分" in panel
+    async with base.get_engine().begin() as conn:
+        await base._apply_lightweight_migrations(conn)
+    await red_packets.sweep(bot)
+    bot.edit_message_text.assert_awaited_once()
+    monkeypatch.setattr(red_packets.secrets, "randbelow", lambda limit: limit - 1)
+    assert await claim(packet, 50, 11)
+    async with sessionmaker() as s:
+        row = await s.get(PointsRedPacket, packet.id)
+        assert not row.balance_based_mines and row.claims[0]["units"] == -deduction
+        assert await points.balance(s, 50) == balance - deduction
 
 
 async def test_pre_upgrade_single_share_passphrase_keeps_its_promised_payout(sessionmaker):

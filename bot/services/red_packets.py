@@ -97,7 +97,6 @@ def _validate_passphrase(phrase: str, shares: int, units: int) -> None:
         raise points.RuleError("这条口令是机器人的群指令，请换一句。")
     if not 2 <= shares <= MAX_PASSPHRASE_SHARES:
         raise points.RuleError(f"口令红包须发 2～{MAX_PASSPHRASE_SHARES} 份，至少留一份奖励。")
-    # With whole tenths, a pot needs at least four units to fund a real 30%-capped penalty.
     minimum_units = max(shares, 4)
     if not minimum_units <= units <= 100_000:
         raise points.RuleError(f"发 {shares} 份口令红包，总额须为 {points.fmt(minimum_units)}～10000 积分。")
@@ -146,6 +145,7 @@ async def open_packet(chat_id: int, command_id: int, sender_id: int, sender_name
         packet = PointsRedPacket(
             chat_id=chat_id, command_id=command_id, sender_id=sender_id, sender_name=sender_name[:64],
             amounts=amounts, expires_at=now + LIFETIME, blessing=blessing, passphrase=passphrase,
+            balance_based_mines=passphrase is not None,
         )
         session.add(packet)
         await session.flush()
@@ -255,10 +255,14 @@ async def grab(packet_id: int, chat_id: int, message_id: int, slot: int, user_id
 async def _record_claim(session, packet: PointsRedPacket, slot: int, user_id: int, name: str, available: int) -> int:
     amount = packet.amounts[slot]
     if amount == 0:
-        limit = min(available, _mine_limit(sum(packet.amounts)))
-        amount = -(1 + secrets.randbelow(limit))
-    reason = "红包踩雷回收" if amount < 0 else "抢红包"
-    await points.change(session, user_id, amount, f"red-packet:{packet.id}:grab:{slot}", reason)
+        limit = available // 4 if packet.passphrase is not None else available
+        if not packet.balance_based_mines:
+            # Button packets and earlier passphrase panels advertised a cap based on the pot.
+            limit = min(limit, _mine_limit(sum(packet.amounts)))
+        amount = -(1 + secrets.randbelow(limit)) if limit else 0
+    if amount:
+        reason = "红包踩雷回收" if amount < 0 else "抢红包"
+        await points.change(session, user_id, amount, f"red-packet:{packet.id}:grab:{slot}", reason)
     packet.claims = [*packet.claims, {"slot": slot, "user_id": user_id, "name": name[:48], "units": amount}]
     if len(packet.claims) == len(packet.amounts):
         packet.closed = "full"
@@ -314,13 +318,20 @@ def _render_passphrase(packet: PointsRedPacket) -> str:
     if mines:
         lines.append(f"💣 {count - mines} 份奖励 · {mines} 个雷包")
         if packet.closed is None:
-            lines.append(f"踩雷随机扣分，最多扣 {points.fmt(_mine_limit(total))} 分，以本人余额为限。")
+            lines.append("踩雷随机扣分，上限为领取前可用积分的 25%，向下取整到 0.1 分。")
+            if not packet.balance_based_mines:
+                lines.append(f"本红包还受原上限约束，单次最多扣 {points.fmt(_mine_limit(total))} 分。")
     if packet.claims:
         lines.extend(["", "领取记录"])
         for claim in packet.claims:
             name = " ".join(claim["name"].split()) or "群友"
             amount = claim["units"]
-            delta = f"💥 踩雷 {points.fmt(amount)} 分" if amount < 0 else f"+{points.fmt(amount)} 分"
+            if amount > 0:
+                delta = f"+{points.fmt(amount)} 分"
+            elif amount < 0:
+                delta = f"💥 踩雷 {points.fmt(amount)} 分"
+            else:
+                delta = "💥 踩雷 扣 0 分"
             lines.append(f"• {esc(name)}　{delta}")
     lines.append("")
     if packet.closed == "full":

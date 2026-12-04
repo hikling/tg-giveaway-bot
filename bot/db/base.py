@@ -68,6 +68,7 @@ _LIGHTWEIGHT_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("points_groups", "enabled_at", "DATETIME"),
     ("points_red_packets", "blessing", "VARCHAR(160)"),
     ("points_red_packets", "passphrase", "VARCHAR(64)"),
+    ("points_red_packets", "balance_based_mines", "BOOLEAN NOT NULL DEFAULT 0"),
     ("points_accounts", "partner_id", "INTEGER REFERENCES points_accounts(id)"),
     ("join_gate_restrictions", "expires_at", "DATETIME"),
     ("join_gate_restrictions", "retry_at", "DATETIME"),
@@ -153,6 +154,12 @@ async def _apply_lightweight_migrations(conn) -> None:
         if column in existing:
             continue
         await conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {column} {ddl_type}")
+        if table == "points_red_packets" and column == "balance_based_mines":
+            # Refresh existing panels once, respecting pending Telegram retry deadlines.
+            await conn.exec_driver_sql(
+                "UPDATE points_red_packets SET refresh_after=CURRENT_TIMESTAMP "
+                "WHERE passphrase IS NOT NULL AND closed IS NULL AND message_id IS NOT NULL AND refresh_after IS NULL"
+            )
         if table == "poetry_attempts" and column == "expires_at":
             # 升级前已发出的旧题统一获得60秒作答时间，仅在首次添加列时执行。
             await conn.exec_driver_sql(
