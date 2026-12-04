@@ -133,8 +133,49 @@ async def test_concurrent_claims_conserve_points_and_cleanup_only_live_inputs(se
         queued = set(await s.scalars(select(ScheduledGroupDeletion.message_id)))
         assert queued == {1, *range(11, 21), *accepted}
         text, keyboard = red_packets.render(row)
-        assert keyboard is None and "已领 21/21" in text and "已领完" in text and text.count("•") == 21
+        assert keyboard is None and "已领 21/21" in text
+        ranked = sorted(row.claims, key=lambda c: c["units"], reverse=True)
+        results = text.split("🏆 红包已领完 · 领取排行\n")[1].splitlines()
+        assert [line.split("　")[0] for line in results] == [
+            f"{place}. {c['name']}" for place, c in enumerate(ranked, 1)
+        ]
         assert "18 份奖励 · 3 个雷包" in text and text.count("💥 踩雷 -0.1 分") == 3
+
+
+def test_passphrase_ranks_only_at_close_and_preserves_claim_history():
+    # The three mine slots have nominal value zero but three different settled payouts.
+    amounts = [0, 12, 0, 12, 0, 31] + [1] * 15
+    payouts = [("扣三", -3), ("先领<&>", 12), ("免扣", 0), ("后领", 12), ("扣一", -1), ("最高", 31)]
+    packet = PointsRedPacket(
+        sender_id=HOST, sender_name="小林", passphrase="A</blockquote> & B", amounts=amounts,
+        claims=[{"slot": slot, "name": name, "units": units, "user_id": 100 + slot}
+                for slot, (name, units) in enumerate(payouts)],
+    )
+    active, _ = red_packets.render(packet)
+    assert "<blockquote><b>A&lt;/blockquote&gt; &amp; B</b></blockquote>" in active
+    assert active.count("<blockquote>") == active.count("</blockquote>") == 1
+    assert [line for line in active.splitlines() if line.startswith("• ")] == [
+        "• 扣三　💥 踩雷 -0.3 分", "• 先领&lt;&amp;&gt;　+1.2 分", "• 免扣　💥 踩雷 扣 0 分",
+        "• 后领　+1.2 分", "• 扣一　💥 踩雷 -0.1 分", "• 最高　+3.1 分",
+    ]
+    assert "领取记录" in active and "领取排行" not in active
+
+    packet.closed = "expired"
+    ended, _ = red_packets.render(packet)
+    assert "领取排行" in ended and "已过期，剩余 1.5 积分已退回。" in ended
+    assert [line for line in ended.splitlines() if line[:1].isdigit()] == [
+        "1. 最高　+3.1 分", "2. 先领&lt;&amp;&gt;　+1.2 分", "3. 后领　+1.2 分", "4. 免扣　💥 踩雷 扣 0 分",
+        "5. 扣一　💥 踩雷 -0.1 分", "6. 扣三　💥 踩雷 -0.3 分",
+    ]
+    assert [(c["name"], c["units"]) for c in packet.claims] == payouts
+
+
+def test_expired_unclaimed_passphrase_shows_refund_without_empty_ranking():
+    packet = PointsRedPacket(sender_id=HOST, sender_name="小林", passphrase=PHRASE,
+                             amounts=[10, 0], claims=[], closed="expired")
+    text, keyboard = red_packets.render(packet)
+    assert "领取排行" not in text and "领取记录" not in text
+    assert keyboard is None and "已过期，剩余 1 积分已退回。" in text
 
 
 async def test_exact_phrase_routing_membership_panel_and_post_completion_chat(sessionmaker, monkeypatch):
@@ -196,7 +237,8 @@ async def test_exact_phrase_routing_membership_panel_and_post_completion_chat(se
         edits = [m for m in seen if isinstance(m, EditMessageText)]
         assert [m.message_id for m in edits] == [10, 10]
         for method in [*sends, *edits]:
-            assert "\n\n<b>今晚  吃 &lt;火锅&gt;</b>\n\n" in method.text
+            assert "<blockquote><b>今晚  吃 &lt;火锅&gt;</b></blockquote>" in method.text
+            assert method.text.count("<blockquote>") == method.text.count("</blockquote>") == 1
             assert "1 份奖励 · 1 个雷包" in method.text and method.reply_markup is None
         assert "余额至少 0.1 分" in sends[0].text and "25%" in sends[0].text
         assert "已领 1/2" in edits[0].text and "&lt;甲&gt;　+0.4 分" in edits[0].text

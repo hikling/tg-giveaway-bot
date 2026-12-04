@@ -312,7 +312,8 @@ def _render_passphrase(packet: PointsRedPacket) -> str:
     mines = packet.amounts.count(0)
     sender = user_mention(packet.sender_id, " ".join(packet.sender_name.split()))
     lines = [
-        f"🧧 {sender}的口令红包", "", "🔑 领取口令", "", f"<b>{esc(packet.passphrase)}</b>", "",
+        f"🧧 {sender}的口令红包", "", "🔑 领取口令",
+        f"<blockquote><b>{esc(packet.passphrase)}</b></blockquote>", "",
         f"总额：{points.fmt(total)} 积分 · 已领 {len(packet.claims)}/{count} 份",
     ]
     if mines:
@@ -321,29 +322,34 @@ def _render_passphrase(packet: PointsRedPacket) -> str:
             lines.append("踩雷随机扣分，上限为领取前可用积分的 25%，向下取整到 0.1 分。")
             if not packet.balance_based_mines:
                 lines.append(f"本红包还受原上限约束，单次最多扣 {points.fmt(_mine_limit(total))} 分。")
-    if packet.claims:
-        lines.extend(["", "领取记录"])
-        for claim in packet.claims:
-            name = " ".join(claim["name"].split()) or "群友"
-            amount = claim["units"]
-            if amount > 0:
-                delta = f"+{points.fmt(amount)} 分"
-            elif amount < 0:
-                delta = f"💥 踩雷 {points.fmt(amount)} 分"
-            else:
-                delta = "💥 踩雷 扣 0 分"
-            lines.append(f"• {esc(name)}　{delta}")
-    lines.append("")
+    claims = packet.claims
     if packet.closed == "full":
-        lines.append("🧧 已领完")
-    elif packet.closed:
+        lines.extend(["", "🏆 红包已领完 · 领取排行"])
+    elif packet.closed and claims:
+        lines.extend(["", "领取排行"])
+    elif claims:
+        lines.extend(["", "领取记录"])
+    if packet.closed:
+        claims = sorted(claims, key=lambda claim: claim["units"], reverse=True)
+    for position, claim in enumerate(claims, 1):
+        name = " ".join(claim["name"].split()) or "群友"
+        amount = claim["units"]
+        if amount > 0:
+            delta = f"+{points.fmt(amount)} 分"
+        elif amount < 0:
+            delta = f"💥 踩雷 {points.fmt(amount)} 分"
+        else:
+            delta = "💥 踩雷 扣 0 分"
+        prefix = f"{position}." if packet.closed else "•"
+        lines.append(f"{prefix} {esc(name)}　{delta}")
+    if packet.closed and packet.closed != "full":
         label = "已过期" if packet.closed == "expired" else "已终止"
-        lines.append(f"{label}，剩余 {points.fmt(unclaimed_units(packet))} 积分已退回。")
-    else:
+        lines.extend(["", f"{label}，剩余 {points.fmt(unclaimed_units(packet))} 积分已退回。"])
+    elif packet.closed is None:
         rules = "每人限领一次 · 10 分钟有效"
         if mines:
             rules += " · 余额至少 0.1 分"
-        lines.extend(["在本群发送上方完整口令即可领取。", rules])
+        lines.extend(["", "在本群发送上方完整口令即可领取。", rules])
     return "\n".join(lines)
 
 
