@@ -335,6 +335,27 @@ class PointsTransferRequest(Base):
     status: Mapped[str] = mapped_column(String(10), default="pending")
 
 
+class BeggingRequest(Base):
+    __tablename__ = "begging_requests"
+    __table_args__ = (UniqueConstraint("chat_id", "command_id"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    chat_id: Mapped[int] = mapped_column(BigInteger)
+    command_id: Mapped[int] = mapped_column(BigInteger)
+    requester_id: Mapped[int] = mapped_column(BigInteger)
+    requester_name: Mapped[str] = mapped_column(String(160))
+    panel_id: Mapped[int | None] = mapped_column(BigInteger)
+    donor_id: Mapped[int | None] = mapped_column(BigInteger)
+    donor_name: Mapped[str | None] = mapped_column(String(160))
+    units: Mapped[int | None] = mapped_column(Integer)
+    receipt_due: Mapped[datetime | None] = mapped_column(UTCDateTime, index=True)
+
+
+class BeggingDecline(Base):
+    __tablename__ = "begging_declines"
+    request_id: Mapped[int] = mapped_column(ForeignKey("begging_requests.id"), primary_key=True)
+    callback_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+
+
 class PointsRedPacket(Base):
     __tablename__ = "points_red_packets"
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
