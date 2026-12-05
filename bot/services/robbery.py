@@ -71,12 +71,17 @@ async def play(chat_id: int, command_id: int, actor_id: int, target_id: int, *, 
         if when.tzinfo is None:
             when = when.replace(tzinfo=UTC)
         start = points.day_start(when)
-        used = await s.scalar(select(func.count()).select_from(RobberyResult).where(
-            RobberyResult.actor_id == actor_id, RobberyResult.settled_at >= start,
-            RobberyResult.settled_at < start + timedelta(days=1),
-        ))
-        if used >= DAILY_LIMIT:
-            raise points.RuleError("今天的 10 次抢劫机会已用完，北京时间零点刷新。")
+        day_count = select(func.count()).select_from(RobberyResult).where(
+            RobberyResult.settled_at >= start, RobberyResult.settled_at < start + timedelta(days=1),
+        )
+        initiated, targeted = (await s.execute(select(
+            day_count.where(RobberyResult.actor_id == actor_id).scalar_subquery(),
+            day_count.where(RobberyResult.target_id == target_id).scalar_subquery(),
+        ))).one()
+        if initiated >= DAILY_LIMIT:
+            raise points.RuleError(f"今天的 {DAILY_LIMIT} 次抢劫机会已用完，北京时间零点刷新。")
+        if targeted >= DAILY_LIMIT:
+            raise points.RuleError(f"对方今天已被抢 {DAILY_LIMIT} 次，北京时间零点后才能再次被抢。")
         for role, uid, notice in (
             (RobberyResult.actor_id, actor_id, "你刚发起过抢劫"),
             (RobberyResult.target_id, target_id, "对方刚被抢过，正在保护期内"),

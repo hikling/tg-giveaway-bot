@@ -34,7 +34,7 @@ def permits_chat(chat: Chat) -> bool:
     return chat.type in {"group", "supergroup"} and chat.id == GROUP_ID
 
 
-async def _lookup_member(bot: Bot, uid: int) -> bool:
+async def _lookup_member(bot: Bot, uid: int) -> str | None:
     wait = ceil(_retry_at.get(bot, 0) - monotonic())
     if wait > 0:
         raise TelegramRetryAfter(GetChatMember(chat_id=GROUP_ID, user_id=uid), "成员核对暂时限流", wait)
@@ -46,14 +46,16 @@ async def _lookup_member(bot: Bot, uid: int) -> bool:
         raise
     except TelegramBadRequest as exc:
         if any(reason in exc.message.lower() for reason in ("user not found", "member not found", "user_not_participant")):
-            return False
+            return None
         raise
-    return member.status in {"member", "administrator", "creator"} or (
+    if member.status in {"member", "administrator", "creator"} or (
         member.status == "restricted" and getattr(member, "is_member", False)
-    )
+    ):
+        return member.status
+    return None
 
 
-async def is_service_member(bot: Bot, uid: int) -> bool:
+async def service_member_role(bot: Bot, uid: int) -> str | None:
     # Share only an in-flight lookup. A completed check cannot authorize a later request.
     key = (id(bot), uid)
     task = _checks.get(key)
@@ -61,6 +63,10 @@ async def is_service_member(bot: Bot, uid: int) -> bool:
         task = asyncio.create_task(_lookup_member(bot, uid))
         _checks[key] = task
     return await asyncio.shield(task)
+
+
+async def is_service_member(bot: Bot, uid: int) -> bool:
+    return await service_member_role(bot, uid) is not None
 
 
 async def service_update(handler, event: Update, data):

@@ -157,7 +157,8 @@ async def _post_transfer(s, key: str, sender_id: int, recipient_id: int, units: 
 
 
 async def tip(chat_id: int, message_id: int, sender_id: int, recipient_id: int, units: int,
-              *, receipt: PendingTipReceipt | None = None) -> bool:
+              *, sender_is_admin: bool = False, recipient_is_admin: bool = False,
+              receipt: PendingTipReceipt | None = None) -> bool:
     if units <= 0 or sender_id == recipient_id:
         raise RuleError("请向其他群友打赏正数积分。")
     key = f"tip:{chat_id}:{message_id}"
@@ -166,19 +167,24 @@ async def tip(chat_id: int, message_id: int, sender_id: int, recipient_id: int, 
             return False
         if await blacklist_ids(session, (sender_id, recipient_id)):
             raise RuleError("打赏双方均须符合积分系统的使用条件。")
-        maximum = (await balance(session, sender_id)) // 5
-        if units > maximum:
-            raise RuleError(f"每次打赏最多为当前可用积分的 20%，你本次最多可打赏 {fmt(maximum)} 分。")
+        if not sender_is_admin:
+            maximum = (await balance(session, sender_id)) // 10
+            if units > maximum:
+                raise RuleError(f"每次打赏最多为当前可用积分的 10%，你本次最多可打赏 {fmt(maximum)} 分。")
         now = datetime.now(UTC)
-        start = day_start(now)
-        received = await session.scalar(select(func.count()).select_from(PointsEntry).where(
-            PointsEntry.user_id == recipient_id, PointsEntry.reason == "收到打赏",
-            PointsEntry.created_at >= start, PointsEntry.created_at < start + timedelta(days=1),
-        ))
-        if received >= 10:
-            raise RuleError("对方今天已收到 10 次打赏，请北京时间零点后再试。")
+        credit_reason = "收到打赏（免次数）"
+        if not sender_is_admin and not recipient_is_admin:
+            # Keep the original credit reason for quota-bearing tips, including pre-upgrade receipts.
+            credit_reason = "收到打赏"
+            start = day_start(now)
+            received = await session.scalar(select(func.count()).select_from(PointsEntry).where(
+                PointsEntry.user_id == recipient_id, PointsEntry.reason == credit_reason,
+                PointsEntry.created_at >= start, PointsEntry.created_at < start + timedelta(days=1),
+            ))
+            if received >= 2:
+                raise RuleError("对方今天已收到 2 次普通打赏，请北京时间零点后再试。")
         await change(session, sender_id, -units, key + ":out", "打赏群友", created_at=now)
-        if not await change(session, recipient_id, units, key + ":in", "收到打赏", created_at=now):
+        if not await change(session, recipient_id, units, key + ":in", credit_reason, created_at=now):
             raise RuleError("这笔打赏已处理。")
         if receipt is not None:
             session.add(receipt)

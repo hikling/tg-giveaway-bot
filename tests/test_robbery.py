@@ -141,6 +141,49 @@ async def test_ten_completed_attempts_per_actor_and_beijing_midnight(sessionmake
 
 
 @pytest.mark.parametrize("outcome", [64, 65])
+async def test_target_daily_limit_is_shared_by_attackers_and_resets_at_beijing_midnight(sessionmaker, monkeypatch, outcome):
+    await fund(1000, 1000)
+    other = 33
+    async with points.write() as s:
+        await points.change(s, other, 1000, "seed-other", "测试")
+    rolls(monkeypatch, outcome, 0, 99)
+    midnight = datetime(2026, 12, 4, 16, tzinfo=UTC)
+    for i in range(10):
+        actor = ACTOR.id if i % 2 else other
+        await robbery.play(GROUP_ID, i + 1, actor, TARGET.id, now=midnight - timedelta(minutes=10 - i))
+    before = midnight - timedelta(microseconds=1)
+    with pytest.raises(points.RuleError, match="对方.*10 次"):
+        await play(11, now=before)
+    async with sessionmaker() as s:
+        assert await s.scalar(select(func.count()).select_from(RobberyResult)) == 10
+        assert await s.scalar(select(func.count()).select_from(PointsEntry)) == 23
+        assert await points.balance(s, TARGET.id) == (900 if outcome == 64 else 1100)
+    # A rejected attempt consumes neither role's cooldown and targeting never consumes the actor quota.
+    assert await robbery.play(GROUP_ID, 12, TARGET.id, ACTOR.id, now=before)
+    assert await play(13, now=midnight)
+
+
+async def test_concurrent_attackers_share_the_targets_last_daily_slot(sessionmaker, monkeypatch):
+    await fund(1000, 1000)
+    challengers = range(40, 46)
+    async with points.write() as s:
+        for uid in challengers:
+            await points.change(s, uid, 100, f"seed-{uid}", "测试")
+    rolls(monkeypatch, 64, 0, 99)
+    now = datetime(2026, 12, 4, 6, tzinfo=UTC)
+    for i in range(9):
+        await play(i + 1, now=now - timedelta(minutes=9 - i))
+    attempts = await asyncio.gather(*(
+        robbery.play(GROUP_ID, 100 + uid, uid, TARGET.id, now=now) for uid in challengers
+    ), return_exceptions=True)
+    assert sum(isinstance(row, RobberyResult) for row in attempts) == 1
+    assert sum(isinstance(exc, points.RuleError) and "10 次" in str(exc) for exc in attempts) == 5
+    async with sessionmaker() as s:
+        assert await s.scalar(select(func.count()).select_from(RobberyResult)) == 10
+        assert await points.balance(s, TARGET.id) == 900
+
+
+@pytest.mark.parametrize("outcome", [64, 65])
 async def test_cooldowns_are_independent_and_survive_midnight(sessionmaker, monkeypatch, outcome):
     await fund()
     async with points.write() as s:
@@ -247,19 +290,20 @@ async def test_retry_after_progress_notice_was_deleted_expires_replacement(sessi
 
 
 @pytest.mark.parametrize("case", [
-    "valid", "failed", "no-media", "funds", "target-funds", "day-limit", "actor-cooldown", "target-cooldown",
+    "valid", "failed", "no-media", "funds", "target-funds", "day-limit", "target-day-limit", "actor-cooldown", "target-cooldown",
     "blacklisted", "self", "target-left", "lookup-error", "bot-target", "no-reply", "actor-left", "private",
 ])
 async def test_dispatcher_settles_only_a_valid_group_reply_and_cleans_command(sessionmaker, monkeypatch, case):
     await fund(9 if case == "funds" else 200, 9 if case == "target-funds" else 200)
     rolls(monkeypatch, 65 if case == "failed" else 64, 1, 4)
     now = datetime.now(UTC)
-    if case in {"day-limit", "actor-cooldown", "target-cooldown"}:
+    if case in {"day-limit", "target-day-limit", "actor-cooldown", "target-cooldown"}:
+        targets_player = case in {"target-day-limit", "target-cooldown"}
         async with points.write() as s:
-            for i in range(10 if case == "day-limit" else 1):
+            for i in range(10 if case.endswith("day-limit") else 1):
                 s.add(RobberyResult(chat_id=GROUP_ID, command_id=200 + i,
-                                    actor_id=33 if case == "target-cooldown" else ACTOR.id,
-                                    target_id=TARGET.id if case == "target-cooldown" else 33,
+                                    actor_id=33 if targets_player else ACTOR.id,
+                                    target_id=TARGET.id if targets_player else 33,
                                     settled_at=now, success=True, doubled=False, units=10))
     if case == "blacklisted":
         async with points.write() as s:
@@ -323,6 +367,8 @@ async def test_dispatcher_settles_only_a_valid_group_reply_and_cleans_command(se
             text = notice.caption if isinstance(notice, (EditMessageCaption, SendPhoto)) else notice.text
             if case == "day-limit":
                 assert "10 次" in text
+            if case == "target-day-limit":
+                assert "对方" in text and "10 次" in text
             if case in {"funds", "target-funds"}:
                 assert "1 积分" in text
             if case in {"actor-cooldown", "target-cooldown"}:

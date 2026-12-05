@@ -89,6 +89,7 @@ async def transfer_bot(sessionmaker):
             return await feed(Update(update_id=query_id, callback_query=callback), actor, role, fail_dm)
 
         send.press = press
+        send.feed = feed
         yield send
 
 
@@ -157,6 +158,22 @@ async def test_transfer_rejects_amount_exceeding_balance_without_partial_posting
     assert any(isinstance(call, SendMessage) and call.chat_id == _RECIPIENT.id for call in valid)
 
 
+@pytest.mark.parametrize("chat,anonymous", [
+    (Chat(id=_ADMIN.id, type="private"), False),
+    (Chat(id=-987654, type="supergroup"), False),
+    (_GROUP, True),
+])
+async def test_transfer_requires_personal_command_in_service_group(sessionmaker, transfer_bot, chat, anonymous):
+    now = datetime.now(UTC)
+    original = Message(message_id=7, date=now, chat=chat, from_user=_RECIPIENT, text="消息")
+    command = Message(message_id=8, date=now, chat=chat, from_user=_ADMIN, text="转账 2.5",
+                      reply_to_message=original, sender_chat=chat if anonymous else None)
+    calls = await transfer_bot.feed(Update(update_id=1, message=command), _ADMIN, "administrator", False)
+    assert not any(isinstance(call, SendMessage) for call in calls)
+    async with sessionmaker() as session:
+        assert [await points.balance(session, uid) for uid in (_ADMIN.id, _RECIPIENT.id)] == [100, 0]
+
+
 async def test_transfer_still_posts_to_group_if_private_notice_is_blocked(sessionmaker, transfer_bot):
     calls = await transfer_bot(fail_dm=True)
     notices = [call for call in calls if isinstance(call, SendMessage)]
@@ -209,7 +226,10 @@ async def test_repeat_transfer_requires_owner_and_counts_only_successful_payment
 async def test_confirm_rechecks_current_admin_role_and_balance(sessionmaker, transfer_bot):
     await transfer_bot()
     second = _prompt(await transfer_bot(message_id=9), 1)
-    await transfer_bot.press(second, "确认", role="member")
+    for label in ("确认", "取消"):
+        denied = await transfer_bot.press(second, label, role="member")
+        assert any(isinstance(call, AnswerCallbackQuery) and "当前不是本群管理员" in call.text for call in denied)
+        assert not any(isinstance(call, (SendMessage, EditMessageText)) for call in denied)
     third = _prompt(await transfer_bot(message_id=10), 1)
     async with points.write() as session:
         assert await points.balance(session, _RECIPIENT.id) == 25
@@ -235,23 +255,42 @@ async def test_delivered_button_can_recover_if_its_binding_was_interrupted(trans
 
 
 async def test_ordinary_member_can_tip_only_within_current_balance(transfer_bot, sessionmaker):
-    calls = await transfer_bot(text="打赏 2", role="member", topic=6)
+    calls = await transfer_bot(text="打赏 1", role="member", topic=6)
+    assert [m.user_id for m in calls if isinstance(m, GetChatMember)] == [_ADMIN.id, _RECIPIENT.id]
     receipt, = [m for m in calls if isinstance(m, (SendPhoto, SendMessage))]
     assert isinstance(receipt, SendPhoto) and receipt.message_thread_id == 6
-    assert receipt.chat_id == GROUP_ID and "2 积分，已到账" in receipt.caption
+    assert receipt.chat_id == GROUP_ID and "1 积分，已到账" in receipt.caption
     assert receipt.reply_parameters.message_id == 7 and receipt.reply_parameters.allow_sending_without_reply
     assert [(m.chat_id, m.message_id) for m in calls if isinstance(m, DeleteMessage)] == [(GROUP_ID, 8)]
     assert next(i for i, call in enumerate(calls) if isinstance(call, DeleteMessage)) < calls.index(receipt)
-    replay = await transfer_bot(text="打赏 2", role="member", update_id=2)
+    replay = await transfer_bot(text="打赏 1", role="member", update_id=2)
     assert not any(isinstance(m, (SendMessage, SendPhoto)) for m in replay)
     refused = await transfer_bot(text="打赏 2", role="member", message_id=9)
-    assert any(isinstance(m, SendMessage) and "1.6 分" in m.text for m in refused)
+    assert any(isinstance(m, SendMessage) and "0.9 分" in m.text for m in refused)
     absent = await transfer_bot(text="打赏 0.5", role="left", message_id=10)
     assert not any(isinstance(m, SendMessage) for m in absent)
     departed = await transfer_bot(text="打赏 0.5", role="member", recipient_role="left", message_id=11)
     assert any(isinstance(m, SendMessage) and "仍在群里" in m.text for m in departed)
     async with sessionmaker() as s:
-        assert [await points.balance(s, uid) for uid in (_ADMIN.id, _RECIPIENT.id)] == [80, 20]
+        assert [await points.balance(s, uid) for uid in (_ADMIN.id, _RECIPIENT.id)] == [90, 10]
+
+
+@pytest.mark.parametrize("admin_role", ["creator", "administrator"])
+async def test_tip_command_uses_current_group_roles(transfer_bot, sessionmaker, admin_role):
+    for mid, sender_role, recipient_role, amount in (
+        (8, admin_role, "member", "2"),
+        (9, "member", "member", "0.1"),
+        (10, "member", "member", "0.1"),
+        (11, admin_role, "member", "2"),
+        (12, "member", admin_role, "0.1"),
+    ):
+        calls = await transfer_bot(text=f"打赏 {amount}", role=sender_role,
+                                   recipient_role=recipient_role, message_id=mid, update_id=mid)
+        assert any(isinstance(call, SendPhoto) and "已到账" in call.caption for call in calls)
+    refused = await transfer_bot(text="打赏 0.1", role="member", message_id=13, update_id=13)
+    assert any(isinstance(call, SendMessage) and "2 次" in call.text for call in refused)
+    async with sessionmaker() as session:
+        assert [await points.balance(session, uid) for uid in (_ADMIN.id, _RECIPIENT.id)] == [57, 43]
 
 
 async def test_paid_tip_survives_rate_limit_and_concurrent_delivery_retry(sessionmaker):
@@ -259,7 +298,7 @@ async def test_paid_tip_survives_rate_limit_and_concurrent_delivery_retry(sessio
     async with points.write() as session:
         await points.change(session, _ADMIN.id, 100, "initial", "测试")
     receipt = PendingTipReceipt(chat_id=GROUP_ID, command_id=8, reply_to_id=7, message_thread_id=6, caption="到账")
-    assert await points.tip(*key, _ADMIN.id, _RECIPIENT.id, 20, receipt=receipt)
+    assert await points.tip(*key, _ADMIN.id, _RECIPIENT.id, 20, receipt=receipt, sender_is_admin=True)
     async with sessionmaker() as session:
         assert await session.get(ScheduledGroupDeletion, key) is not None
     limited = TelegramRetryAfter(SendPhoto(chat_id=GROUP_ID, photo="photo"), "busy", 60)
@@ -290,7 +329,7 @@ async def test_tip_receipt_stops_for_unreachable_chat_or_after_deadline(sessionm
     async with points.write() as session:
         await points.change(session, _ADMIN.id, 100, "initial", "测试")
     receipt = PendingTipReceipt(chat_id=GROUP_ID, command_id=8, reply_to_id=7, caption="已到账")
-    await points.tip(*key, _ADMIN.id, _RECIPIENT.id, 20, receipt=receipt)
+    await points.tip(*key, _ADMIN.id, _RECIPIENT.id, 20, receipt=receipt, sender_is_admin=True)
     method = SendPhoto(chat_id=GROUP_ID, photo="photo")
     error = {
         "kicked": TelegramForbiddenError(method, "Forbidden: bot was kicked from the supergroup chat"),
@@ -328,35 +367,35 @@ async def test_concurrent_tips_count_receipts_across_senders_and_reset_at_beijin
     async with points.write() as s:
         for uid in range(20, 40):
             await points.change(s, uid, 53, f"seed:{uid}", "初始积分")
-    with pytest.raises(points.RuleError, match="20%"):
-        await points.tip(GROUP_ID, 1, 20, 99, 11)
+    with pytest.raises(points.RuleError, match="10%"):
+        await points.tip(GROUP_ID, 1, 20, 99, 6)
     with pytest.raises(points.RuleError, match="其他"):
         await points.tip(GROUP_ID, 1, 20, 20, 10)
-    results = await asyncio.gather(*(points.tip(GROUP_ID, uid, uid, 99, 10) for uid in range(20, 40)),
+    results = await asyncio.gather(*(points.tip(GROUP_ID, uid, uid, 99, 5) for uid in range(20, 40)),
                                    return_exceptions=True)
-    assert results.count(True) == 10
-    assert sum(isinstance(r, points.RuleError) and "10 次" in str(r) for r in results) == 10
+    assert results.count(True) == 2
+    assert sum(isinstance(r, points.RuleError) and "2 次" in str(r) for r in results) == 18
     first = 20 + results.index(True)
-    assert await points.tip(GROUP_ID, first, first, 99, 10) is False
+    assert await points.tip(GROUP_ID, first, first, 99, 5) is False
     async with sessionmaker() as s:
-        assert await points.balance(s, 99) == 100
-        assert sum([await points.balance(s, uid) for uid in range(20, 40)]) == 960
+        assert await points.balance(s, 99) == 10
+        assert sum([await points.balance(s, uid) for uid in range(20, 40)]) == 1050
     clock = before + timedelta(minutes=1)
-    assert await points.tip(GROUP_ID, 100, first, 99, 8)
-    assert await points.tip(GROUP_ID, first, first, 99, 10) is False
+    assert await points.tip(GROUP_ID, 100, first, 99, 4)
+    assert await points.tip(GROUP_ID, first, first, 99, 5) is False
 
 
 async def test_same_sender_concurrent_tips_recheck_balance_and_large_tips(sessionmaker):
     units = points.parse_units("20000", for_tip=True)
     assert units == 200000
     async with points.write() as s:
-        await points.change(s, 11, 5 * units, "seed", "初始积分")
+        await points.change(s, 11, 10 * units, "seed", "初始积分")
     results = await asyncio.gather(points.tip(GROUP_ID, 1, 11, 21, units),
                                    points.tip(GROUP_ID, 2, 11, 22, units), return_exceptions=True)
     assert results.count(True) == 1
     assert sum(isinstance(r, points.RuleError) for r in results) == 1
     async with sessionmaker() as s:
-        assert await points.balance(s, 11) == 4 * units
+        assert await points.balance(s, 11) == 9 * units
         assert await points.balance(s, 21) + await points.balance(s, 22) == units
 
 

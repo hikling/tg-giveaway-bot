@@ -36,7 +36,7 @@ from bot.handlers.common import answer_notice, is_group_command
 from bot.handlers.wallet_queries import WalletQueries
 from bot.i18n import t
 from bot.keyboards.delivery import delivery_keyboard
-from bot.service_scope import GROUP_ID, SCOPE_NOTICE, is_service_member, member_access
+from bot.service_scope import GROUP_ID, SCOPE_NOTICE, member_access, service_member_role
 from bot.services import blackwhite, cards, points, points_ranking, tip_receipts
 from bot.services.keyword_replies import match_reply
 from bot.services.scheduler import GiveawayScheduler
@@ -45,6 +45,7 @@ from bot.utils.ids import parse_id
 
 log = logging.getLogger(__name__)
 GROUP = F.chat.type.in_({"group", "supergroup"})
+_ADMIN_ROLES = {"administrator", "creator"}
 PRIVATE = F.chat.type == "private"
 GAME = re.compile(r"(斗牛|黑白)\s*([1-9][0-9]?)\s*(?:积分|分)?")
 GAME_PREFIX = re.compile(r"^(斗牛|黑白)(?=\s|[0-9]|$)")
@@ -82,7 +83,7 @@ def points_menu():
 
 async def _is_group_admin(message: Message, user_id: int) -> bool:
     member = await message.bot.get_chat_member(message.chat.id, user_id, request_timeout=5)
-    return member.status in {"administrator", "creator"}
+    return member.status in _ADMIN_ROLES
 
 
 async def _notify_transfer(
@@ -244,7 +245,8 @@ def build_points_router():
         await answer_notice(m, response, scheduler)
 
     @router.message(
-        GROUP, F.text.strip().regexp(r"^(?:转账|扣除|打赏)(?:\s|$)"), ~F.forward_origin, ~F.via_bot,
+        F.chat.id == GROUP_ID, F.text.strip().regexp(r"^(?:转账|扣除|打赏)(?:\s|$)"), ~F.forward_origin, ~F.via_bot,
+        flags={"checks_group_member": True},
     )
     async def transfer_points(m: Message, scheduler: GiveawayScheduler) -> None:
         sender = m.from_user
@@ -252,13 +254,12 @@ def build_points_router():
             return
         parts = m.text.strip().split(maxsplit=1)
         action = parts[0]
-        if action != "打赏":
-            try:
-                if not await _is_group_admin(m, sender.id):
-                    return
-            except (TelegramAPIError, TimeoutError):
-                await m.reply("暂时无法核对群管理员身份，请稍后重试。")
-                return
+        try:
+            sender_role = await service_member_role(m.bot, sender.id)
+        except (TelegramAPIError, TimeoutError):
+            return
+        if sender_role is None or (action != "打赏" and sender_role not in _ADMIN_ROLES):
+            return
         original = m.reply_to_message
         recipient = original.from_user if original is not None else None
         if (
@@ -275,7 +276,8 @@ def build_points_router():
             return
         if action == "打赏":
             try:
-                if not await is_service_member(m.bot, recipient.id):
+                recipient_role = await service_member_role(m.bot, recipient.id)
+                if recipient_role is None:
                     raise points.RuleError("只能打赏当前仍在群里的群友。")
                 receipt = PendingTipReceipt(
                     chat_id=m.chat.id, command_id=m.message_id, reply_to_id=original.message_id,
@@ -283,9 +285,13 @@ def build_points_router():
                     caption=f"🎁 {user_mention(sender.id, sender.full_name)} 打赏给 "
                             f"{user_mention(recipient.id, recipient.full_name)} {points.fmt(units)} 积分，已到账。",
                 )
-                applied = await points.tip(m.chat.id, m.message_id, sender.id, recipient.id, units, receipt=receipt)
+                applied = await points.tip(
+                    m.chat.id, m.message_id, sender.id, recipient.id, units, receipt=receipt,
+                    sender_is_admin=sender_role in _ADMIN_ROLES,
+                    recipient_is_admin=recipient_role in _ADMIN_ROLES,
+                )
             except (TelegramAPIError, TimeoutError):
-                await m.reply("暂时无法核对收款人的群成员身份，请稍后重试。")
+                await m.reply("暂时无法核对打赏双方的群成员身份，请稍后重试。")
                 return
             except points.RuleError as exc:
                 await m.reply(str(exc))
@@ -348,16 +354,15 @@ def build_points_router():
         if actor.is_bot or actor.id != callback_data.owner:
             await cq.answer("只有发起这笔转账的管理员可以操作。", show_alert=True)
             return
+        try:
+            is_admin = await _is_group_admin(message, actor.id)
+        except (TelegramAPIError, TimeoutError):
+            await cq.answer("暂时无法核对群管理员身份，请稍后重试。", show_alert=True)
+            return
+        if not is_admin:
+            await cq.answer("你当前不是本群管理员，无法操作这笔转账。", show_alert=True)
+            return
         confirmed = callback_data.action == "yes"
-        if confirmed:
-            try:
-                is_admin = await _is_group_admin(message, actor.id)
-            except (TelegramAPIError, TimeoutError):
-                await cq.answer("暂时无法核对群管理员身份，请稍后重试。", show_alert=True)
-                return
-            if not is_admin:
-                await cq.answer("你当前不是本群管理员，无法确认转账。", show_alert=True)
-                return
         markup = message.reply_markup
         matches_keyboard = markup is not None and any(
             item.callback_data == cq.data for row in markup.inline_keyboard for item in row
