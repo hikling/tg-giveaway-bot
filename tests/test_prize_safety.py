@@ -21,6 +21,7 @@ from bot.handlers.prize import build_prize_admin_router, build_prize_router
 from bot.i18n import t
 from bot.prize_policy import CLAIM_WINDOW, CLAIM_WINDOW_HOURS
 from bot.services import giveaway as giveaway_service
+from bot.services import delivery, points
 from bot.services import prize as prize_service
 from tests.conftest import ADMIN_ID
 
@@ -66,8 +67,8 @@ async def _record_winners(
 async def test_claim_expires_at_48_hours_and_keeps_claim_history(
     sessionmaker, new_giveaway, monkeypatch, mode
 ):
-    gid = await new_giveaway(prize_mode=mode)
     drawn_at = datetime.now(UTC) - CLAIM_WINDOW
+    gid = await new_giveaway(prize_mode=mode, end_at=drawn_at)
     await _record_winners(sessionmaker, gid, [(WINNER, TIER), (OTHER_USER, TIER)], drawn_at=drawn_at)
     now = drawn_at + CLAIM_WINDOW - timedelta(microseconds=1)
     monkeypatch.setattr(prize_repo, "datetime", SimpleNamespace(now=lambda _tz: now))
@@ -88,8 +89,8 @@ async def test_claim_expires_at_48_hours_and_keeps_claim_history(
 async def test_expired_claim_entrypoints_and_organizer_recovery(
     bot, sessionmaker, new_giveaway, monkeypatch
 ):
-    gid = await new_giveaway(prize_mode="unique")
     drawn_at = datetime.now(UTC) - CLAIM_WINDOW - timedelta(minutes=1)
+    gid = await new_giveaway(prize_mode="unique", end_at=drawn_at)
     await _record_winners(sessionmaker, gid, [(WINNER, TIER), (OTHER_USER, TIER)], drawn_at=drawn_at)
     await prize_service.add_codes(gid, TIER, ["issued-code", "recovered-code"])
     async with sessionmaker() as session:
@@ -184,8 +185,8 @@ async def test_unawarded_stock_can_be_recovered_after_draw(
     assert await prize_service.add_codes(next_giveaway, TIER, codes) == len(returned_codes)
 
 
-async def test_result_shows_only_the_callers_current_win(sessionmaker, new_giveaway):
-    gid = await new_giveaway(prize_mode="unique")
+async def test_result_shows_only_the_callers_current_win(sessionmaker, due_giveaway):
+    gid = await due_giveaway(prize_mode="unique")
     result = _handler("on_result")
     command = CommandObject(prefix="/", command="result", args=str(gid))
     scheduler = Mock()
@@ -210,6 +211,38 @@ async def test_result_shows_only_the_callers_current_win(sessionmaker, new_givea
     group = _message(WINNER, group=True)
     await result(group, command, scheduler)
     group.answer.assert_awaited_once_with(t("common.in_private_only"))
+
+
+@pytest.mark.parametrize("after_cutoff", [False, True])
+async def test_premature_timed_draw_never_releases_awards_or_old_receipts(
+    sessionmaker, new_giveaway, bot, after_cutoff,
+):
+    now = datetime.now(UTC)
+    cutoff = now - timedelta(minutes=1) if after_cutoff else now + timedelta(minutes=1)
+    early = now - timedelta(hours=1)
+    gid = await new_giveaway(prize_mode="unique", end_at=cutoff)
+    await _record_winners(sessionmaker, gid, [(WINNER, TIER), (OTHER_USER, TIER)], drawn_at=early)
+    async with sessionmaker.begin() as session:
+        issued = PrizeCode(giveaway_id=gid, tier_name=TIER, code="old-secret", claimed_count=1)
+        session.add_all([
+            issued, PrizeCode(giveaway_id=gid, tier_name=TIER, code="unused-secret"),
+            PointsAccount(giveaway_id=gid, user_id=WINNER, code="reserved-secret", deadline=early + CLAIM_WINDOW),
+            PointsAccount(giveaway_id=gid, user_id=OTHER_USER, code="issued-secret",
+                          deadline=early + CLAIM_WINDOW, claimed_at=now),
+        ])
+        await session.flush()
+        session.add(PrizeClaim(giveaway_id=gid, user_id=OTHER_USER, tier_name=TIER, code_id=issued.id, claimed_at=now))
+
+    assert (await prize_service.claim(gid, WINNER, TIER)).status == CLAIM_INELIGIBLE
+    for button in [None, 0, -1]:
+        with pytest.raises(points.RuleError):
+            await delivery.decide(WINNER, 20, accepted=True, gid=gid, tier_index=button)
+    assert not await prize_service.claimed_by(OTHER_USER)
+    await _handler("on_myprizes")(_message(OTHER_USER), bot, Mock())
+    assert not bot.sent
+    async with sessionmaker() as session:
+        assert (await points.reservation(session, gid, WINNER)).claimed_at is None
+        assert await session.scalar(select(PrizeCode.claimed_count).where(PrizeCode.code == "unused-secret")) == 0
 
 
 async def test_prize_history_stays_in_the_winners_private_chat(bot, sessionmaker, due_giveaway):
@@ -621,7 +654,7 @@ async def test_prize_history_preserves_only_claims_inside_the_draw_window(
         ("late", drawn_at + CLAIM_WINDOW),
         ("valid", drawn_at + timedelta(minutes=1)),
     ):
-        gid = await due_giveaway(prize_mode="unique")
+        gid = await due_giveaway(prize_mode="unique", end_at=drawn_at)
         await _record_winners(sessionmaker, gid, [(WINNER, TIER)], drawn_at=drawn_at)
         async with sessionmaker.begin() as session:
             code = PrizeCode(giveaway_id=gid, tier_name=TIER, code=f"{label}-regular", claimed_count=1)

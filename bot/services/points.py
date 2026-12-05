@@ -676,12 +676,21 @@ async def expire_reservations():
             return
 
 
-async def _collect_guarantee(s, gid, uid):
+def earned_guarantee(giveaway, item):
+    return item is not None and item.deadline is not None and giveaway.draw_time_reached(item.deadline - CLAIM_WINDOW)
+
+
+async def _collect_guarantee(s, giveaway, uid):
     """Call under the finished giveaway lock; never disclose an unearned reservation."""
+    gid = giveaway.id
     item = await reservation(s, gid, uid)
-    if not item or not item.deadline:
+    if not earned_guarantee(giveaway, item):
         return None
-    if item.claimed_at and not item.deadline - CLAIM_WINDOW <= item.claimed_at < item.deadline:
+    now = datetime.now(UTC)
+    if item.claimed_at and (
+        item.claimed_at > now or not giveaway.draw_time_reached(item.claimed_at)
+        or not item.deadline - CLAIM_WINDOW <= item.claimed_at < item.deadline
+    ):
         return None
     accounts = [item]
     if item.partner_id is not None:
@@ -694,7 +703,6 @@ async def _collect_guarantee(s, gid, uid):
             return [f"保底账户库存异常，已退回 {fmt(price)} 积分。"]
         accounts.append(partner)
     if not item.claimed_at:
-        now = datetime.now(UTC)
         if now < item.deadline - CLAIM_WINDOW:
             return None
         if now >= item.deadline:
@@ -740,9 +748,9 @@ async def collect_bundle(s, gid, uid) -> ClaimedBundle | None:
     from bot.db import prize_repo
 
     gw = await claim_giveaway(s, gid, GiveawayStatus.finished)
-    if not gw or gw.publishing or gw.prize_mode != "unique" or await is_blacklisted(s, uid):
+    if not gw or gw.publishing or not gw.draw_time_reached(datetime.now(UTC)) or gw.prize_mode != "unique" or await is_blacklisted(s, uid):
         return None
-    lines = await _collect_guarantee(s, gid, uid)
+    lines = await _collect_guarantee(s, gw, uid)
     if not lines:
         return None
     awards = await prize_repo.current_winner_claims(s, gid, uid)

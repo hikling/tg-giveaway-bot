@@ -233,15 +233,16 @@ async def withdraw_recovered_codes(
 ) -> list[str] | None:
     """Move recovered codes out of awardable stock and keep them for repeat downloads."""
     giveaway = await claim_giveaway(session, giveaway_id, GiveawayStatus.finished)
+    now = datetime.now(UTC)
     if (
         giveaway is None
         or giveaway.publishing
+        or not giveaway.draw_time_reached(now)
         or giveaway.creator_id != creator_id
         or giveaway.prize_mode != "unique"
     ):
         return None
 
-    now = datetime.now(UTC)
     await session.execute(
         update(PrizeCode)
         .where(
@@ -272,7 +273,7 @@ async def stock_by_tier(session: AsyncSession, giveaway_id: int) -> dict[str, Ti
     if giveaway.prize_mode == "unique":
         available = case((PrizeCode.id.in_(_claimable_unique_codes(giveaway_id)), 1), else_=0)
         total = func.sum(claimed + available)
-        if giveaway.status == GiveawayStatus.finished and not giveaway.publishing:
+        if giveaway.status == GiveawayStatus.finished and not giveaway.publishing and giveaway.draw_time_reached(datetime.now(UTC)):
             protected_tiers = set(
                 await session.scalars(_protected_tiers(giveaway_id, datetime.now(UTC)))
             )
@@ -321,10 +322,12 @@ async def current_winner_tiers(
     session: AsyncSession, giveaway_id: int, user_id: int
 ) -> set[str]:
     tiers = await session.scalars(
-        select(WinnerLog.tier_name).where(
+        select(WinnerLog.tier_name).join(Giveaway).where(
             WinnerLog.giveaway_id == giveaway_id,
             WinnerLog.user_id == user_id,
             WinnerLog.replaced_at.is_(None),
+            Giveaway.status == GiveawayStatus.finished, Giveaway.publishing.is_(False),
+            Giveaway.draw_time_reached(WinnerLog.drawn_at), WinnerLog.drawn_at <= datetime.now(UTC),
         )
     )
     return set(tiers)
@@ -335,10 +338,12 @@ async def current_winner_claims(
 ) -> dict[str, WinnerClaim]:
     rows = await session.execute(
         select(WinnerLog.tier_name, WinnerLog.drawn_at, _winner_has_claim().label("claimed"))
+        .join(Giveaway)
         .where(
             WinnerLog.giveaway_id == giveaway_id,
             WinnerLog.user_id == user_id,
             WinnerLog.replaced_at.is_(None),
+            Giveaway.draw_time_reached(WinnerLog.drawn_at),
         )
         .order_by(WinnerLog.drawn_at)
     )
@@ -355,9 +360,11 @@ async def claim_code(
     """
     tier = tier_name.strip()[:64]
     gw = await claim_giveaway(session, giveaway_id, GiveawayStatus.finished)
+    now = datetime.now(UTC)
     if (
         gw is None
         or gw.publishing
+        or not gw.draw_time_reached(now)
         or gw.prize_mode not in SELF_SERVICE_MODES
         or await is_blacklisted(session, user_id)
     ):
@@ -369,7 +376,6 @@ async def claim_code(
     # Old databases can contain multiple live awards for one user across tiers.
     if winner.claimed or await has_claim(session, giveaway_id=giveaway_id, user_id=user_id):
         return ClaimOutcome(CLAIM_ALREADY)
-    now = datetime.now(UTC)
     if now < winner.drawn_at:
         return ClaimOutcome(CLAIM_INELIGIBLE)
     if winner.deadline <= now:
@@ -448,9 +454,11 @@ async def my_prizes(session: AsyncSession, user_id: int) -> list[PrizeView]:
             WinnerLog.user_id == PrizeClaim.user_id,
             WinnerLog.tier_name == PrizeClaim.tier_name,
             WinnerLog.drawn_at <= PrizeClaim.claimed_at,
+            Giveaway.draw_time_reached(WinnerLog.drawn_at),
             or_(WinnerLog.replaced_at.is_(None), PrizeClaim.claimed_at < WinnerLog.replaced_at),
         )
         .order_by(WinnerLog.drawn_at.desc())
+        .correlate(PrizeClaim, Giveaway)
         .limit(1)
         .scalar_subquery()
     )
@@ -468,6 +476,8 @@ async def my_prizes(session: AsyncSession, user_id: int) -> list[PrizeView]:
             .join(Giveaway, Giveaway.id == PrizeClaim.giveaway_id)
             .where(
                 PrizeClaim.user_id == user_id,
+                PrizeClaim.claimed_at <= datetime.now(UTC),
+                Giveaway.draw_time_reached(PrizeClaim.claimed_at),
                 Giveaway.status == GiveawayStatus.finished,
                 Giveaway.publishing.is_(False),
                 Giveaway.prize_mode.in_(SELF_SERVICE_MODES),

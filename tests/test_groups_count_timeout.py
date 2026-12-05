@@ -173,6 +173,39 @@ async def test_full_count_draws_only_after_successful_answers(sessionmaker, new_
     assert (await prize.stock(gid))["Steam card"].claimed == 0
 
 
+async def test_last_answer_feedback_cannot_delay_winner_dm(sessionmaker, new_giveaway, bot, monkeypatch):
+    gid = await new_giveaway(draw_mode="count", target_participants=1, end_at=COUNT_ONLY_END)
+    challenge, _ = await begin(bot, gid)
+    query = cq(bot)
+    received = asyncio.Event()
+    release = asyncio.Event()
+    send = bot.send_message
+
+    async def record_dm(chat_id, text, **kwargs):
+        await send(chat_id, text, **kwargs)
+        if chat_id == query.from_user.id and "恭喜" in text:
+            received.set()
+
+    async def slow_feedback(*args, **kwargs):
+        await release.wait()
+
+    monkeypatch.setattr(bot, "send_message", record_dm)
+    query.answer.side_effect = slow_feedback
+    choice = challenge.options.index(QUESTIONS[challenge.question_id].answer)
+    pending = asyncio.create_task(handler("on_poetry")(
+        query, PoetryCb(giveaway_id=gid, nonce=challenge.nonce, choice=choice),
+    ))
+    try:
+        await asyncio.wait_for(received.wait(), timeout=5)
+        assert not pending.done()
+    finally:
+        release.set()
+        await pending
+    async with sessionmaker() as session:
+        assert (await session.get(Giveaway, gid)).status == GiveawayStatus.finished
+        assert (await list_winners(session, gid))[0].notified_ok
+
+
 async def test_concurrent_answers_do_not_overfill_or_draw_twice(sessionmaker, new_giveaway, bot):
     gid = await new_giveaway(draw_mode="count", target_participants=2, end_at=COUNT_ONLY_END)
     challenges = [await begin(bot, gid, uid) for uid in range(1001, 1005)]

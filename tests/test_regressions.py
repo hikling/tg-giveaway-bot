@@ -103,8 +103,8 @@ async def test_draw_announcement_recovers_after_commit_and_retries_only_failed_d
 
     await asyncio.gather(retry_announcements(bot), retry_announcements(bot))
     await gw_service.finalize_and_publish(gid, bot)
-    assert {chat for chat, _, _ in bot.sent} == {-101, -102} and len(bot.sent) == 2
-    assert all(f"/result {gid}" in text and kw["allow_sending_without_reply"] for _, text, kw in bot.sent)
+    assert [chat for chat, _, _ in bot.sent] == [1001, -101, -102]
+    assert all(f"/result {gid}" in text and kw["allow_sending_without_reply"] for _, text, kw in bot.sent[1:])
     async with sessionmaker() as session:
         assert len(await list_winners(session, gid)) == 1
         assert not list(await session.scalars(select(GiveawayAnnouncement)))
@@ -279,7 +279,7 @@ async def test_failed_winner_dm_can_be_retried(sessionmaker, due_giveaway, bot):
 
 
 async def test_retry_skips_expired_winner_dm(sessionmaker, due_giveaway, bot):
-    gid = await due_giveaway(prize_mode="unique")
+    gid = await due_giveaway(prize_mode="unique", end_at=datetime.now(UTC) - CLAIM_WINDOW - timedelta(minutes=1))
     async with sessionmaker() as session:
         giveaway = await get_giveaway(session, gid)
         giveaway.status = GiveawayStatus.finished

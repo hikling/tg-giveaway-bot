@@ -9,13 +9,15 @@ could not be filled shrank in silence.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import insert
 
 from bot.db.models import Blacklist, GiveawayStatus, Participant
-from bot.db.prize_repo import CLAIM_EXPIRED, CLAIM_OK
+from bot.db.prize_repo import CLAIM_ALREADY, CLAIM_EXPIRED, CLAIM_INELIGIBLE, CLAIM_OK
 from bot.db.repo import (
     add_participant,
     ban_user,
@@ -286,7 +288,8 @@ async def test_reroll_replaces_and_keeps_the_old_draw(
     sessionmaker, due_giveaway, bot
 ):
     """P1-4: the audit trail is kept, the live result is replaced."""
-    gid = await due_giveaway(prize_tiers=[{"name": "Key", "count": 1}], prize_mode="unique")
+    gid = await due_giveaway(prize_tiers=[{"name": "Key", "count": 1}], prize_mode="unique",
+                             end_at=datetime.now(UTC) - CLAIM_WINDOW - timedelta(minutes=1))
     async with sessionmaker() as session:
         await _join(session, gid, [1001, 1002, 1003])
         await session.commit()
@@ -319,8 +322,79 @@ async def test_reroll_replaces_and_keeps_the_old_draw(
     assert (await prize_service.claim(gid, live[0].user_id, "Key")).code == "FRESH-WINNER-CODE"
 
 
-async def test_reroll_requires_restock_after_unique_prizes_are_returned(sessionmaker, due_giveaway, bot):
+async def test_legacy_early_finished_time_draw_cannot_be_rerolled(sessionmaker, new_giveaway, bot):
+    gid = await new_giveaway(prize_tiers=[{"name": "Key", "count": 1}])
+    async with sessionmaker.begin() as session:
+        gw = await get_giveaway(session, gid)
+        gw.status = GiveawayStatus.finished
+        await _join(session, gid, [1001, 1002])
+    with pytest.raises(RerollError, match="^running$"):
+        await reroll_tier(gid, "Key", bot)
+    async with sessionmaker() as session:
+        assert not await list_winners(session, gid, include_replaced=True)
+    assert bot.sent == []
+
+
+async def test_due_reroll_can_replace_invalid_early_row_with_only_entrant(sessionmaker, due_giveaway, bot):
+    from bot.db.repo import log_winners
+
     gid = await due_giveaway(prize_tiers=[{"name": "Key", "count": 1}], prize_mode="unique")
+    await prize_service.add_codes(gid, "Key", ["KEY"])
+    async with sessionmaker.begin() as session:
+        gw = await get_giveaway(session, gid)
+        gw.status = GiveawayStatus.finished
+        await _join(session, gid, [1001])
+        early, = await log_winners(session, gid, [(1001, "Key")])
+        early.drawn_at = gw.end_at - timedelta(minutes=1)
+    picks, shortfall = await reroll_tier(gid, "Key", bot)
+    assert picks == [(1001, "Key")] and shortfall is None
+    async with sessionmaker() as session:
+        early, replacement = await list_winners(session, gid, include_replaced=True)
+        assert early.replaced_at is not None and replacement.replaced_at is None
+    assert (await prize_service.claim(gid, 1001, "Key")).status == CLAIM_OK
+    assert (await prize_service.claim(gid, 1001, "Key")).status == CLAIM_ALREADY
+
+
+@pytest.mark.parametrize("mode", ["count", "either"])
+async def test_full_draw_can_reroll_and_claim_before_future_time(sessionmaker, new_giveaway, bot, mode):
+    gid = await new_giveaway(prize_tiers=[{"name": "Key", "count": 1}], prize_mode="unique",
+                             draw_mode=mode, target_participants=2)
+    await prize_service.add_codes(gid, "Key", ["ONE"])
+    async with sessionmaker.begin() as session:
+        await _join(session, gid, [1001, 1002])
+    await gw_service.restore_count_draw(gid, bot)
+    picks, _ = await reroll_tier(gid, "Key", bot)
+    winner, tier = picks[0]
+    assert (await prize_service.claim(gid, winner, tier)).status == CLAIM_OK
+
+
+async def test_racing_reroll_and_claim_only_one_entitlement_survives(sessionmaker, due_giveaway, bot):
+    gid = await due_giveaway(prize_tiers=[{"name": "Key", "count": 1}], prize_mode="unique")
+    await prize_service.add_codes(gid, "Key", ["ONE", "SPARE"])
+    async with sessionmaker.begin() as session:
+        await _join(session, gid, [1001, 1002])
+    await finalize_and_publish(gid, bot)
+    async with sessionmaker() as session:
+        old, = await current_winner_ids(session, gid)
+    reroll, claim = await asyncio.gather(
+        reroll_tier(gid, "Key", bot), prize_service.claim(gid, old, "Key"), return_exceptions=True,
+    )
+    async with sessionmaker() as session:
+        current, = await current_winner_ids(session, gid)
+    if claim.status == CLAIM_OK:
+        assert isinstance(reroll, RerollError) and str(reroll) == "claimed"
+        assert current == old
+    else:
+        assert claim.status == CLAIM_INELIGIBLE and current != old
+        assert reroll == ([(current, "Key")], None)
+        assert (await prize_service.claim(gid, current, "Key")).status == CLAIM_OK
+    assert (await prize_service.claim(gid, current, "Key")).status == CLAIM_ALREADY
+    assert (await prize_service.stock(gid))["Key"].remaining == 1
+
+
+async def test_reroll_requires_restock_after_unique_prizes_are_returned(sessionmaker, due_giveaway, bot):
+    gid = await due_giveaway(prize_tiers=[{"name": "Key", "count": 1}], prize_mode="unique",
+                             end_at=datetime.now(UTC) - CLAIM_WINDOW - timedelta(minutes=1))
     assert await prize_service.add_codes(gid, "Key", ["ORIGINAL-CODE"]) == 1
     async with sessionmaker.begin() as session:
         await _join(session, gid, [1001, 1002])
@@ -394,9 +468,9 @@ async def test_reroll_reports_a_shortfall_when_the_pool_is_tiny(
 
 
 async def test_reroll_of_a_giveaway_with_no_entries_is_empty(
-    sessionmaker, new_giveaway, bot
+    sessionmaker, due_giveaway, bot
 ):
-    gid = await new_giveaway(prize_tiers=[{"name": "Key", "count": 1}])
+    gid = await due_giveaway(prize_tiers=[{"name": "Key", "count": 1}])
     async with sessionmaker() as session:
         gw = await get_giveaway(session, gid)
         gw.status = GiveawayStatus.finished
@@ -409,11 +483,11 @@ async def test_reroll_of_a_giveaway_with_no_entries_is_empty(
 
 
 async def test_replace_tier_winners_only_touches_one_tier(
-    sessionmaker, new_giveaway
+    sessionmaker, due_giveaway
 ):
     from bot.db.repo import log_winners
 
-    gid = await new_giveaway()
+    gid = await due_giveaway()
     async with sessionmaker() as session:
         await log_winners(session, gid, [(1001, "Gold"), (1002, "Silver")])
         await session.commit()

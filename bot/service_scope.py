@@ -22,6 +22,10 @@ class OutsideServiceChat(TelegramForbiddenError):
     """A permanent local refusal, including for destinations saved by an older release."""
 
 
+class MemberLookupTimeout(TimeoutError):
+    """An outbound private message has not reached the sendMessage request yet."""
+
+
 def permits_chat(chat: Chat) -> bool:
     if chat.type == "private":
         return chat.id > 0
@@ -118,6 +122,10 @@ async def service_request(make_request, bot: Bot, method):
     if int(target) <= 0 and int(target) not in (GROUP_ID, CHANNEL_ID):
         raise OutsideServiceChat(method, SCOPE_NOTICE)
     if int(target) > 0 and method.__api_method__ not in {"deleteMessage", "deleteMessages"}:
-        if not await is_service_member(bot, int(target)):
+        try:
+            member = await is_service_member(bot, int(target))
+        except TimeoutError as exc:
+            raise MemberLookupTimeout("服务群身份核对超时") from exc
+        if not member:
             raise OutsideServiceChat(method, "该用户不是服务群成员。")
     return await make_request(bot, method)

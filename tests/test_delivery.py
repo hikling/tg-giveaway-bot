@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -118,7 +118,7 @@ async def test_claim_deadline_is_rechecked_after_prompt(
 
     from tests.test_prize_safety import _record_winners
 
-    gid = await new_giveaway(prize_mode="unique")
+    gid = await new_giveaway(prize_mode="unique", end_at=datetime.now(UTC) - CLAIM_WINDOW - timedelta(minutes=1))
     await _record_winners(sessionmaker, gid, [(UID, "Steam card")])
     await prize.add_codes(gid, "Steam card", ["sample"])
     await _send_claim_offer(bot, gid, UID, None)

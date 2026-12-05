@@ -216,23 +216,30 @@ def build_prize_router() -> Router:
                 response = t("prize.unknown")
             elif giveaway.status == GiveawayStatus.canceled:
                 response = t("giveaway.canceled", id=gid)
-            elif giveaway.status != GiveawayStatus.finished or giveaway.publishing:
+            elif giveaway.status != GiveawayStatus.finished or giveaway.publishing or not giveaway.draw_time_reached(datetime.now(UTC)):
                 response = t("result.pending", id=gid, title=giveaway.title)
             else:
                 awards = await current_winner_claims(session, gid, uid)
                 item = await points.reservation(session, gid, uid)
-                if item and item.deadline:
+                now = datetime.now(UTC)
+                visible_awards = {tier: award for tier, award in awards.items() if award.drawn_at <= now}
+                if points.earned_guarantee(giveaway, item) and item.deadline - CLAIM_WINDOW <= now and (
+                    not item.claimed_at or item.claimed_at <= now and giveaway.draw_time_reached(item.claimed_at)
+                    and item.deadline - CLAIM_WINDOW <= item.claimed_at < item.deadline
+                ):
                     price, count = points.guarantee_terms(item)
                     if item.claimed_at:
                         info = "🎁 保底账户已领取，可用 /myprizes 查看。"
-                    elif item.deadline <= datetime.now(UTC):
+                    elif item.deadline <= now:
                         info = f"保底领取期限已过，系统将退回 {points.fmt(price)} 积分。"
                     else:
                         info = (f"🎁 已获得 {count} 个保底账户。私聊发送 /claim {gid} 领取。\n"
                                 + prize_service.claim_deadline_notice(item.deadline))
-                    response = (_winner_result(giveaway, awards) + "\n" if awards else "") + info
+                    response = (_winner_result(giveaway, visible_awards) + "\n" if visible_awards else "") + info
+                elif not visible_awards and (awards or item and item.deadline and item.deadline - CLAIM_WINDOW > now):
+                    response = t("result.pending", id=gid, title=giveaway.title)
                 else:
-                    response = _winner_result(giveaway, awards)
+                    response = _winner_result(giveaway, visible_awards)
         await message.answer(response)
 
     @router.message(Command("claim"))
@@ -262,7 +269,7 @@ def build_prize_router() -> Router:
         async with get_sessionmaker()() as session:
             partner = aliased(PointsAccount)
             held = await session.execute(
-                select(PointsAccount, partner.code)
+                select(PointsAccount, partner.code, Giveaway)
                 .join_from(PointsAccount, Giveaway)
                 .outerjoin(partner, (partner.id == PointsAccount.partner_id)
                            & (partner.giveaway_id == PointsAccount.giveaway_id)
@@ -272,14 +279,15 @@ def build_prize_router() -> Router:
                     Giveaway.publishing.is_(False),
                     Giveaway.prize_mode == "unique",
                     PointsAccount.user_id == uid,
-                    PointsAccount.claimed_at.is_not(None),
+                    PointsAccount.claimed_at <= datetime.now(UTC),
+                    Giveaway.draw_time_reached(PointsAccount.claimed_at),
                     PointsAccount.deadline.is_not(None),
                 )
                 .order_by(PointsAccount.claimed_at.desc())
             )
             guarantees = [
-                (item.giveaway_id, code) for item, second_code in held
-                if item.deadline - CLAIM_WINDOW <= item.claimed_at < item.deadline
+                (item.giveaway_id, code) for item, second_code, giveaway in held
+                if points.earned_guarantee(giveaway, item) and item.deadline - CLAIM_WINDOW <= item.claimed_at < item.deadline
                 for code in (item.code, second_code) if code is not None
             ]
             shop_items = list(

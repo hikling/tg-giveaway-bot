@@ -16,6 +16,7 @@ from sqlalchemy import (
     UniqueConstraint,
 )
 from sqlalchemy import Enum as SAEnum
+from sqlalchemy.ext.hybrid import hybrid_method
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from bot.db.base import Base
@@ -84,6 +85,11 @@ class Giveaway(Base):
     winners: Mapped[list[WinnerLog]] = relationship(
         back_populates="giveaway", cascade="all, delete-orphan"
     )
+
+    @hybrid_method
+    def draw_time_reached(self, at: datetime) -> bool:
+        """Finished count-based draws can award before the configured clock time."""
+        return (self.draw_mode == "count") | (self.draw_mode == "either") | (self.end_at <= at)
 
 
 class Participant(Base):

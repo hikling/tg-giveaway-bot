@@ -190,8 +190,8 @@ class GiveawayScheduler:
         log.info("restoring %d running giveaway(s)", len(running))
         for gw in running:
             self.schedule(gw.id, gw.end_at, gw.draw_mode)
-        pending = [gw.id for gw in running if gw.publishing or gw.draw_mode in {"count", "either"}]
-        pending.extend(sorted(unfinished_notices))
+        pending = sorted(unfinished_notices)
+        pending.extend(gw.id for gw in running if gw.publishing or gw.draw_mode in {"count", "either"})
         if background:
             self._recovery_task = asyncio.create_task(
                 self._restore_giveaways(pending, unfinished_notices, retry=True)

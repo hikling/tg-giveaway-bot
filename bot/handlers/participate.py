@@ -261,10 +261,13 @@ def build_participate_router() -> Router:
                     await session.commit()
             if not error and draw is not None:
                 cancel_post_count_sync(gid)
+                # The draw is committed. A slow answer popup or edit must not
+                # hold up private notifications. Join both tasks under the draw lock.
+                delivery = asyncio.create_task(publish_draw(cq.bot, draw))
                 try:
                     await _report_answer(cq, result, challenge)
                 finally:
-                    await publish_draw(cq.bot, draw)
+                    await delivery
                 return
             if not error and result == "ok":
                 schedule_post_count_sync(cq.bot, gid)

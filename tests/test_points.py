@@ -339,7 +339,7 @@ async def test_dispatch_points_command_and_admin_report(sessionmaker, monkeypatc
 
 
 async def test_pointsrelease_and_myprizes_with_independent_shop_pool(
-    sessionmaker, new_giveaway
+    sessionmaker, due_giveaway
 ):
     from aiogram import Bot, Dispatcher
     from aiogram.types import Chat, Message, Update, User
@@ -349,7 +349,7 @@ async def test_pointsrelease_and_myprizes_with_independent_shop_pool(
     from bot.handlers import build_router
     from bot.services.scheduler import GiveawayScheduler
 
-    gid = await new_giveaway(prize_mode="unique")
+    gid = await due_giveaway(prize_mode="unique")
     admin = User(id=51, is_bot=False, first_name="主")
     buyer = User(id=52, is_bot=False, first_name="买")
     async with points.write() as s:

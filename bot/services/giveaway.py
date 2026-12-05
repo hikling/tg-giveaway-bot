@@ -248,7 +248,7 @@ async def _reroll_tier(
             if existing is None:
                 return [], None
             raise RerollError(existing.status.value)
-        if gw.publishing:
+        if gw.publishing or not gw.draw_time_reached(datetime.now(UTC)):
             raise RerollError("running")
         if request_key is not None and await session.get(RerollRequest, request_key):
             raise RerollError("already_processed")

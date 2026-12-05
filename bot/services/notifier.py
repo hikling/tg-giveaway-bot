@@ -7,7 +7,14 @@ from datetime import UTC, datetime, timedelta
 from weakref import WeakValueDictionary
 
 from aiogram import Bot
-from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRetryAfter
+from aiogram.exceptions import (
+    TelegramAPIError,
+    TelegramBadRequest,
+    TelegramNetworkError,
+    TelegramRetryAfter,
+    TelegramServerError,
+)
+from aiogram.methods import GetChatMember
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -37,7 +44,7 @@ from bot.db.repo import (
 )
 from bot.i18n import t
 from bot.prize_policy import CLAIM_WINDOW, SELF_SERVICE_MODES
-from bot.service_scope import OutsideServiceChat
+from bot.service_scope import MemberLookupTimeout, OutsideServiceChat
 from bot.services.giveaway_pins import record_channel_post
 from bot.services.points import guarantee_terms, write
 from bot.services.prize import claim_deadline_notice, claim_window_notice
@@ -47,6 +54,7 @@ from bot.utils.esc import user_mention
 log = logging.getLogger("bot.services.notifier")
 
 _winner_delivery_locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
+_DM_WORKERS = 4
 
 
 def winner_delivery_lock(giveaway_id: int) -> asyncio.Lock:
@@ -130,8 +138,10 @@ async def queue_announcement(
 
 def _due_announcements():
     earlier = aliased(GiveawayAnnouncement)
-    return select(GiveawayAnnouncement).where(
-        GiveawayAnnouncement.retry_at <= datetime.now(UTC),
+    now = datetime.now(UTC)
+    return select(GiveawayAnnouncement).join(Giveaway).where(
+        Giveaway.status == GiveawayStatus.finished, Giveaway.publishing.is_(False),
+        Giveaway.draw_time_reached(now), GiveawayAnnouncement.retry_at <= now,
         ~select(earlier.id).where(
             earlier.giveaway_id == GiveawayAnnouncement.giveaway_id,
             earlier.chat_id == GiveawayAnnouncement.chat_id,
@@ -195,18 +205,24 @@ async def retry_announcements(bot: Bot) -> None:
         gid = GiveawayAnnouncement.giveaway_id
         due = _due_announcements().with_only_columns(gid).group_by(gid)
         ids = list(await session.scalars(due.order_by(func.min(GiveawayAnnouncement.retry_at)).limit(32)))
-        delayed = await unattempted_notification_giveaways(session, delayed_only=True)
-    for gid in dict.fromkeys([*ids, *delayed]):
+        busy = [gid for gid, lock in list(_winner_delivery_locks.items()) if lock.locked()]
+        pending = await unattempted_notification_giveaways(session, limit=32, exclude=busy)
+    for gid in pending:
+        lock = winner_delivery_lock(gid)
+        if not lock.locked():
+            async with lock:
+                try:
+                    await _retry_pending(bot, gid, only_unattempted=True, one_page=True)
+                except Exception:
+                    log.exception("恢复抽奖 %s 中奖私信失败", gid)
+    for gid in ids:
         lock = winner_delivery_lock(gid)
         if lock.locked():
             continue
         async with lock:
             try:
-                if gid in ids:
-                    await _publish_announcements(bot, gid)
-                    await _refresh_finished_post(bot, gid)
-                if gid in delayed:
-                    await _retry_pending(bot, gid, only_unattempted=True)
+                await _publish_announcements(bot, gid)
+                await _refresh_finished_post(bot, gid)
             except Exception:
                 log.exception("恢复抽奖 %s 公告失败", gid)
 
@@ -269,23 +285,46 @@ async def _notify_winner(
             winner.user_id,
             "\n".join(lines),
             reply_markup=_claim_keyboard(giveaway, winner.tier_name, lang),
+            request_timeout=8,
         )
-    except TelegramRetryAfter as exc:
-        # Telegram explicitly rejected this send. Release the draw lock and let
-        # a later worker check the winner, deadline and claim again before sending.
-        async with get_sessionmaker().begin() as session:
-            await session.execute(update(WinnerLog).where(WinnerLog.id == winner.id).values(
-                notified_at=None, notify_error=None,
-                notify_retry_at=datetime.now(UTC) + timedelta(seconds=max(1, exc.retry_after)),
-            ))
-        return False
     except Exception as exc:
+        # A rejected send or failed outbound membership check cannot have
+        # delivered the DM. Other network errors can have an unknown outcome.
+        lookup_failed = isinstance(exc, (TelegramNetworkError, TelegramServerError)) and isinstance(
+            exc.method, GetChatMember
+        )
+        if isinstance(exc, (TelegramRetryAfter, MemberLookupTimeout)) or lookup_failed:
+            delay = max(1, exc.retry_after) if isinstance(exc, TelegramRetryAfter) else 60
+            async with get_sessionmaker().begin() as session:
+                await session.execute(update(WinnerLog).where(WinnerLog.id == winner.id).values(
+                    notified_at=None, notify_error=None,
+                    notify_retry_at=datetime.now(UTC) + timedelta(seconds=delay),
+                ))
+            return False
         error = f"{type(exc).__name__}: {exc}"
         log.warning("winner DM failed for %d: %s", winner.user_id, error)
     async with get_sessionmaker()() as session:
         await mark_winner_notified(session, winner.id, ok=error is None, error=error)
         await session.commit()
     return error is None
+
+
+async def _notify_rows(bot, giveaway, rows, creator_username, *, only_unattempted: bool) -> int:
+    """Bound concurrent Telegram sends; keep unscheduled rows untouched on shutdown."""
+    pending = iter(rows)
+    lang = get_settings().default_lang
+
+    async def worker():
+        sent = 0
+        for row in pending:
+            sent += await _notify_winner(
+                bot, giveaway, row, lang, creator_username, only_unattempted=only_unattempted,
+            )
+        return sent
+
+    async with asyncio.TaskGroup() as group:
+        workers = [group.create_task(worker()) for _ in range(min(len(rows), _DM_WORKERS))]
+    return sum(task.result() for task in workers)
 
 
 async def publish_winners(
@@ -308,7 +347,6 @@ async def publish_winners(
     """
     if giveaway.status != GiveawayStatus.finished:
         return
-    default_lang = get_settings().default_lang
     drawn = set(winners)
     async with get_sessionmaker()() as session:
         creator = await session.get(User, giveaway.creator_id)
@@ -321,14 +359,12 @@ async def publish_winners(
     from bot.services.publication import cancel_post_count_sync
 
     cancel_post_count_sync(giveaway.id)
+    await _notify_rows(bot, giveaway, rows, creator_username, only_unattempted=True)
     try:
         await _publish_announcements(bot, giveaway.id)
     except Exception:
         log.exception("抽奖 %s 公告发布失败，未完成的位置将重试", giveaway.id)
 
-    # 2. private winner notifications, each with a persisted outcome
-    for row in rows:
-        await _notify_winner(bot, giveaway, row, default_lang, creator_username, only_unattempted=True)
     # Telegram may throttle edits of the old registration post. Deliver the
     # official result and the winner DMs before waiting to update that post.
     await _refresh_finished_post(bot, giveaway.id)
@@ -344,7 +380,7 @@ async def retry_pending(bot: Bot, giveaway_id: int, *, only_unattempted: bool = 
         return await _retry_pending(bot, giveaway_id, only_unattempted=only_unattempted)
 
 
-async def _retry_pending(bot: Bot, giveaway_id: int, *, only_unattempted: bool) -> int:
+async def _retry_pending(bot: Bot, giveaway_id: int, *, only_unattempted: bool, one_page: bool = False) -> int:
     async with get_sessionmaker()() as session:
         giveaway = await get_giveaway_view(session, giveaway_id)
         if giveaway is None or giveaway.status != GiveawayStatus.finished:
@@ -352,7 +388,6 @@ async def _retry_pending(bot: Bot, giveaway_id: int, *, only_unattempted: bool) 
         creator = await session.get(User, giveaway.creator_id)
         creator_username = creator.username if creator else None
 
-    default_lang = get_settings().default_lang
     sent = 0
     after_id = 0
     while True:
@@ -360,11 +395,8 @@ async def _retry_pending(bot: Bot, giveaway_id: int, *, only_unattempted: bool) 
             rows = await pending_notifications(
                 session, giveaway_id, only_unattempted=only_unattempted, after_id=after_id, limit=64,
             )
-        for row in rows:
-            sent += await _notify_winner(
-                bot, giveaway, row, default_lang, creator_username, only_unattempted=only_unattempted,
-            )
-        if len(rows) < 64:
+        sent += await _notify_rows(bot, giveaway, rows, creator_username, only_unattempted=only_unattempted)
+        if one_page or len(rows) < 64:
             return sent
         after_id = rows[-1].id
 
@@ -375,11 +407,13 @@ async def notify_guarantees(bot: Bot):
     now = datetime.now(UTC)
     eligible = select(PointsAccount).join(Giveaway).where(
         Giveaway.status == GiveawayStatus.finished, Giveaway.publishing.is_(False),
+        Giveaway.draw_time_reached(now),
         PointsAccount.user_id.not_in(select(Blacklist.user_id)),
         PointsAccount.claimed_at.is_(None),
     )
     due = (
-        eligible.where(PointsAccount.notify_after <= now, PointsAccount.deadline > now)
+        eligible.where(PointsAccount.notify_after <= now, PointsAccount.deadline > now,
+                       PointsAccount.deadline <= now + CLAIM_WINDOW)
         .order_by(PointsAccount.notify_after, PointsAccount.id)
         .limit(20)
     )
@@ -387,16 +421,21 @@ async def notify_guarantees(bot: Bot):
         if not await session.scalar(due):
             return
     async with write() as session:
-        items = list(await session.scalars(due))
-        for item in items:
-            item.notify_after = now + timedelta(minutes=15)
+        items = []
+        for item, giveaway in await session.execute(due.add_columns(Giveaway)):
+            if giveaway.draw_time_reached(item.deadline - CLAIM_WINDOW):
+                item.notify_after = now + timedelta(minutes=15)
+                items.append(item)
+            else:
+                # A legacy entitlement created before a timed draw cannot be collected.
+                item.notify_after = None
     for item in items:
         gid, uid = item.giveaway_id, item.user_id
         # A preceding send may have waited for Telegram's rate limit.
         async with get_sessionmaker()() as session:
             current = await session.scalar(eligible.with_only_columns(PointsAccount.id).where(
                 PointsAccount.id == item.id, PointsAccount.receipt == item.receipt,
-                PointsAccount.deadline > datetime.now(UTC),
+                PointsAccount.deadline == item.deadline, PointsAccount.deadline > datetime.now(UTC),
             ))
         if current is None:
             continue

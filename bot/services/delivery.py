@@ -32,7 +32,8 @@ async def claim_offer(s: AsyncSession, gid: int, uid: int, tier_index: int | Non
     gw = await s.get(Giveaway, gid)
     if not gw:
         raise points.RuleError(t("prize.unknown"))
-    if gw.status != GiveawayStatus.finished or gw.publishing:
+    now = datetime.now(UTC)
+    if gw.status != GiveawayStatus.finished or gw.publishing or not gw.draw_time_reached(now):
         raise points.RuleError(t("prize.not_drawn"))
     if await is_blacklisted(s, uid):
         raise points.RuleError(t("join.banned"))
@@ -40,6 +41,8 @@ async def claim_offer(s: AsyncSession, gid: int, uid: int, tier_index: int | Non
         raise points.RuleError(t("prize.none_mode"))
 
     bonus = await points.reservation(s, gid, uid)
+    if not points.earned_guarantee(gw, bonus):
+        bonus = None
     tiers = gw.prize_tiers or []
     if tier_index == -1:  # Button on a guarantee notification.
         if not bonus or not bonus.deadline:
@@ -50,7 +53,6 @@ async def claim_offer(s: AsyncSession, gid: int, uid: int, tier_index: int | Non
             raise points.RuleError(t("prize.unknown"))
         tiers = [selected]
 
-    now = datetime.now(UTC)
     has_guarantee = bool(
         bonus and bonus.deadline and not bonus.claimed_at
         and bonus.deadline - CLAIM_WINDOW <= now < bonus.deadline
@@ -63,6 +65,10 @@ async def claim_offer(s: AsyncSession, gid: int, uid: int, tier_index: int | Non
     ]
     if has_guarantee or open_tiers:
         return ClaimOffer(gw.creator_id, open_tiers, points.guarantee_terms(bonus)[0] if has_guarantee else 0)
+    if any(awards[name].drawn_at > now for name in held) or (
+        bonus and bonus.deadline and now < bonus.deadline - CLAIM_WINDOW
+    ):
+        raise points.RuleError(t("prize.not_drawn"))
     if any(awards[name].claimed for name in held) or (bonus and bonus.claimed_at):
         raise points.RuleError(t("prize.already"))
     if held or (bonus and bonus.deadline):

@@ -18,9 +18,9 @@ TIER = "Steam card"
 
 
 @pytest.fixture
-def winning_giveaway(sessionmaker, new_giveaway):
+def winning_giveaway(sessionmaker, due_giveaway):
     async def create(mode, *winner_ids):
-        gid = await new_giveaway(
+        gid = await due_giveaway(
             prize_mode=mode, prize_tiers=[{"name": TIER, "count": len(winner_ids)}]
         )
         async with sessionmaker() as session:

@@ -342,6 +342,8 @@ async def _refresh_posts(bot: Bot, gid: int, status: GiveawayStatus) -> int:
         gw = await session.get(Giveaway, gid)
         if gw is None or gw.publishing or gw.status != status:
             return 0
+        if status == GiveawayStatus.finished and not gw.draw_time_reached(datetime.now(UTC)):
+            return 0
         if status == GiveawayStatus.running and _expired(gw):
             return 0
         count = await count_participants(session, gid, exclude_blacklisted=True)
@@ -388,7 +390,9 @@ async def refresh_running_post_counts(bot: Bot) -> int:
         return 0
     async with get_sessionmaker()() as session:
         terminal = (await session.execute(select(Giveaway.id, Giveaway.status).join(GiveawayFinalPost)
-            .where(GiveawayFinalPost.retry_at <= datetime.now(UTC)).group_by(Giveaway.id)
+            .where(GiveawayFinalPost.retry_at <= datetime.now(UTC),
+                   (Giveaway.status == GiveawayStatus.canceled) | Giveaway.draw_time_reached(datetime.now(UTC)))
+            .group_by(Giveaway.id)
             .order_by(func.min(GiveawayFinalPost.retry_at)).limit(_SCAN_PAGE_SIZE))).all()
     updated = 0
     for gid, status in terminal:

@@ -150,11 +150,24 @@ async def test_gate_distribution_counts_only_verified_and_uses_upper_middle(sess
         assert await participant_distribution(session, gid, 40) == ParticipantDistribution(4, 10, 40, 50, 2)
 
 
+async def test_admin_panel_waits_for_the_draw_before_showing_results(mini_app, sessionmaker, new_giveaway):
+    client, _, _ = mini_app
+    gid = await new_giveaway(draw_seed="hidden-until-draw")
+    async with sessionmaker.begin() as session:
+        (await session.get(Giveaway, gid)).status = GiveawayStatus.finished
+        await log_winners(session, gid, [(10, "Steam card")])
+    path = f"/admin/api/giveaways/{gid}"
+    detail = await (await client.get(path, headers=admin_headers())).json()
+    page = await (await client.get(path + "/winners", headers=admin_headers())).json()
+    assert detail["draw_seed"] is None and detail["winners"] == page["winners"] == []
+    assert not detail["tiers"][0]["rerollable"]
+
+
 async def test_paged_winners_and_legacy_detail_show_all_current_rows(mini_app, sessionmaker, new_giveaway):
     from bot.db.models import PrizeClaim
 
     client, _, _ = mini_app
-    gid = await new_giveaway(prize_mode="unique")
+    gid = await new_giveaway(prize_mode="unique", end_at=datetime.now(UTC) - CLAIM_WINDOW - timedelta(days=1))
     other = await new_giveaway()
     async with sessionmaker.begin() as session:
         gw = await session.get(Giveaway, gid)
@@ -470,7 +483,7 @@ async def test_reroll_retries_from_web_and_bot_only_replace_once(mini_app, sessi
     from bot.db.repo import list_winners
     from bot.handlers.admin_manage import build_admin_manage_router
 
-    gid = await new_giveaway()
+    gid = await new_giveaway(end_at=datetime.now(UTC) - timedelta(minutes=1))
     async with sessionmaker() as session:
         gw = await session.get(Giveaway, gid)
         gw.status = GiveawayStatus.finished
@@ -779,6 +792,7 @@ async def test_index_search_counts_detail_winners_and_access_management(
     )
     gid_finished = await new_giveaway(
         title="Autumn Key Drop",
+        end_at=datetime.now(UTC) - CLAIM_WINDOW - timedelta(days=1),
         draw_seed="revealed-seed",
         draw_commit="b" * 64,
         prize_mode="unique",

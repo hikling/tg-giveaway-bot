@@ -465,7 +465,7 @@ async def list_winners(
 async def current_winner_ids(session: AsyncSession, giveaway_id: int) -> set[int]:
     stmt = select(WinnerLog.user_id).where(
         WinnerLog.giveaway_id == giveaway_id, WinnerLog.replaced_at.is_(None)
-    )
+    ).join(Giveaway, Giveaway.id == WinnerLog.giveaway_id).where(Giveaway.draw_time_reached(WinnerLog.drawn_at))
     return set((await session.execute(stmt)).scalars().all())
 
 
@@ -486,12 +486,16 @@ async def mark_winner_notified(
 
 
 def _pending_notifications(*, only_unattempted: bool, due_only: bool = True):
+    now = _now()
     stmt = (
         select(WinnerLog)
         .join(Giveaway, Giveaway.id == WinnerLog.giveaway_id)
         .where(
             Giveaway.status == GiveawayStatus.finished,
             Giveaway.publishing.is_(False),
+            Giveaway.draw_time_reached(now),
+            Giveaway.draw_time_reached(WinnerLog.drawn_at),
+            WinnerLog.drawn_at <= now,
             WinnerLog.replaced_at.is_(None),
             WinnerLog.notified_ok.is_not(True),
             WinnerLog.user_id.not_in(select(Blacklist.user_id)),
@@ -501,12 +505,12 @@ def _pending_notifications(*, only_unattempted: bool, due_only: bool = True):
             ).exists(),
             or_(
                 Giveaway.prize_mode.not_in(SELF_SERVICE_MODES),
-                WinnerLog.drawn_at > _now() - CLAIM_WINDOW,
+                WinnerLog.drawn_at > now - CLAIM_WINDOW,
             ),
         )
     )
     if due_only:
-        stmt = stmt.where(or_(WinnerLog.notify_retry_at.is_(None), WinnerLog.notify_retry_at <= _now()))
+        stmt = stmt.where(or_(WinnerLog.notify_retry_at.is_(None), WinnerLog.notify_retry_at <= now))
     if only_unattempted:
         return stmt.where(
             WinnerLog.notified_at.is_(None), WinnerLog.notify_error.is_(None),
@@ -514,11 +518,14 @@ def _pending_notifications(*, only_unattempted: bool, due_only: bool = True):
     return stmt.where(or_(WinnerLog.notified_at.is_(None), WinnerLog.notified_ok.is_(False)))
 
 
-async def unattempted_notification_giveaways(session: AsyncSession, *, delayed_only: bool = False) -> list[int]:
+async def unattempted_notification_giveaways(
+    session: AsyncSession, *, limit: int | None = None, exclude: Sequence[int] = (),
+) -> list[int]:
     stmt = _pending_notifications(only_unattempted=True)
-    stmt = stmt.with_only_columns(WinnerLog.giveaway_id).distinct()
-    if delayed_only:
-        stmt = stmt.where(WinnerLog.notify_retry_at.is_not(None)).order_by(WinnerLog.notify_retry_at).limit(32)
+    if exclude:
+        stmt = stmt.where(WinnerLog.giveaway_id.not_in(exclude))
+    stmt = stmt.with_only_columns(WinnerLog.giveaway_id).group_by(WinnerLog.giveaway_id)
+    stmt = stmt.order_by(func.min(WinnerLog.id)).limit(limit)
     return list(await session.scalars(stmt))
 
 

@@ -156,15 +156,18 @@ async def giveaway_index(request: web.Request) -> web.Response:
 
 
 async def _winner_page(session, gw: Giveaway, after: int = 0) -> tuple[list[dict], int | None]:
-    if gw.status != GiveawayStatus.finished or gw.publishing:
+    now = datetime.now(UTC)
+    if gw.status != GiveawayStatus.finished or gw.publishing or not gw.draw_time_reached(now):
         return [], None
     claimed = select(PrizeClaim.id).where(
         PrizeClaim.giveaway_id == WinnerLog.giveaway_id, PrizeClaim.user_id == WinnerLog.user_id,
         PrizeClaim.tier_name == WinnerLog.tier_name,
     ).exists()
     rows = (await session.execute(select(WinnerLog, User.username, claimed)
+        .join(Giveaway, Giveaway.id == WinnerLog.giveaway_id)
         .outerjoin(User, User.user_id == WinnerLog.user_id)
-        .where(WinnerLog.giveaway_id == gw.id, WinnerLog.replaced_at.is_(None), WinnerLog.id > after)
+        .where(WinnerLog.giveaway_id == gw.id, WinnerLog.replaced_at.is_(None), WinnerLog.id > after,
+               WinnerLog.drawn_at <= now, Giveaway.draw_time_reached(WinnerLog.drawn_at))
         .order_by(WinnerLog.id).limit(_WINNER_PAGE_SIZE + 1))).all()
     cutoff = datetime.now(UTC) - CLAIM_WINDOW
     items = [
@@ -232,7 +235,7 @@ async def giveaway_detail(request: web.Request) -> web.Response:
         claimed_tiers = set(await session.scalars(
             select(PrizeClaim.tier_name).where(PrizeClaim.giveaway_id == gid).distinct(),
         ))
-        drawn = gw.status == GiveawayStatus.finished and not gw.publishing
+        drawn = gw.status == GiveawayStatus.finished and not gw.publishing and gw.draw_time_reached(datetime.now(UTC))
         pending = await count_pending_notifications(session, gid) if drawn else 0
         winners, next_after = await _winner_page(session, gw)
     if gw.chat_id and gw.message_id:

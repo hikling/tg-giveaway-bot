@@ -97,10 +97,10 @@ async def test_old_button_requires_new_price_confirmation_and_two_available_code
 
 
 @pytest.mark.parametrize("spare", [True, False])
-async def test_paired_claim_replaces_conflicting_partner_or_refunds_whole_pair(sessionmaker, new_giveaway, bot, spare):
+async def test_paired_claim_replaces_conflicting_partner_or_refunds_whole_pair(sessionmaker, due_giveaway, bot, spare):
     from tests.test_prize_safety import _handler, _message
 
-    gid = await new_giveaway(prize_mode="unique")
+    gid = await due_giveaway(prize_mode="unique")
     async with points.write() as session:
         await points.change(session, 12, 300, "fund", "测试")
         await points.load_stock(session, gid, ["first", "second", *(["spare"] if spare else [])])
@@ -141,9 +141,9 @@ async def test_used_regular_code_blocks_guarantee_but_not_independent_shop(
 
 @pytest.mark.parametrize("spare", [True, False])
 async def test_paid_legacy_reservation_replaced_or_refunded_once(
-    sessionmaker, new_giveaway, spare,
+    sessionmaker, due_giveaway, spare,
 ):
-    gid = await new_giveaway(prize_mode="unique")
+    gid = await due_giveaway(prize_mode="unique", end_at=datetime.now(UTC) - timedelta(days=2))
     async with points.write() as s:
         await points.change(s, 12, points.PRICE, "fund", "测试")
         await points.load_stock(s, gid, ["old-bonus", "replacement"] if spare else ["old-bonus"])
@@ -169,9 +169,9 @@ async def test_paid_legacy_reservation_replaced_or_refunded_once(
             assert not item
 
 
-async def test_cross_giveaway_regular_dedup_handles_old_and_new_rows(sessionmaker, new_giveaway):
-    first = await new_giveaway(prize_mode="unique")
-    second = await new_giveaway(prize_mode="unique")
+async def test_cross_giveaway_regular_dedup_handles_old_and_new_rows(sessionmaker, due_giveaway):
+    first = await due_giveaway(prize_mode="unique")
+    second = await due_giveaway(prize_mode="unique")
     assert await prize.add_codes(first, "Steam card", ["same"]) == 1
     assert await prize.add_codes(second, "Steam card", ["same", "different"]) == 1
     async with points.write() as s:

@@ -9,8 +9,8 @@ from bot.services import points
 from bot.services.notifier import notify_guarantees
 
 
-async def test_long_guarantee_limit_leaves_other_notices_and_collection_available(sessionmaker, new_giveaway, bot):
-    gid = await new_giveaway(prize_mode="unique")
+async def test_long_guarantee_limit_leaves_other_notices_and_collection_available(sessionmaker, due_giveaway, bot):
+    gid = await due_giveaway(prize_mode="unique")
     now = datetime.now(UTC)
     async with points.write() as session:
         (await session.get(Giveaway, gid)).status = GiveawayStatus.finished
@@ -41,10 +41,10 @@ async def test_long_guarantee_limit_leaves_other_notices_and_collection_availabl
 
 
 async def test_notifications_skip_undrawn_banned_and_already_collected(
-    sessionmaker, new_giveaway, bot,
+    sessionmaker, new_giveaway, due_giveaway, bot,
 ):
     running = await new_giveaway(prize_mode="unique")
-    finished = await new_giveaway(prize_mode="unique")
+    finished = await due_giveaway(prize_mode="unique")
     now = datetime.now(UTC)
     async with points.write() as session:
         (await session.get(Giveaway, finished)).status = GiveawayStatus.finished
@@ -67,3 +67,18 @@ async def test_notifications_skip_undrawn_banned_and_already_collected(
     await notify_guarantees(bot)
     await notify_guarantees(bot)
     assert [chat for chat, _, _ in bot.sent] == [11]
+
+
+async def test_no_early_or_premature_legacy_guarantee_reminder(sessionmaker, due_giveaway, bot):
+    now = datetime.now(UTC)
+    gid = await due_giveaway(end_at=now - timedelta(hours=1))
+    async with sessionmaker.begin() as session:
+        (await session.get(Giveaway, gid)).status = GiveawayStatus.finished
+        for uid, allocated_at in ((11, now - timedelta(hours=2)), (22, now), (33, now + timedelta(minutes=5))):
+            session.add(PointsAccount(
+                giveaway_id=gid, user_id=uid, code=str(uid), receipt=f"reserve:{uid}",
+                deadline=allocated_at + timedelta(hours=48), notify_after=now,
+            ))
+    await notify_guarantees(bot)
+    await notify_guarantees(bot)
+    assert [uid for uid, _, _ in bot.sent] == [22]
